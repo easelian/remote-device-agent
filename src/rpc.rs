@@ -28,6 +28,7 @@ use crate::transport::{MAX_FRAME, MAX_QUEUED_BYTES, Sender};
 const ORDINARY_LIMIT: usize = 8;
 const RESPONSE_DEADLINE: Duration = Duration::from_secs(20);
 const RESPONSE_SEND_DEADLINE: Duration = Duration::from_secs(5);
+const RECEIPT_ACK_GRACE: Duration = Duration::from_secs(2);
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(6);
 const OFFLINE_GRACE: Duration = Duration::from_secs(300);
 const NULL: Value = Value::Null;
@@ -166,6 +167,7 @@ pub struct Runtime {
     browser_work: Arc<Semaphore>,
     browser_control: Arc<Semaphore>,
     ordinary: Arc<Semaphore>,
+    receipt_ack_timers: Arc<Semaphore>,
     status: Arc<Semaphore>,
     diagnostic_audit: Arc<Semaphore>,
     closing: AtomicBool,
@@ -292,6 +294,7 @@ impl Runtime {
             browser_work: Arc::new(Semaphore::new(2)),
             browser_control: Arc::new(Semaphore::new(1)),
             ordinary: Arc::new(Semaphore::new(ORDINARY_LIMIT)),
+            receipt_ack_timers: Arc::new(Semaphore::new(ORDINARY_LIMIT)),
             status: Arc::new(Semaphore::new(1)),
             diagnostic_audit: Arc::new(Semaphore::new(1)),
             closing: AtomicBool::new(false),
@@ -454,6 +457,32 @@ impl Runtime {
         }
     }
 
+    fn defer_receipt_until_ack(self: &Arc<Self>, id: &str) -> bool {
+        let Ok(permit) = self.receipt_ack_timers.clone().try_acquire_owned() else {
+            return false;
+        };
+        let runtime = Arc::downgrade(self);
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            let _permit = permit;
+            for delay in [
+                RECEIPT_ACK_GRACE,
+                2 * RECEIPT_ACK_GRACE,
+                4 * RECEIPT_ACK_GRACE,
+            ] {
+                tokio::time::sleep(delay).await;
+                let Some(runtime) = runtime.upgrade() else {
+                    return;
+                };
+                if !runtime.receipts.awaiting_ack(&id) {
+                    return;
+                }
+                runtime.notify_receipt(&id);
+            }
+        });
+        true
+    }
+
     fn receipt_message(&self, id: &str) -> Option<Value> {
         self.receipts
             .status(&json!(id), &json!(self.receipts.instance_id))
@@ -540,7 +569,7 @@ impl Runtime {
             "process_output_limit_chars":256 * 1024,
             "shell_authority":"Agent OS user; file roots do not sandbox shell commands",
             "capabilities":{"operation_receipts":{"version":1,"instance_id":self.receipts.instance_id,
-                "max_records":self.receipts.max_records,"ttl_seconds":self.receipts.ttl.as_secs()},
+                "max_records":self.receipts.max_records,"ttl_seconds":self.receipts.ttl.as_secs(),"response_ack":1},
                 "request_budget":1,"chunk_encoding":1,"browser":browser,"process_tree_termination":Processes::TREE_TERMINATION,
                 "operations":operations},
             "search_limits":{"max_concurrent":2,"max_entries":1000,"max_depth":30,"max_visited":10000,
@@ -1048,7 +1077,12 @@ impl Runtime {
         };
         let response_sender = sender.clone();
         let response_id = id.to_owned();
-        let (done, response) = oneshot::channel::<(Outcome, f64)>();
+        let inline_requested = matches!(operation, "write_file" | "start_process")
+            && message
+                .pointer("/operation_receipt/response_ack")
+                .and_then(Value::as_u64)
+                == Some(1);
+        let (done, response) = oneshot::channel();
         self.responses.fetch_add(1, Ordering::AcqRel);
         let response_flight = ResponseFlight(Arc::clone(self));
         let response_operation = Arc::clone(&flight);
@@ -1075,6 +1109,7 @@ impl Runtime {
                     "unknown",
                 ))
             });
+            let mut response_receipt = None;
             if let Some(id) = &request.receipt_id {
                 match &outcome {
                     Outcome::Success(value) => {
@@ -1090,10 +1125,19 @@ impl Runtime {
                         Some(&error.code),
                     ),
                 }
-                flight.runtime.notify_receipt(id);
+                if inline_requested
+                    && matches!(outcome, Outcome::Success(_))
+                    && flight.runtime.defer_receipt_until_ack(id)
+                {
+                    response_receipt = Some(id.clone());
+                } else {
+                    flight.runtime.notify_receipt(id);
+                }
             }
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-            let _ = done.send((outcome, elapsed_ms));
+            if let Err((_, _, Some(id))) = done.send((outcome, elapsed_ms, response_receipt)) {
+                flight.runtime.notify_receipt(&id);
+            }
             drop(flight);
         });
         tokio::spawn(async move {
@@ -1103,10 +1147,10 @@ impl Runtime {
             let _response_operation = response_operation;
             match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), response).await
             {
-                Ok(Ok((Outcome::Success(value), elapsed))) => {
-                    send_success(&response_sender, &response_id, value, elapsed).await
+                Ok(Ok((Outcome::Success(value), elapsed, receipt))) => {
+                    send_success(&response_sender, &response_id, value, elapsed, receipt.as_deref()).await
                 }
-                Ok(Ok((Outcome::Failure(error), elapsed))) => {
+                Ok(Ok((Outcome::Failure(error), elapsed, _))) => {
                     send_failure_wait(&response_sender, &response_id, &error, Some(elapsed)).await
                 }
                 Ok(Err(_)) => send_failure_wait(
@@ -1189,13 +1233,31 @@ async fn send_response(sender: &Sender, message: Message) {
     }
 }
 
-async fn send_success(sender: &Sender, id: &str, result: Value, elapsed: f64) {
+async fn send_success(
+    sender: &Sender,
+    id: &str,
+    result: Value,
+    elapsed: f64,
+    receipt: Option<&str>,
+) {
     let encoded = {
         let mut value = json!({"type":"result", "id":id, "execution_ms":elapsed});
         // Move the result into its envelope, then release the JSON tree before
         // waiting for writer capacity. Keep only one encoded response per slot.
         value["result"] = result;
-        serde_json::to_string(&value)
+        if let Some(receipt) = receipt {
+            value["receipt_ack"] = json!(receipt);
+        }
+        let encoded = serde_json::to_string(&value);
+        if receipt.is_some() && encoded.as_ref().is_ok_and(|text| text.len() > MAX_FRAME) {
+            value
+                .as_object_mut()
+                .expect("response envelope")
+                .remove("receipt_ack");
+            serde_json::to_string(&value)
+        } else {
+            encoded
+        }
     };
     match encoded {
         Ok(encoded) if encoded.len() <= MAX_FRAME => {
@@ -1249,7 +1311,7 @@ mod response_tests {
         let result = json!({"content":"\"\\\n😀", "items":[null, true, 42]});
         let expected = json!({"type":"result","id":id,"result":result,"execution_ms":1.5});
         let (sender, mut rx, failure) = channel();
-        send_success(&sender, id, result, 1.5).await;
+        send_success(&sender, id, result, 1.5, None).await;
         let frame = rx.try_recv().unwrap();
         assert_eq!(frame.message.to_text().unwrap(), expected.to_string());
         drop(frame);
@@ -1261,7 +1323,14 @@ mod response_tests {
                     .to_string()
                     .len();
             content.push_str(&"x".repeat(MAX_FRAME - overhead + extra));
-            send_success(&sender, id, json!({"content":content}), 1.5).await;
+            send_success(
+                &sender,
+                id,
+                json!({"content":content}),
+                1.5,
+                Some("test-receipt"),
+            )
+            .await;
             let frame = rx.try_recv().unwrap();
             let text = frame.message.to_text().unwrap();
             let reply: Value = serde_json::from_str(text).unwrap();
@@ -1286,9 +1355,9 @@ mod response_tests {
         let (sender, mut rx, failure) = channel();
         let content = "x".repeat(1536 * 1024);
         for id in ["one", "two"] {
-            send_success(&sender, id, json!({"content":content}), 0.0).await;
+            send_success(&sender, id, json!({"content":content}), 0.0, None).await;
         }
-        let third = send_success(&sender, "three", json!({"content":content}), 0.0);
+        let third = send_success(&sender, "three", json!({"content":content}), 0.0, None);
         tokio::pin!(third);
         assert!(
             tokio::time::timeout(Duration::from_millis(10), &mut third)
@@ -1319,13 +1388,13 @@ mod response_tests {
     async fn success_frame_waits_for_message_capacity_and_fails_on_deadline() {
         let (sender, _rx, failure) = channel();
         for _ in 0..MAX_QUEUED_MESSAGES {
-            send_success(&sender, "reply", json!({"ok":true}), 0.0).await;
+            send_success(&sender, "reply", json!({"ok":true}), 0.0, None).await;
         }
         assert!(!*failure.borrow());
         let started = Instant::now();
         tokio::time::timeout(
             RESPONSE_SEND_DEADLINE + Duration::from_secs(1),
-            send_success(&sender, "overflow", json!({"ok":true}), 0.0),
+            send_success(&sender, "overflow", json!({"ok":true}), 0.0, None),
         )
         .await
         .unwrap();
@@ -1455,6 +1524,40 @@ mod tests {
             assert_eq!(reply["error_code"], "agent_error");
             assert_eq!(reply["execution_state"], "failed");
         }
+    }
+
+    #[tokio::test]
+    async fn negotiated_write_receipts_recover_a_missing_ack_without_reexecution() {
+        let fixture = Fixture::new();
+        let runtime = fixture.runtime(None);
+        let (sender, mut rx, _) = channel();
+        assert!(runtime.bind(1, sender.clone()));
+        let confirmed = "2".repeat(32);
+        let unconfirmed = "3".repeat(32);
+        let instance = &runtime.receipts.instance_id;
+        for (index, op) in [&confirmed, &unconfirmed].into_iter().enumerate() {
+            let mut request = write(op, 5000, Some((op, instance)));
+            request["operation_receipt"]["response_ack"] = json!(1);
+            request["params"]["path"] = json!(format!("out-{index}"));
+            runtime.receive(&request, &sender, &ids()).unwrap();
+            let reply = next_frame(&mut rx).await;
+            assert_eq!(reply["type"], "result");
+            assert_eq!(reply["receipt_ack"].as_str(), Some(op.as_str()));
+            assert!(reply["result"]["sha256"].is_string());
+            if index == 0 {
+                runtime.acknowledge(&json!({"operation_id":op,"instance_id":instance}));
+            }
+        }
+        std::fs::write(fixture.0.join("out-1"), "after execution").unwrap();
+        let fallback = next_frame(&mut rx).await;
+        assert_eq!(fallback["type"], "operation_result");
+        assert_eq!(fallback["operation_id"], unconfirmed);
+        assert_eq!(fallback["execution_state"], "succeeded");
+        assert_eq!(
+            std::fs::read_to_string(fixture.0.join("out-1")).unwrap(),
+            "after execution"
+        );
+        assert_eq!(runtime.receipts.pending(), vec![unconfirmed]);
     }
 
     #[tokio::test]
