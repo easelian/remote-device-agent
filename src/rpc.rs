@@ -769,6 +769,18 @@ impl Runtime {
                         Failure::new("operation_timeout", message, "not_sent")
                     }
                     MUTATION_SHUTTING_DOWN => Failure::new("operation_busy", message, "not_sent"),
+                    _ if matches!(
+                        operation,
+                        "list_directory"
+                            | "read_file"
+                            | "file_info"
+                            | "read_file_chunk"
+                            | "read_multiple_files"
+                            | "search_files"
+                    ) =>
+                    {
+                        Failure::new("agent_error", message, "failed")
+                    }
                     _ => Failure::new("agent_error", message, "unknown"),
                 }),
             _ => Err(Failure::new("agent_error", "Unknown operation", "unknown")),
@@ -1428,6 +1440,21 @@ mod tests {
         })
         .await
         .expect("worker did not finish");
+    }
+
+    #[tokio::test]
+    async fn completed_file_read_errors_have_a_terminal_state() {
+        let fixture = Fixture::new();
+        let runtime = fixture.runtime(None);
+        let (sender, mut rx, _) = channel();
+        for operation in ["read_file", "file_info"] {
+            let request = json!({"type":"request", "id":operation, "operation":operation,
+                "execution_budget_ms":5000, "params":{"root":"work", "path":"missing"}});
+            runtime.receive(&request, &sender, &ids()).unwrap();
+            let reply = result(&mut rx, operation).await;
+            assert_eq!(reply["error_code"], "agent_error");
+            assert_eq!(reply["execution_state"], "failed");
+        }
     }
 
     #[tokio::test]
