@@ -449,6 +449,14 @@ impl Receipts {
         pending.into_iter().map(|(_, id)| id).collect()
     }
 
+    pub fn awaiting_ack(&self, id: &str) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            state.records.get(id).is_some_and(|record| {
+                record.settled && !record.acknowledged && record.expires > Instant::now()
+            })
+        })
+    }
+
     /// Stop only after accepted operations have settled and their results have
     /// been acknowledged. Contention or poisoned state is not evidence of idle.
     pub fn quiescent(&self) -> bool {
