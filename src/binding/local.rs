@@ -78,7 +78,9 @@ fn watch_directory(
     if unsafe { libc::inotify_add_watch(fd.as_raw_fd(), directory.as_ptr(), mask) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    tokio::io::unix::AsyncFd::new(fd)
+    // SAFETY: the AsyncFd becomes the sole owner of this stable descriptor.
+    unsafe { tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE) }
+        .map_err(io::Error::from)
 }
 
 async fn watch_unbind(config: PathBuf, stop: watch::Sender<bool>) {
