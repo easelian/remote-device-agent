@@ -34,6 +34,41 @@ enum End {
 }
 
 const RECOVERY_BUDGET: Duration = Duration::from_secs(10);
+const FIRST_RETRY_MS: u64 = 1_000;
+
+struct RetryDelays {
+    discovery_ms: u64,
+    core_ms: u64,
+}
+
+impl RetryDelays {
+    fn new() -> Self {
+        Self {
+            discovery_ms: FIRST_RETRY_MS,
+            core_ms: FIRST_RETRY_MS,
+        }
+    }
+
+    fn next(&mut self, core_attempted: bool, was_ready: bool, immediate: bool) -> u64 {
+        if was_ready {
+            *self = Self::new();
+        }
+        // Reaching a Core proves discovery answered. The Core still has its
+        // own backoff if it repeatedly fails to activate this Agent.
+        let delay = if core_attempted {
+            self.discovery_ms = FIRST_RETRY_MS;
+            &mut self.core_ms
+        } else {
+            &mut self.discovery_ms
+        };
+        if immediate {
+            return 0;
+        }
+        let wait = *delay;
+        *delay = (wait * 2).min(30_000);
+        wait
+    }
+}
 
 struct SessionState {
     failed_assignment: Option<String>,
@@ -43,6 +78,7 @@ struct SessionState {
     process_started: Instant,
     core_attempted: bool,
     fast_core_attempts: u8,
+    retried_activation: bool,
 }
 
 impl SessionState {
@@ -55,6 +91,7 @@ impl SessionState {
             process_started: Instant::now(),
             core_attempted: false,
             fast_core_attempts: 0,
+            retried_activation: false,
         }
     }
 
@@ -224,18 +261,23 @@ async fn session(
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ready = false;
     let mut accepted: Option<crate::cluster::Identity> = None;
+    let mut transport_interrupted = false;
     let mut alive = true;
     let mut writer_finished = false;
     let mut pending_receipts = std::collections::VecDeque::<String>::new();
     let outcome = loop {
         tokio::select! {
             _ = interrupted(shutdown) => break End::Stop,
-            _ = &mut ready_deadline, if !ready => break End::Retry {
-                was_ready: false,
-                reason: if accepted.is_some() { "Core activation timed out" } else { "Gateway ready timed out" }.into(),
+            _ = &mut ready_deadline, if !ready => {
+                transport_interrupted = true;
+                break End::Retry {
+                    was_ready: false,
+                    reason: if accepted.is_some() { "Core activation timed out" } else { "Gateway ready timed out" }.into(),
+                };
             },
             _ = &mut writer => {
                 writer_finished = true;
+                transport_interrupted = true;
                 break End::Retry { was_ready: ready, reason: "Gateway send failed".into() };
             },
             _ = send_failed.changed() => break End::Retry { was_ready: ready, reason: "Gateway send budget exceeded".into() },
@@ -278,10 +320,16 @@ async fn session(
                             // unreachable target; do not put it into cooldown.
                             state.failed_assignment = None;
                         }
+                        transport_interrupted = frame.as_ref().is_none_or(|frame| {
+                            matches!(frame.code, CloseCode::Normal | CloseCode::Away | CloseCode::Status | CloseCode::Abnormal)
+                        });
                         break End::Retry { was_ready: ready, reason: "Gateway disconnected".into() };
                     }
                     Some(Ok(_)) => continue,
-                    _ => break End::Retry { was_ready: ready, reason: "Gateway disconnected".into() },
+                    _ => {
+                        transport_interrupted = true;
+                        break End::Retry { was_ready: ready, reason: "Gateway disconnected".into() };
+                    }
                 };
                 let value = match serde_json::from_slice::<Value>(&raw) {
                     Ok(Value::Object(value)) => Value::Object(value),
@@ -357,6 +405,20 @@ async fn session(
         );
     }
     state.previous_connection = runtime.last_cluster_identity();
+    if transport_interrupted
+        && !ready
+        && !state.retried_activation
+        && state.failed_assignment.is_some()
+        && accepted
+            .as_ref()
+            .is_some_and(|id| state.previous_connection.as_ref() == Some(id))
+    {
+        // The verified ready frame gave us the exact generation that Gate
+        // can retire. Try the reachable endpoint once before reporting it
+        // as failed and putting it into discovery cooldown.
+        state.failed_assignment = None;
+        state.retried_activation = true;
+    }
     if matches!(
         outcome,
         End::Retry {
@@ -366,6 +428,7 @@ async fn session(
     ) {
         state.recovery_started = Some(Instant::now());
         state.fast_core_attempts = 0;
+        state.retried_activation = false;
         state.report("disconnected", json!({}));
     }
     runtime.unbind(generation);
@@ -383,7 +446,7 @@ pub async fn run(
     runtime: &Arc<Runtime>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut delay = 1_000_u64;
+    let mut delays = RetryDelays::new();
     let mut state = SessionState::new();
     loop {
         let outcome = session(network, config, runtime, &mut shutdown, &mut state).await;
@@ -393,16 +456,13 @@ pub async fn run(
                 if *shutdown.borrow() {
                     return Ok(());
                 }
-                delay = 1_000;
+                delays.discovery_ms = FIRST_RETRY_MS;
             }
             End::Fatal(message) => return Err(Error::message(message)),
             End::Authorization(message) => {
                 return Err(Error::AuthorizationRejected(message));
             }
             End::Retry { was_ready, reason } => {
-                if was_ready {
-                    delay = 1_000;
-                }
                 if *shutdown.borrow() {
                     return Ok(());
                 }
@@ -411,16 +471,13 @@ pub async fn run(
                         || state.core_attempted
                             && state.failed_assignment.is_some()
                             && state.fast_core_attempts < 2);
-                let wait = if immediate { 0 } else { delay };
+                let wait = delays.next(state.core_attempted, was_ready, immediate);
                 eprintln!("{reason}; retrying in {:.1}s", wait as f64 / 1000.0);
                 let jitter = u64::from(u16::from_ne_bytes(random::bytes::<2>()?))
                     % if immediate { 200 } else { 1000 };
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_millis(wait + jitter)) => {},
                     _ = interrupted(&mut shutdown) => return Ok(()),
-                }
-                if !immediate {
-                    delay = (delay * 2).min(30_000);
                 }
             }
         }
@@ -436,6 +493,21 @@ mod admission_tests {
 
     const TICKET: &str = "abcdefghijklmnopqrstuvwxyz0123456789_-ABCDE";
     const LONG_TOKEN: &str = "long-lived-device-token-must-only-reach-the-gate";
+
+    #[test]
+    fn discovery_and_core_failures_have_independent_backoff() {
+        let mut delays = RetryDelays::new();
+        for expected in [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000] {
+            assert_eq!(delays.next(false, false, false), expected);
+        }
+        assert_eq!(delays.next(true, false, false), 1_000);
+        assert_eq!(delays.next(false, false, false), 1_000);
+        for expected in [2_000, 4_000, 8_000, 16_000, 30_000, 30_000] {
+            assert_eq!(delays.next(true, false, false), expected);
+        }
+        assert_eq!(delays.next(true, true, true), 0);
+        assert_eq!(delays.next(true, false, false), 1_000);
+    }
 
     #[tokio::test]
     async fn stale_reconnect_recovers_and_replays_pending_receipts() {
