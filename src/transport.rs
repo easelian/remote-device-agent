@@ -1,6 +1,7 @@
 //! A single connection writer with message-count and byte backpressure.
 use std::sync::Arc;
 
+use futures_util::{Sink, SinkExt};
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
@@ -13,8 +14,22 @@ pub const MAX_QUEUED_MESSAGES: usize = 16;
 
 pub struct Frame {
     pub message: Message,
+    flush: bool,
     // Held until the actual socket send finishes or the queued frame is dropped.
     _bytes: OwnedSemaphorePermit,
+}
+
+impl Frame {
+    pub async fn write_to<S>(self, sink: &mut S) -> std::result::Result<(), S::Error>
+    where
+        S: Sink<Message> + Unpin,
+    {
+        if self.flush {
+            sink.send(self.message).await
+        } else {
+            sink.feed(self.message).await
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -52,6 +67,10 @@ impl Sender {
     }
 
     pub fn send(&self, message: Message) -> Result<()> {
+        self.enqueue(message, true)
+    }
+
+    fn enqueue(&self, message: Message, flush: bool) -> Result<()> {
         let bytes = match &message {
             Message::Text(value) => value.len(),
             Message::Binary(value) | Message::Ping(value) | Message::Pong(value) => value.len(),
@@ -67,6 +86,7 @@ impl Sender {
             self.tx
                 .try_send(Frame {
                     message,
+                    flush,
                     _bytes: permit,
                 })
                 .map_err(|_| Error::message("Connection send budget exceeded"))
@@ -75,6 +95,12 @@ impl Sender {
             self.fail();
         }
         result
+    }
+
+    /// Flush the keepalive Ping together with its immediately following lease heartbeat.
+    pub fn heartbeat(&self) -> Result<()> {
+        self.enqueue(Message::Ping(Default::default()), false)?;
+        self.send(Message::Text(r#"{"type":"heartbeat"}"#.into()))
     }
 
     pub fn json(&self, value: &Value) -> Result<()> {
@@ -107,7 +133,7 @@ impl Sender {
                     .acquire_many_owned(bytes as u32)
                     .await
                     .map_err(|_| Error::message("Connection writer closed"))?;
-                self.tx.send(Frame { message, _bytes: permit })
+                self.tx.send(Frame { message, flush: true, _bytes: permit })
                     .await
                     .map_err(|_| Error::message("Connection writer closed"))
             } => result,
@@ -118,6 +144,32 @@ impl Sender {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn lease_heartbeat_flushes_both_websocket_frames_in_order() {
+        use futures_util::{FutureExt, StreamExt};
+        use tokio_tungstenite::{WebSocketStream, tungstenite::protocol::Role};
+
+        let (client_io, server_io) = tokio::io::duplex(1024);
+        let client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let (mut sink, _) = client.split();
+        let mut peer = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let (sender, mut rx, _) = channel();
+        sender.heartbeat().unwrap();
+        assert_eq!(sender.tx.capacity(), MAX_QUEUED_MESSAGES - 2);
+        rx.recv().await.unwrap().write_to(&mut sink).await.unwrap();
+        assert!(peer.next().now_or_never().is_none());
+        rx.recv().await.unwrap().write_to(&mut sink).await.unwrap();
+        assert_eq!(
+            peer.next().await.unwrap().unwrap(),
+            Message::Ping(Default::default())
+        );
+        assert_eq!(
+            peer.next().await.unwrap().unwrap(),
+            Message::Text(r#"{"type":"heartbeat"}"#.into())
+        );
+        assert!(sender.idle());
+    }
 
     #[tokio::test]
     async fn closing_writer_wakes_byte_waiters_with_frames_still_in_flight() {
