@@ -20,6 +20,13 @@ pub trait Socket: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Socket for T {}
 pub type WebSocket = WebSocketStream<MaybeTlsStream<Box<dyn Socket>>>;
 
+fn enable_websocket_nodelay(stream: &TcpStream) {
+    // A second small result can otherwise wait for the peer's delayed ACK.
+    if let Err(error) = stream.set_nodelay(true) {
+        eprintln!("Could not enable TCP_NODELAY on the Agent WebSocket: {error}");
+    }
+}
+
 #[derive(Debug)]
 pub enum WebSocketError {
     Unauthorized(u16),
@@ -491,6 +498,7 @@ impl Network {
                 };
                 let stream = connected
                     .map_err(|_| WebSocketError::Network("Gateway connection failed".into()))?;
+                enable_websocket_nodelay(&stream);
                 Box::new(stream) as Box<dyn Socket>
             };
             let (socket, _) = tokio_tungstenite::client_async_tls_with_config(
@@ -544,6 +552,7 @@ impl Network {
         let tcp = TcpStream::connect((proxy_host, proxy_port))
             .await
             .map_err(|_| WebSocketError::Network("Local proxy connection failed".into()))?;
+        enable_websocket_nodelay(&tcp);
         let mut stream: Box<dyn Socket> = if proxy_scheme == "https" {
             let name = ServerName::try_from(proxy_host.to_owned())
                 .map_err(|_| WebSocketError::Network("Invalid local proxy host".into()))?;
