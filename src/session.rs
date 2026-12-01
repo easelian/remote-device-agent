@@ -259,6 +259,9 @@ async fn session(
         Duration::from_secs(20),
     );
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut idle_pong = tokio::time::interval(Duration::from_secs(4));
+    idle_pong.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut idle_pongs_enabled = false;
     let mut ready = false;
     let mut accepted: Option<crate::cluster::Identity> = None;
     let mut transport_interrupted = false;
@@ -289,10 +292,12 @@ async fn session(
                 }
                 pending_receipts.pop_front();
             },
+            _ = idle_pong.tick(), if idle_pongs_enabled => sender.send_idle_pong(),
             _ = heartbeat.tick(), if ready => {
                 if !alive { break End::Retry { was_ready: true, reason: "Gateway heartbeat timed out".into() }; }
                 alive = false;
-                if sender.heartbeat().is_err() {
+                if idle_pongs_enabled { idle_pong.reset(); }
+                if sender.heartbeat(accepted.is_some()).is_err() {
                     break End::Retry { was_ready: true, reason: "Gateway send budget exceeded".into() };
                 }
             }
@@ -302,7 +307,10 @@ async fn session(
                     Some(Ok(Message::Binary(value))) => value.to_vec(),
                     // Tungstenite queues the matching Pong on read and flushes it
                     // on the next socket poll, even when the application is idle.
-                    Some(Ok(Message::Ping(_))) => continue,
+                    Some(Ok(Message::Ping(_))) => {
+                        if idle_pongs_enabled { idle_pong.reset(); }
+                        continue;
+                    }
                     Some(Ok(Message::Pong(_))) => { alive = true; continue; }
                     Some(Ok(Message::Close(frame))) => {
                         if frame.as_ref().is_some_and(|frame| frame.code == CloseCode::Policy) {
@@ -371,11 +379,21 @@ async fn session(
                     continue;
                 }
                 match value.get("type").and_then(Value::as_str) {
-                    Some("heartbeat") => {},
-                    Some("operation_ack") => runtime.acknowledge(&value),
-                    Some("request") => if runtime.receive(&value, &sender, &active_ids).is_err() {
-                        break End::Retry { was_ready: ready, reason: "Invalid request or send budget exceeded".into() };
-                    },
+                    Some("heartbeat") => {
+                        let enabled = accepted.is_some() && value.get("idle_pong_ms").and_then(Value::as_u64) == Some(4000);
+                        if enabled && !idle_pongs_enabled { idle_pong.reset(); }
+                        idle_pongs_enabled = enabled;
+                    }
+                    Some("operation_ack") => {
+                        runtime.acknowledge(&value);
+                        if idle_pongs_enabled { idle_pong.reset(); }
+                    }
+                    Some("request") => {
+                        if runtime.receive(&value, &sender, &active_ids).is_err() {
+                            break End::Retry { was_ready: ready, reason: "Invalid request or send budget exceeded".into() };
+                        }
+                        if idle_pongs_enabled { idle_pong.reset(); }
+                    }
                     _ => break End::Retry { was_ready: ready, reason: "Invalid Gateway message".into() },
                 }
             }

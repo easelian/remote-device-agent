@@ -71,36 +71,47 @@ impl Sender {
     }
 
     fn enqueue(&self, message: Message, flush: bool) -> Result<()> {
+        self.try_enqueue(message, flush).inspect_err(|_| self.fail())
+    }
+
+    fn try_enqueue(&self, message: Message, flush: bool) -> Result<()> {
         let bytes = match &message {
             Message::Text(value) => value.len(),
             Message::Binary(value) | Message::Ping(value) | Message::Pong(value) => value.len(),
             _ => 0,
         };
-        let result = (|| {
-            if bytes > MAX_FRAME {
-                return Err(Error::message("Result exceeds the transport limit"));
-            }
-            let permit = Arc::clone(&self.bytes)
-                .try_acquire_many_owned(bytes as u32)
-                .map_err(|_| Error::message("Connection send budget exceeded"))?;
-            self.tx
-                .try_send(Frame {
-                    message,
-                    flush,
-                    _bytes: permit,
-                })
-                .map_err(|_| Error::message("Connection send budget exceeded"))
-        })();
-        if result.is_err() {
-            self.fail();
+        if bytes > MAX_FRAME {
+            return Err(Error::message("Result exceeds the transport limit"));
         }
-        result
+        let permit = Arc::clone(&self.bytes)
+            .try_acquire_many_owned(bytes as u32)
+            .map_err(|_| Error::message("Connection send budget exceeded"))?;
+        self.tx
+            .try_send(Frame {
+                message,
+                flush,
+                _bytes: permit,
+            })
+            .map_err(|_| Error::message("Connection send budget exceeded"))
     }
 
     /// Flush the keepalive Ping together with its immediately following lease heartbeat.
-    pub fn heartbeat(&self) -> Result<()> {
+    pub fn heartbeat(&self, clustered: bool) -> Result<()> {
         self.enqueue(Message::Ping(Default::default()), false)?;
-        self.send(Message::Text(r#"{"type":"heartbeat"}"#.into()))
+        let payload = if clustered {
+            r#"{"type":"heartbeat","idle_pong_ms":4000}"#
+        } else {
+            r#"{"type":"heartbeat"}"#
+        };
+        self.send(Message::Text(payload.into()))
+    }
+
+    pub fn send_idle_pong(&self) {
+        if self.idle() {
+            // A competing result may claim the writer between this check and enqueue.
+            // Skipping this optional frame leaves the Core's normal probe available.
+            let _ = self.try_enqueue(Message::Pong(b"rdh-idle".as_slice().into()), true);
+        }
     }
 
     pub fn json(&self, value: &Value) -> Result<()> {
@@ -155,7 +166,7 @@ mod tests {
         let (mut sink, _) = client.split();
         let mut peer = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
         let (sender, mut rx, _) = channel();
-        sender.heartbeat().unwrap();
+        sender.heartbeat(false).unwrap();
         assert_eq!(sender.tx.capacity(), MAX_QUEUED_MESSAGES - 2);
         rx.recv().await.unwrap().write_to(&mut sink).await.unwrap();
         assert!(peer.next().now_or_never().is_none());
@@ -169,6 +180,27 @@ mod tests {
             Message::Text(r#"{"type":"heartbeat"}"#.into())
         );
         assert!(sender.idle());
+    }
+
+    #[tokio::test]
+    async fn idle_pong_yields_to_application_frames_without_failing_the_connection() {
+        let (sender, mut rx, failed) = channel();
+        sender.heartbeat(true).unwrap();
+        sender.send_idle_pong();
+        assert!(matches!(rx.recv().await.unwrap().message, Message::Ping(_)));
+        assert_eq!(rx.recv().await.unwrap().message,
+            Message::Text(r#"{"type":"heartbeat","idle_pong_ms":4000}"#.into()));
+        assert!(rx.try_recv().is_err());
+        sender.send_idle_pong();
+        let frame = rx.recv().await.unwrap();
+        assert!(frame.flush);
+        assert_eq!(frame.message, Message::Pong(b"rdh-idle".as_slice().into()));
+        sender.send_idle_pong();
+        assert!(rx.try_recv().is_err());
+        drop(frame);
+        rx.close();
+        sender.send_idle_pong();
+        assert!(!*failed.borrow());
     }
 
     #[tokio::test]
