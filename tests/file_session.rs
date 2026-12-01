@@ -77,6 +77,19 @@ impl Peer {
         }
         assert_eq!(hello["info"]["allow_shell"], false);
         assert_eq!(hello["info"]["allow_write"], true);
+        // An extra reply to the first Ping would arrive in place of the next Pong.
+        for nonce in [b"one", b"two", b"end"] {
+            peer.socket
+                .send(Message::Ping(nonce.to_vec().into()))
+                .await
+                .unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(2), peer.socket.next())
+                .await
+                .expect("Agent did not acknowledge a Ping")
+                .expect("Agent closed before acknowledging a Ping")
+                .unwrap();
+            assert_eq!(reply, Message::Pong(nonce.to_vec().into()));
+        }
         peer.send(json!({"type":"ready","device_id":"file-session"}))
             .await;
         (peer, hello)
