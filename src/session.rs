@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tokio::{sync::watch, time::Instant};
 use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
@@ -224,7 +224,7 @@ async fn session(
     let active_ids = Arc::new(Mutex::new(HashSet::new()));
     let mut writer = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
-            if tokio::time::timeout(Duration::from_secs(5), sink.send(frame.message))
+            if tokio::time::timeout(Duration::from_secs(5), frame.write_to(&mut sink))
                 .await
                 .map_err(|_| ())?
                 .is_err()
@@ -292,8 +292,7 @@ async fn session(
             _ = heartbeat.tick(), if ready => {
                 if !alive { break End::Retry { was_ready: true, reason: "Gateway heartbeat timed out".into() }; }
                 alive = false;
-                if sender.send(Message::Ping(Vec::new().into())).is_err()
-                    || sender.json(&json!({"type":"heartbeat"})).is_err() {
+                if sender.heartbeat().is_err() {
                     break End::Retry { was_ready: true, reason: "Gateway send budget exceeded".into() };
                 }
             }
@@ -488,6 +487,7 @@ pub async fn run(
 mod admission_tests {
     use super::*;
     use axum::{Json, Router, http::HeaderMap, routing::post};
+    use futures_util::SinkExt;
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
