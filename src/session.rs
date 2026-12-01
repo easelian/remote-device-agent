@@ -300,12 +300,9 @@ async fn session(
                 let raw = match message {
                     Some(Ok(Message::Text(value))) => value.as_bytes().to_vec(),
                     Some(Ok(Message::Binary(value))) => value.to_vec(),
-                    Some(Ok(Message::Ping(payload))) => {
-                        if sender.send(Message::Pong(payload)).is_err() {
-                            break End::Retry { was_ready: ready, reason: "Gateway send budget exceeded".into() };
-                        }
-                        continue;
-                    }
+                    // Tungstenite queues the matching Pong on read and flushes it
+                    // on the next socket poll, even when the application is idle.
+                    Some(Ok(Message::Ping(_))) => continue,
                     Some(Ok(Message::Pong(_))) => { alive = true; continue; }
                     Some(Ok(Message::Close(frame))) => {
                         if frame.as_ref().is_some_and(|frame| frame.code == CloseCode::Policy) {
