@@ -95,9 +95,11 @@ impl Sender {
             .map_err(|_| Error::message("Connection send budget exceeded"))
     }
 
-    /// Flush the keepalive Ping together with its immediately following lease heartbeat.
-    pub fn heartbeat(&self, clustered: bool) -> Result<()> {
-        self.enqueue(Message::Ping(Default::default()), false)?;
+    /// Flush the optional transport probe together with the application heartbeat.
+    pub fn heartbeat(&self, clustered: bool, probe_now: bool) -> Result<()> {
+        if probe_now {
+            self.enqueue(Message::Ping(Default::default()), false)?;
+        }
         let payload = if clustered {
             r#"{"type":"heartbeat","idle_pong_ms":4000}"#
         } else {
@@ -166,7 +168,7 @@ mod tests {
         let (mut sink, _) = client.split();
         let mut peer = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
         let (sender, mut rx, _) = channel();
-        sender.heartbeat(false).unwrap();
+        sender.heartbeat(false, true).unwrap();
         assert_eq!(sender.tx.capacity(), MAX_QUEUED_MESSAGES - 2);
         rx.recv().await.unwrap().write_to(&mut sink).await.unwrap();
         assert!(peer.next().now_or_never().is_none());
@@ -183,9 +185,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn negotiated_heartbeat_flushes_without_an_immediate_ping() {
+        let (sender, mut rx, _) = channel();
+        sender.heartbeat(true, false).unwrap();
+        let frame = rx.recv().await.unwrap();
+        assert!(frame.flush);
+        assert_eq!(frame.message, Message::Text(r#"{"type":"heartbeat","idle_pong_ms":4000}"#.into()));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn idle_pong_yields_to_application_frames_without_failing_the_connection() {
         let (sender, mut rx, failed) = channel();
-        sender.heartbeat(true).unwrap();
+        sender.heartbeat(true, true).unwrap();
         sender.send_idle_pong();
         assert!(matches!(rx.recv().await.unwrap().message, Message::Ping(_)));
         assert_eq!(rx.recv().await.unwrap().message,
