@@ -262,6 +262,10 @@ async fn session(
     let mut idle_pong = tokio::time::interval(Duration::from_secs(4));
     idle_pong.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut idle_pongs_enabled = false;
+    // A negotiated heartbeat reply usually confirms the peer before a transport probe is needed.
+    let fallback_ping = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(fallback_ping);
+    let mut fallback_armed = false;
     let mut ready = false;
     let mut accepted: Option<crate::cluster::Identity> = None;
     let mut transport_interrupted = false;
@@ -293,11 +297,21 @@ async fn session(
                 pending_receipts.pop_front();
             },
             _ = idle_pong.tick(), if idle_pongs_enabled => sender.send_idle_pong(),
+            _ = &mut fallback_ping, if fallback_armed => {
+                fallback_armed = false;
+                if sender.send(Message::Ping(Default::default())).is_err() {
+                    break End::Retry { was_ready: true, reason: "Gateway send budget exceeded".into() };
+                }
+            }
             _ = heartbeat.tick(), if ready => {
                 if !alive { break End::Retry { was_ready: true, reason: "Gateway heartbeat timed out".into() }; }
                 alive = false;
-                if idle_pongs_enabled { idle_pong.reset(); }
-                if sender.heartbeat(accepted.is_some()).is_err() {
+                if idle_pongs_enabled {
+                    idle_pong.reset();
+                    fallback_ping.as_mut().reset(Instant::now() + Duration::from_secs(8));
+                    fallback_armed = true;
+                }
+                if sender.heartbeat(accepted.is_some(), !idle_pongs_enabled).is_err() {
                     break End::Retry { was_ready: true, reason: "Gateway send budget exceeded".into() };
                 }
             }
@@ -311,7 +325,11 @@ async fn session(
                         if idle_pongs_enabled { idle_pong.reset(); }
                         continue;
                     }
-                    Some(Ok(Message::Pong(_))) => { alive = true; continue; }
+                    Some(Ok(Message::Pong(_))) => {
+                        alive = true;
+                        fallback_armed = false;
+                        continue;
+                    }
                     Some(Ok(Message::Close(frame))) => {
                         if frame.as_ref().is_some_and(|frame| frame.code == CloseCode::Policy) {
                             break End::Authorization("Gateway authorization was revoked or the connection was rejected".into());
@@ -380,6 +398,10 @@ async fn session(
                 }
                 match value.get("type").and_then(Value::as_str) {
                     Some("heartbeat") => {
+                        if idle_pongs_enabled {
+                            alive = true;
+                            fallback_armed = false;
+                        }
                         let enabled = accepted.is_some() && value.get("idle_pong_ms").and_then(Value::as_u64) == Some(4000);
                         if enabled && !idle_pongs_enabled { idle_pong.reset(); }
                         idle_pongs_enabled = enabled;
