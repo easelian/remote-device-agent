@@ -34,6 +34,12 @@ enum End {
 }
 
 const RECOVERY_BUDGET: Duration = Duration::from_secs(10);
+const FAST_ACTIVATION_BUDGET: Duration = Duration::from_secs(2);
+
+fn bounded_activation_deadline(original: Instant, absolute: Instant, now: Instant) -> Option<Instant> {
+    (absolute > now).then(|| original.max(absolute.min(now + FAST_ACTIVATION_BUDGET)))
+}
+
 const FIRST_RETRY_MS: u64 = 1_000;
 
 struct RetryDelays {
@@ -375,6 +381,13 @@ async fn session(
                             if !runtime.bind_cluster(generation,identity.clone(),sender.clone()) {
                                 break End::Retry{was_ready:false,reason:"Cluster control generation was rejected".into()};
                             }
+                            // Extend once for authenticated Core activation. Never shorten
+                            // the attempt's existing 4-second window or pass the absolute budget.
+                            if let (Some(original), Some(absolute)) = (core_deadline, state.fast_deadline()) {
+                                if let Some(deadline) = bounded_activation_deadline(original, absolute, Instant::now()) {
+                                    ready_deadline.as_mut().reset(deadline);
+                                }
+                            }
                             accepted=Some(identity);
                             continue;
                         }
@@ -522,6 +535,17 @@ pub async fn run(
 
 #[cfg(all(test, target_os = "linux"))]
 mod admission_tests {
+    #[test]
+    fn activation_deadline_preserves_attempt_window_and_absolute_budget() {
+        let now = Instant::now();
+        let original = now + Duration::from_secs(4);
+        let absolute = now + Duration::from_secs(10);
+        assert_eq!(bounded_activation_deadline(original, absolute, now), Some(original));
+        let tight = now + Duration::from_millis(1500);
+        assert_eq!(bounded_activation_deadline(now + Duration::from_secs(1), tight, now), Some(tight));
+        assert_eq!(bounded_activation_deadline(original, now - Duration::from_millis(1), now), None);
+    }
+
     use super::*;
     use axum::{Json, Router, http::HeaderMap, routing::post};
     use futures_util::SinkExt;
@@ -806,6 +830,16 @@ mod admission_tests {
             assert_eq!(hello["version"], 1);
             assert_eq!(hello["cluster"]["version"], 1);
             assert!(hello["cluster"].get("access_ticket").is_none());
+            let identity = json!({"device_id":"admission-test","node_id":"node","boot_id":"boot",
+                "connection_id":"connection","generation":1,
+                "instance_id":hello["info"]["capabilities"]["operation_receipts"]["instance_id"]});
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            socket.send(Message::Text(json!({"type":"ready","cluster":identity}).to_string().into())).await.unwrap();
+            let acknowledgement = socket.next().await.unwrap().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(acknowledgement.to_text().unwrap()).unwrap(),
+                json!({"type":"ready_ack","cluster":identity}));
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            socket.send(Message::Text(json!({"type":"active","cluster":identity}).to_string().into())).await.unwrap();
             socket
                 .send(Message::Close(Some(
                     tokio_tungstenite::tungstenite::protocol::CloseFrame {
@@ -818,15 +852,11 @@ mod admission_tests {
         });
         let network = Network::new(None, None, "", None).unwrap();
         let (_stop, mut shutdown) = watch::channel(false);
+        let mut state = SessionState::new();
+        state.recovery_started = Some(Instant::now() - RECOVERY_BUDGET + Duration::from_secs(8));
         let outcome = tokio::time::timeout(
             Duration::from_secs(5),
-            session(
-                &network,
-                &config,
-                &runtime,
-                &mut shutdown,
-                &mut SessionState::new(),
-            ),
+            session(&network, &config, &runtime, &mut shutdown, &mut state),
         )
         .await
         .unwrap();
