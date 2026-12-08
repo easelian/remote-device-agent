@@ -377,6 +377,22 @@ pub fn config_base() -> Result<PathBuf> {
     Ok(home_directory()?.join(".config"))
 }
 
+/// Base for the Agent's private state, including its audit directory.
+pub(crate) fn state_base() -> Result<PathBuf> {
+    if let Some(base) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(base));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(base) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(base));
+        }
+        Ok(home_directory()?.join("AppData/Local"))
+    }
+    #[cfg(not(windows))]
+    Ok(home_directory()?.join(".local/state"))
+}
+
 fn absolute_config_path(value: &str) -> Result<PathBuf> {
     let path = if value == "~" {
         home_directory()?
