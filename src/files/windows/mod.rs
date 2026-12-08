@@ -271,6 +271,18 @@ fn snapshot(file: &File) -> Result<Snapshot, String> {
     })
 }
 
+/// Metadata-only lookup for private-root admission. Use the same volume/file
+/// identity and FAT-family fallback as the pinned file-service handles.
+pub(crate) fn directory_id(path: &std::path::Path) -> io::Result<(u64, u128)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let file = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let id = snapshot(&file).map_err(io::Error::other)?.identity;
+    Ok((id.volume, id.id))
+}
+
 fn public_directory(file: &File) -> Result<(), String> {
     // A short NTFS name can bypass a textual component check. Ask the kernel
     // for the normalized path of the held directory before traversing it.

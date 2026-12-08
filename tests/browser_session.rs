@@ -391,7 +391,9 @@ fn policy_peer(root: &std::path::Path, browser: Value) -> Peer {
 /// A peer for a device with the given local policy, with or without a shell.
 /// Fails where the device could not start with that policy.
 fn device_peer(root: &std::path::Path, policy: Value, shell: bool) -> Result<Peer, String> {
-    let config = DeviceConfig::parse(json!({"gateway_url":"http://127.0.0.1:8123","device_id":"profile-test","token":"x".repeat(48),"roots":rdh_agent::config::local_roots(&[format!("work={}", root.display())]).unwrap(),"allow_write":false,"allow_shell":shell})).unwrap();
+    let work = root.join("shared-work");
+    std::fs::create_dir_all(&work).unwrap();
+    let config = DeviceConfig::parse(json!({"gateway_url":"http://127.0.0.1:8123","device_id":"profile-test","token":"x".repeat(48),"roots":rdh_agent::config::local_roots(&[format!("work={}", work.display())]).unwrap(),"allow_write":false,"allow_shell":shell})).unwrap();
     let policy = Policy::parse(&policy, &config).map_err(|error| error.to_string())?;
     let runtime =
         Runtime::with_config_path(config, policy, None, None, Some(&root.join("device.json")))

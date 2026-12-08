@@ -88,48 +88,39 @@ pub fn prepare_options(choose_directory: bool) -> Result<Options> {
     if !choose_directory {
         return Ok(options);
     }
+    if let Some(raw) = read_optional(&path)? {
+        let config = DeviceConfig::parse(serde_json::from_slice(&raw)?)?;
+        options.server = config.gateway_url;
+        options.roots = config.roots;
+        // Never substitute different roots for an existing authorization.
+        return Ok(options);
+    }
+    let pending = read_optional(&sidecar(&path, ".pairing.json"))?;
     let saved = read_optional(&settings_path)?
         .map(|raw| serde_json::from_slice::<Settings>(&raw))
         .transpose()?;
-    let roots = if let Some(raw) = read_optional(&path)? {
-        let config = DeviceConfig::parse(serde_json::from_slice(&raw)?)?;
-        options.server = config.gateway_url.clone();
-        config.roots
-    } else if let Some(saved) = saved.as_ref().filter(|s| !s.roots.is_empty()) {
-        local_roots(
+    if let Some(saved) = saved.filter(|s| !s.roots.is_empty()) {
+        let roots = local_roots(
             &saved
                 .roots
                 .iter()
                 .map(|(name, path)| format!("{name}={path}"))
                 .collect::<Vec<_>>(),
-        )?
-    } else {
-        if !std::io::stdin().is_terminal() {
-            return Err(Error::message(
-                "Run rdh once in an interactive terminal to choose the directory to share",
-            ));
+        )?;
+        match crate::private_roots::check(&roots, Some(&path)) {
+            Ok(()) => options.roots = roots,
+            Err(error) if pending.is_some() => {
+                return Err(Error::message(format!(
+                    "{error} Run rdh unbind to cancel the pending binding before choosing different roots."
+                )));
+            }
+            Err(error) => eprintln!("The previously selected directory cannot be reused: {error}"),
         }
-        let cwd = std::env::current_dir()?;
-        println!(
-            "Choose the directory this device may expose. File tools stay within this directory; shell access, if approved, uses your OS account permissions."
-        );
-        print!("Directory [{}]: ", cwd.display());
-        std::io::stdout().flush()?;
-        let mut line = String::new();
-        if std::io::stdin().read_line(&mut line)? == 0 {
-            return Err(Error::message("Directory selection cancelled"));
-        }
-        let directory = if line.trim().is_empty() {
-            cwd.to_string_lossy().into_owned()
-        } else {
-            line.trim().to_owned()
-        };
-        local_roots(&[format!("work={directory}")])?
-    };
-    options.roots = roots;
-    if read_optional(&path)?.is_none()
-        && let Some(raw) = read_optional(&sidecar(&path, ".pairing.json"))?
-    {
+    }
+    if options.roots.is_empty() {
+        options.roots = prompt_roots(&path)?;
+    }
+    if let Some(raw) = pending {
         let pending: serde_json::Value = serde_json::from_slice(&raw)?;
         options.server = crate::config::validate_gateway(
             pending["server"]
@@ -138,6 +129,39 @@ pub fn prepare_options(choose_directory: bool) -> Result<Options> {
         )?;
     }
     Ok(options)
+}
+
+fn prompt_roots(config: &Path) -> Result<BTreeMap<String, String>> {
+    if !std::io::stdin().is_terminal() {
+        return Err(Error::message(
+            "Run rdh once in an interactive terminal to choose the directory to share",
+        ));
+    }
+    println!(
+        "Choose the directory this device may expose. File tools stay within this directory; shell access, if approved, uses your OS account permissions."
+    );
+    let default = local_roots(&[])?;
+    let offer_default = crate::private_roots::check(&default, Some(config)).is_ok();
+    if offer_default {
+        print!("Directory [{}]: ", default["work"]);
+    } else {
+        print!("Enter an existing project directory outside Agent private state (no default): ");
+    }
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line)? == 0 {
+        return Err(Error::message("Directory selection cancelled"));
+    }
+    if line.trim().is_empty() {
+        return if offer_default {
+            Ok(default)
+        } else {
+            Err(Error::message(
+                "No directory selected. Run rdh again and enter an existing project directory separate from Agent private state.",
+            ))
+        };
+    }
+    local_roots(&[format!("work={}", line.trim())])
 }
 
 pub(crate) fn save_roots(roots: &BTreeMap<String, String>) -> Result<()> {

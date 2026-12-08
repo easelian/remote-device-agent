@@ -13,6 +13,7 @@ mod json_number;
 pub mod network;
 pub mod pairing;
 pub mod policy;
+mod private_roots;
 mod process_identity;
 pub mod processes;
 pub mod profile_lock;
