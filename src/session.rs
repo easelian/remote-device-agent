@@ -36,7 +36,11 @@ enum End {
 const RECOVERY_BUDGET: Duration = Duration::from_secs(10);
 const FAST_ACTIVATION_BUDGET: Duration = Duration::from_secs(2);
 
-fn bounded_activation_deadline(original: Instant, absolute: Instant, now: Instant) -> Option<Instant> {
+fn bounded_activation_deadline(
+    original: Instant,
+    absolute: Instant,
+    now: Instant,
+) -> Option<Instant> {
     (absolute > now).then(|| original.max(absolute.min(now + FAST_ACTIVATION_BUDGET)))
 }
 
@@ -374,7 +378,7 @@ async fn session(
                             break End::Retry{was_ready:false,reason:"Invalid cluster connection identity".into()};
                         };
                         if let Some(current)=&accepted {
-                            if current!=&identity {
+                            if current!=&identity || !runtime.activate_cluster(generation) {
                                 break End::Retry{was_ready:false,reason:"Cluster did not confirm activation".into()};
                             }
                         } else {
@@ -383,10 +387,10 @@ async fn session(
                             }
                             // Extend once for authenticated Core activation. Never shorten
                             // the attempt's existing 4-second window or pass the absolute budget.
-                            if let (Some(original), Some(absolute)) = (core_deadline, state.fast_deadline()) {
-                                if let Some(deadline) = bounded_activation_deadline(original, absolute, Instant::now()) {
-                                    ready_deadline.as_mut().reset(deadline);
-                                }
+                            if let (Some(original), Some(absolute)) = (core_deadline, state.fast_deadline())
+                                && let Some(deadline) = bounded_activation_deadline(original, absolute, Instant::now())
+                            {
+                                ready_deadline.as_mut().reset(deadline);
                             }
                             accepted=Some(identity);
                             continue;
@@ -540,10 +544,19 @@ mod admission_tests {
         let now = Instant::now();
         let original = now + Duration::from_secs(4);
         let absolute = now + Duration::from_secs(10);
-        assert_eq!(bounded_activation_deadline(original, absolute, now), Some(original));
+        assert_eq!(
+            bounded_activation_deadline(original, absolute, now),
+            Some(original)
+        );
         let tight = now + Duration::from_millis(1500);
-        assert_eq!(bounded_activation_deadline(now + Duration::from_secs(1), tight, now), Some(tight));
-        assert_eq!(bounded_activation_deadline(original, now - Duration::from_millis(1), now), None);
+        assert_eq!(
+            bounded_activation_deadline(now + Duration::from_secs(1), tight, now),
+            Some(tight)
+        );
+        assert_eq!(
+            bounded_activation_deadline(original, now - Duration::from_millis(1), now),
+            None
+        );
     }
 
     use super::*;
@@ -834,12 +847,28 @@ mod admission_tests {
                 "connection_id":"connection","generation":1,
                 "instance_id":hello["info"]["capabilities"]["operation_receipts"]["instance_id"]});
             tokio::time::sleep(Duration::from_millis(1500)).await;
-            socket.send(Message::Text(json!({"type":"ready","cluster":identity}).to_string().into())).await.unwrap();
+            socket
+                .send(Message::Text(
+                    json!({"type":"ready","cluster":identity})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
             let acknowledgement = socket.next().await.unwrap().unwrap();
-            assert_eq!(serde_json::from_str::<Value>(acknowledgement.to_text().unwrap()).unwrap(),
-                json!({"type":"ready_ack","cluster":identity}));
+            assert_eq!(
+                serde_json::from_str::<Value>(acknowledgement.to_text().unwrap()).unwrap(),
+                json!({"type":"ready_ack","cluster":identity})
+            );
             tokio::time::sleep(Duration::from_millis(900)).await;
-            socket.send(Message::Text(json!({"type":"active","cluster":identity}).to_string().into())).await.unwrap();
+            socket
+                .send(Message::Text(
+                    json!({"type":"active","cluster":identity})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
             socket
                 .send(Message::Close(Some(
                     tokio_tungstenite::tungstenite::protocol::CloseFrame {

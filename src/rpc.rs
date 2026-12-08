@@ -153,6 +153,13 @@ impl Drop for Flight {
     }
 }
 
+struct Connection {
+    generation: u64,
+    sender: Sender,
+    // Cluster ready publishes the receipt sender before active restores online work.
+    online: bool,
+}
+
 pub struct Runtime {
     config: DeviceConfig,
     policy: Policy,
@@ -176,7 +183,7 @@ pub struct Runtime {
     finished: Notify,
     generation: AtomicU64,
     offline_epoch: AtomicU64,
-    connection: Mutex<Option<(u64, Sender)>>,
+    connection: Mutex<Option<Connection>>,
     control_fence: Mutex<crate::cluster::Fence>,
     #[cfg(test)]
     completion_gate: Mutex<Option<Arc<CompletionGate>>>,
@@ -327,33 +334,23 @@ impl Runtime {
         if fence.highest.is_some() {
             return false;
         }
-        if !self.install_connection(generation, sender, None) {
+        let Ok(mut connection) = self.connection.lock() else {
             return false;
-        }
-        drop(fence);
+        };
+        self.mark_online();
+        *connection = Some(Connection {
+            generation,
+            sender,
+            online: true,
+        });
         true
     }
 
-    fn install_connection(&self, generation: u64, sender: Sender, first: Option<&Value>) -> bool {
-        {
-            let Ok(mut connection) = self.connection.lock() else {
-                return false;
-            };
-            #[cfg(test)]
-            if let Some(gate) = self.connection_gate.lock().unwrap().clone() {
-                gate.wait();
-            }
-            // Completion notifications acquire this same lock before cloning
-            // the sender. Publish it only after the handshake is queued.
-            if first.is_some_and(|value| sender.json(value).is_err()) {
-                return false;
-            }
-            self.offline_epoch.fetch_add(1, Ordering::AcqRel);
-            self.processes.mark_online();
-            self.browsers.mark_online();
-            *connection = Some((generation, sender));
-        }
-        true
+    // Online/offline transitions and expiry are serialized by the connection lock.
+    fn mark_online(&self) {
+        self.offline_epoch.fetch_add(1, Ordering::AcqRel);
+        self.processes.mark_online();
+        self.browsers.mark_online();
     }
 
     pub fn last_cluster_identity(&self) -> Option<crate::cluster::Identity> {
@@ -361,7 +358,7 @@ impl Runtime {
     }
 
     pub fn bind_cluster(
-        &self,
+        self: &Arc<Self>,
         generation: u64,
         identity: crate::cluster::Identity,
         sender: Sender,
@@ -376,14 +373,45 @@ impl Runtime {
             return false;
         }
         let ready_ack = json!({"type":"ready_ack","cluster":identity});
-        if !self.install_connection(generation, sender, Some(&ready_ack)) {
+        let Ok(mut connection) = self.connection.lock() else {
+            return false;
+        };
+        #[cfg(test)]
+        if let Some(gate) = self.connection_gate.lock().unwrap().clone() {
+            gate.wait();
+        }
+        // Queue the ack before publishing the receipt sender or advancing the fence.
+        if sender.json(&ready_ack).is_err() {
             return false;
         }
+        if connection.as_ref().is_some_and(|old| old.online) {
+            // Direct takeover fences the old connection even before its unbind.
+            self.start_offline_grace(OFFLINE_GRACE);
+        }
+        *connection = Some(Connection {
+            generation,
+            sender,
+            online: false,
+        });
         fence.highest = Some(identity.clone());
-        fence.current = Some((generation, identity.clone()));
-        // Admission cannot observe the new sender until this fence unlocks.
-        // A failed handshake enqueue leaves the previous control generation.
-        drop(fence);
+        fence.current = Some((generation, identity));
+        true
+    }
+
+    // The session has verified the active frame's identity. A stale session
+    // cannot restore online work after its local generation was replaced.
+    pub(crate) fn activate_cluster(&self, generation: u64) -> bool {
+        let Ok(mut connection) = self.connection.lock() else {
+            return false;
+        };
+        let Some(current) = connection
+            .as_mut()
+            .filter(|c| c.generation == generation && !c.online)
+        else {
+            return false;
+        };
+        self.mark_online();
+        current.online = true;
         true
     }
 
@@ -412,27 +440,30 @@ impl Runtime {
             fence.current = None;
         }
         if let Ok(mut connection) = self.connection.lock()
-            && connection
-                .as_ref()
-                .is_some_and(|(active, _)| *active == generation)
+            && let Some(old) = connection.take_if(|c| c.generation == generation)
+            && old.online
         {
-            *connection = None;
-            self.processes.mark_offline();
-            self.browsers.pause_all();
-            let epoch = self.offline_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-            let runtime = Arc::downgrade(self);
-            tokio::spawn(async move {
-                tokio::time::sleep(grace).await;
-                if let Some(runtime) = runtime.upgrade() {
-                    runtime.expire_offline(epoch);
-                }
-            });
+            self.start_offline_grace(grace);
         }
+    }
+
+    fn start_offline_grace(self: &Arc<Self>, grace: Duration) {
+        self.processes.mark_offline();
+        self.browsers.pause_all();
+        let epoch = self.offline_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let runtime = Arc::downgrade(self);
+        let deadline = tokio::time::Instant::now() + grace;
+        tokio::spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+            if let Some(runtime) = runtime.upgrade() {
+                runtime.expire_offline(epoch);
+            }
+        });
     }
 
     fn expire_offline(&self, epoch: u64) {
         if let Ok(connection) = self.connection.lock()
-            && connection.is_none()
+            && connection.as_ref().is_none_or(|c| !c.online)
             && self.offline_epoch.load(Ordering::Acquire) == epoch
         {
             self.processes.stop_offline_jobs();
@@ -452,7 +483,7 @@ impl Runtime {
             .connection
             .lock()
             .ok()
-            .and_then(|connection| connection.as_ref().map(|(_, sender)| sender.clone()));
+            .and_then(|connection| connection.as_ref().map(|c| c.sender.clone()));
         let Some(sender) = sender else {
             return;
         };
@@ -1687,7 +1718,16 @@ mod tests {
         assert_eq!(runtime.last_cluster_identity(), Some(first.clone()));
         assert!(runtime.begin_control(Some(&first)));
         assert!(!runtime.begin_control(Some(&second)));
-        assert_eq!(runtime.connection.lock().unwrap().as_ref().unwrap().0, 1);
+        assert_eq!(
+            runtime
+                .connection
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .generation,
+            1
+        );
         assert!(runtime.shutdown().await);
     }
 
@@ -2047,6 +2087,67 @@ mod tests {
         assert_eq!(receipt["execution_state"], "succeeded");
         assert_eq!(receipt["error_code"], "audit_write_failed");
         assert!(receipt["result_summary"]["sha256"].is_string());
+        assert!(runtime.shutdown().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cluster_offline_grace_is_cancelled_only_by_active() {
+        let fixture = Fixture::new();
+        let runtime = fixture.runtime(None);
+        let (sender, _rx, _) = channel();
+        let ready = |generation| {
+            assert!(runtime.bind_cluster(
+                generation,
+                cluster_identity(&runtime, generation as i64),
+                sender.clone(),
+            ));
+        };
+        let process = |operation: &str, params: Value| {
+            runtime.processes.dispatch(
+                operation,
+                &params,
+                "offline-test",
+                Instant::now() + Duration::from_secs(5),
+                &runtime.closing,
+            )
+        };
+        let start = || {
+            process(
+                "start_process",
+                json!({"root":"work", "command":"/bin/sleep 60", "wait_seconds":0}),
+            )
+        };
+        ready(1);
+        assert!(runtime.activate_cluster(1));
+        let job = start().unwrap();
+        let status =
+            || process("read_process", json!({"job_id":job["job_id"]})).unwrap()["status"].clone();
+
+        runtime.unbind(1);
+        tokio::time::sleep(Duration::from_secs(250)).await;
+        ready(2);
+        assert_eq!(start().unwrap_err().code, "operation_busy");
+        assert!(runtime.activate_cluster(2));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(status(), "running", "active must cancel the old deadline");
+
+        runtime.unbind(2);
+        let deadline = tokio::time::Instant::now() + OFFLINE_GRACE;
+        for generation in [3, 4] {
+            tokio::time::sleep(Duration::from_secs(100)).await;
+            ready(generation);
+            runtime.unbind(generation); // No active: the deadline must not move.
+        }
+        ready(5); // A sender remains published across the original deadline.
+        assert!(!runtime.activate_cluster(4));
+        tokio::time::sleep_until(deadline - Duration::from_secs(1)).await;
+        assert_eq!(status(), "running");
+        tokio::time::sleep_until(deadline + Duration::from_secs(1)).await;
+        assert_eq!(status(), "terminated");
+        assert!(runtime.activate_cluster(5));
+        assert_eq!(start().unwrap()["status"], "running");
+
+        tokio::time::resume();
         assert!(runtime.shutdown().await);
     }
 
