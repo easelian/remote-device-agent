@@ -71,7 +71,8 @@ impl Sender {
     }
 
     fn enqueue(&self, message: Message, flush: bool) -> Result<()> {
-        self.try_enqueue(message, flush).inspect_err(|_| self.fail())
+        self.try_enqueue(message, flush)
+            .inspect_err(|_| self.fail())
     }
 
     fn try_enqueue(&self, message: Message, flush: bool) -> Result<()> {
@@ -190,7 +191,10 @@ mod tests {
         sender.heartbeat(true, false).unwrap();
         let frame = rx.recv().await.unwrap();
         assert!(frame.flush);
-        assert_eq!(frame.message, Message::Text(r#"{"type":"heartbeat","idle_pong_ms":4000}"#.into()));
+        assert_eq!(
+            frame.message,
+            Message::Text(r#"{"type":"heartbeat","idle_pong_ms":4000}"#.into())
+        );
         assert!(rx.try_recv().is_err());
     }
 
@@ -200,8 +204,10 @@ mod tests {
         sender.heartbeat(true, true).unwrap();
         sender.send_idle_pong();
         assert!(matches!(rx.recv().await.unwrap().message, Message::Ping(_)));
-        assert_eq!(rx.recv().await.unwrap().message,
-            Message::Text(r#"{"type":"heartbeat","idle_pong_ms":4000}"#.into()));
+        assert_eq!(
+            rx.recv().await.unwrap().message,
+            Message::Text(r#"{"type":"heartbeat","idle_pong_ms":4000}"#.into())
+        );
         assert!(rx.try_recv().is_err());
         sender.send_idle_pong();
         let frame = rx.recv().await.unwrap();
