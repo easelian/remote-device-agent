@@ -11,6 +11,9 @@ use std::collections::BTreeMap;
 #[cfg(all(target_os = "macos", feature = "experimental-macos-files"))]
 mod macos;
 
+#[cfg(all(windows, feature = "experimental-windows-files"))]
+pub(crate) use native::directory_id;
+
 pub const MUTATION_DEADLINE_EXPIRED: &str = "File mutation deadline expired before execution";
 pub const MUTATION_SHUTTING_DOWN: &str = "Agent is shutting down; file mutation was not started";
 pub const FILE_EXISTS: &str = "File already exists";

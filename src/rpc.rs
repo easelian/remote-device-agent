@@ -211,6 +211,10 @@ impl Runtime {
     ) -> Result<Arc<Self>> {
         let files =
             Arc::new(Files::new(&config.roots, config.allow_write).map_err(Error::message)?);
+        // Check after pinning the roots, before any operation (including either
+        // search backend) can use the handles. The file service revalidates its
+        // pinned root identity when opening paths.
+        crate::private_roots::check(&config.roots, config_path)?;
         let searches = Searches::new(Arc::clone(&files));
         let sandbox = Arc::new(Sandbox::prepare(&config, &policy, config_path)?);
         let exit_hook: Option<ExitHook> = audit.as_ref().map(|audit| {

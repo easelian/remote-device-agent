@@ -17,6 +17,8 @@ mod platform;
 #[cfg(all(windows, feature = "experimental-windows-processes"))]
 pub(super) use platform::Opened as WindowsDirectory;
 pub(super) use platform::Root;
+#[cfg(windows)]
+pub(crate) use platform::directory_id;
 use platform::{Opened, Parent, entries_bounded, make_directories, read_existing, write_atomic};
 
 const MAX_FILE: usize = 1024 * 1024;

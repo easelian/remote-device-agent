@@ -59,15 +59,22 @@ Run the Agent in an interactive terminal:
 rdh
 ```
 
-On first run, choose the directory to share. Press Enter to accept the displayed
-current directory. The Agent saves this selection in local `settings.json`,
+On first run, choose a project directory to share. Press Enter only if a default
+is displayed. The Agent refuses to share a directory containing its private
+binding or state, or a directory inside a private state tree, even read-only.
+For example, share the project rather than your entire home directory.
+The Agent saves this selection in local `settings.json`,
 prints a pairing code and verification link, and attempts to open the browser.
 Review the device, shared directory and permissions there before approving.
 If the browser does not open, use the printed link.
 
 A bound Agent reuses its saved identity and roots without opening the browser.
 It stays connected in the foreground until Ctrl+C or termination. Running `rdh`
-from a different directory does not change the saved shared directory.
+from a different directory does not change the saved shared directory. After an
+upgrade, a binding whose root overlaps private state is refused, not silently
+narrowed. To replace this binding, finish any running work, use `rdh unbind` to
+revoke it, then run `rdh` in a local terminal and choose a separate project
+when prompted. The replacement requires browser approval again.
 
 The public commands are:
 

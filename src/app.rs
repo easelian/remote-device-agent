@@ -5,7 +5,7 @@ use tokio::sync::watch;
 
 use crate::audit::AuditLog;
 use crate::binding::{self, Options};
-use crate::config::{DeviceConfig, home_directory, same_hub};
+use crate::config::{DeviceConfig, same_hub};
 use crate::error::{Error, Result};
 use crate::network::Network;
 use crate::policy::Policy;
@@ -14,21 +14,7 @@ use crate::startup::{STARTUP_OPERATIONS, Startup};
 use crate::{pairing, session};
 
 fn audit_directory() -> Result<PathBuf> {
-    let base = if let Some(base) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        PathBuf::from(base)
-    } else {
-        #[cfg(windows)]
-        {
-            std::env::var_os("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .unwrap_or(home_directory()?.join("AppData/Local"))
-        }
-        #[cfg(not(windows))]
-        {
-            home_directory()?.join(".local/state")
-        }
-    };
-    Ok(base.join("remote-device-hub/audit"))
+    Ok(crate::config::state_base()?.join("remote-device-hub/audit"))
 }
 
 pub async fn launch(
@@ -61,6 +47,7 @@ pub async fn launch(
                     "The saved binding belongs to a different Hub",
                 ));
             }
+            crate::private_roots::check(&config.roots, Some(path))?;
             binding::save_roots(&config.roots)?;
             println!("Using saved binding: {}", config.device_id);
             config
@@ -69,6 +56,7 @@ pub async fn launch(
             if options.roots.is_empty() {
                 return Err(Error::message("Choose a local directory before binding"));
             }
+            crate::private_roots::check(&options.roots, Some(path))?;
             binding::save_roots(&options.roots)?;
             println!("Target device: {}", crate::system::info().hostname);
             println!(
