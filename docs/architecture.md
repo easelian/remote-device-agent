@@ -76,6 +76,15 @@ numbers with an integral value, such as `1.0`, are accepted within that range.
 File fingerprints are opaque metadata identifiers, not content hashes. Their
 integer fields retain native precision, and timestamps use Unix milliseconds.
 
+On Linux, replacing or editing an existing file preserves ordinary `user.*`
+attributes on the new inode. The Agent refuses the replacement before rename if
+it cannot preserve the visible attributes safely (for example, an extended ACL,
+capabilities, overlay metadata, or more than 64 attributes or 256 KiB of values).
+It never copies a security label to new content; a visible SELinux label must
+already match. On macOS the Agent conservatively refuses replacement when it sees
+extended attributes rather than silently discarding them. These checks do not
+turn replacement into an in-place edit or preserve hard-link relationships.
+
 ## State and resource lifetime
 
 | State | Storage and lifetime |
