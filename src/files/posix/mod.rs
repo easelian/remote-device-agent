@@ -10,6 +10,10 @@ use std::{
     },
 };
 
+// Darwin uses different xattr namespaces and a separate extended ACL API.
+// Do not apply Linux's namespace/security assumptions to that backend.
+mod xattr;
+
 pub(super) type Opened = File;
 
 pub(super) fn metadata(file: &Opened) -> Result<MetadataFacts, String> {
@@ -413,6 +417,7 @@ pub(super) fn make_directories(root: &Root, path: &str) -> Result<(), String> {
 pub(super) struct Existing {
     pub(super) bytes: Vec<u8>,
     metadata: Metadata,
+    file: File,
 }
 pub(super) fn read_existing(parent: &Parent<'_>, name: &str) -> Result<Option<Existing>, String> {
     parent.verify()?;
@@ -430,7 +435,11 @@ pub(super) fn read_existing(parent: &Parent<'_>, name: &str) -> Result<Option<Ex
     }
     let bytes = read_full(&mut file)?;
     verify_file(parent, name, &metadata)?;
-    Ok(Some(Existing { bytes, metadata }))
+    Ok(Some(Existing {
+        bytes,
+        metadata,
+        file,
+    }))
 }
 
 fn random_temp_name() -> Result<String, String> {
@@ -504,7 +513,21 @@ pub(super) fn write_atomic(
         // The temporary starts private. Only fully written content receives
         // the target's permissions, before sync and the atomic commit.
         temporary.file.write_all(bytes).map_err(io_error)?;
-        let mode = existing.map_or(0o600, |previous| previous.metadata.mode() & 0o777);
+        let mode = if let Some(previous) = existing {
+            verify_file(parent, name, &previous.metadata)?;
+            let created = temporary.file.metadata().map_err(io_error)?;
+            if created.uid() != previous.metadata.uid()
+                || created.gid() != previous.metadata.gid()
+                || previous.metadata.mode() & 0o7000 != 0
+            {
+                // Don't chown or grant special mode bits to replacement bytes.
+                return Err("Cannot safely preserve file ownership or special mode bits".into());
+            }
+            xattr::preserve(&previous.file, &temporary.file)?;
+            previous.metadata.mode() & 0o777
+        } else {
+            0o600
+        };
         // SAFETY: fchmod operates on our live, exclusively created file.
         if unsafe { libc::fchmod(temporary.file.as_raw_fd(), mode as libc::mode_t) } < 0 {
             return Err(io_error(std::io::Error::last_os_error()));
