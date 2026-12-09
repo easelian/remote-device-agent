@@ -625,7 +625,10 @@ fn search(files: &Files, p: &Value) -> Result<Value, String> {
             .as_str()
             .ok_or("Path must be relative and contain no NUL bytes")?,
     };
-    drop(root.open(path, true)?);
+    // Use the same root-relative spelling for both validation and recursion.
+    // An explicit empty path is the root, just like an omitted path or `.`.
+    let path = normalize(path)?;
+    drop(root.open(&path, true)?);
     let mut search = Search {
         root,
         query,
@@ -637,7 +640,7 @@ fn search(files: &Files, p: &Value) -> Result<Value, String> {
         truncated: false,
         matches: Vec::new(),
     };
-    search.walk(path, 0);
+    search.walk(&path, 0);
     root.verify()?;
     search.matches.truncate(limit);
     Ok(json!({"matches":search.matches,"visited":search.visited,"truncated":search.truncated}))
