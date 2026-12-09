@@ -968,6 +968,38 @@ mod tests {
     }
 
     #[test]
+    fn synchronous_search_uses_root_relative_paths_for_empty_start() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.path.join("sub")).unwrap();
+        for name in ["target.txt", "sub/target.txt"] {
+            fs::write(fixture.path.join(name), "target content").unwrap();
+        }
+        for content in [false, true] {
+            let mut args = json!({"query":"target", "content":content});
+            let omitted = fixture.call("search_files", args.clone()).unwrap();
+            let paths: std::collections::BTreeSet<_> = omitted["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["path"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                paths,
+                std::collections::BTreeSet::from(["target.txt", "sub/target.txt"])
+            );
+            assert_eq!(omitted["truncated"], false);
+            for root in ["", ".", "./"] {
+                args["path"] = json!(root);
+                assert_eq!(fixture.call("search_files", args.clone()).unwrap(), omitted);
+            }
+            args["path"] = json!("./sub/");
+            let nested = fixture.call("search_files", args).unwrap();
+            assert_eq!(nested["matches"].as_array().unwrap().len(), 1);
+            assert_eq!(nested["matches"][0]["path"], "sub/target.txt");
+        }
+    }
+
+    #[test]
     fn synchronous_search_preview_never_splits_a_surrogate_pair() {
         let fixture = Fixture::new();
         let path = fixture.path.join("preview");
