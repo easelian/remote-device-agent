@@ -180,7 +180,15 @@ jobs:
         env:
           RDH_TARGET: ${{ matrix.target }}
         run: |
-          cargo +1.93.0 clippy --locked --workspace --all-targets --all-features --target "$RDH_TARGET" -- -D warnings
+          log="$RUNNER_TEMP/native-clippy.log"
+          if ! cargo +1.93.0 clippy --locked --workspace --all-targets --all-features --target "$RDH_TARGET" --message-format short --color never -- -D warnings >"$log" 2>&1; then
+            cat "$log"
+            while IFS= read -r diagnostic; do
+              printf '::error::%s\n' "${diagnostic//%/%25}"
+            done < <(awk '/(^error|: error)/ && !/could not compile/ && ++seen <= 8' "$log")
+            exit 1
+          fi
+          cat "$log"
       - name: Create a local candidate tag for pull request validation
         if: github.event_name == 'pull_request'
         run: |
