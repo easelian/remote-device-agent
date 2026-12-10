@@ -454,6 +454,87 @@ impl Batch {
     }
 }
 
+/// Keyboard modifiers held during a click or key press, encoded with CDP bitflags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Modifiers(pub u8);
+
+impl Modifiers {
+    pub const ALT: u8 = 1;
+    pub const CONTROL: u8 = 2;
+    pub const META: u8 = 4;
+    pub const SHIFT: u8 = 8;
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+    pub fn cdp_mask(self) -> u8 {
+        self.0
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn ctrl(self) -> bool {
+        (self.0 & Self::CONTROL) != 0
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn meta(self) -> bool {
+        (self.0 & Self::META) != 0
+    }
+    pub fn shift(self) -> bool {
+        (self.0 & Self::SHIFT) != 0
+    }
+    pub fn has_chord(self) -> bool {
+        (self.0 & (Self::ALT | Self::CONTROL | Self::META)) != 0
+    }
+    pub fn parse(value: &serde_json::Value) -> Result<Self> {
+        let items = value
+            .as_array()
+            .filter(|items| (1..=4).contains(&items.len()))
+            .ok_or_else(|| Failure::new("browser_invalid_params"))?;
+        let mut mask = 0u8;
+        for item in items {
+            let bit = match item.as_str() {
+                Some("Alt") => Self::ALT,
+                Some("Control") => Self::CONTROL,
+                Some("Meta") => Self::META,
+                Some("Shift") => Self::SHIFT,
+                _ => return Err(Failure::new("browser_invalid_params")),
+            };
+            if (mask & bit) != 0 {
+                return Err(Failure::new("browser_invalid_params"));
+            }
+            mask |= bit;
+        }
+        Ok(Self(mask))
+    }
+    pub fn written(self) -> String {
+        let mut names = Vec::new();
+        for (bit, name) in [
+            (Self::CONTROL, "Control"),
+            (Self::ALT, "Alt"),
+            (Self::SHIFT, "Shift"),
+            (Self::META, "Meta"),
+        ] {
+            if (self.0 & bit) != 0 {
+                names.push(name);
+            }
+        }
+        names.join("+")
+    }
+    pub fn bidi_keys(self) -> Vec<&'static str> {
+        let mut keys = Vec::new();
+        for (bit, code) in [
+            (Self::CONTROL, "\u{e009}"),
+            (Self::ALT, "\u{e00a}"),
+            (Self::SHIFT, "\u{e008}"),
+            (Self::META, "\u{e03d}"),
+        ] {
+            if (self.0 & bit) != 0 {
+                keys.push(code);
+            }
+        }
+        keys
+    }
+}
+
 /// How the pointer is pressed on what it clicks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Manner {
@@ -477,9 +558,14 @@ pub(crate) enum NativeInput {
         x: f64,
         y: f64,
         manner: Manner,
+        modifiers: Modifiers,
     },
     ReplaceText(String),
-    Press(Key),
+    InsertText(String),
+    Press {
+        key: Key,
+        modifiers: Modifiers,
+    },
     Hover {
         node: u64,
     },
@@ -488,31 +574,70 @@ pub(crate) enum NativeInput {
         target: super::DragEndpoint,
     },
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Key {
     Enter,
     Tab,
     Escape,
     Backspace,
+    Delete,
+    Space,
+    Home,
+    End,
+    PageUp,
+    PageDown,
     ArrowDown,
     ArrowUp,
     ArrowLeft,
     ArrowRight,
+    Char(char),
+}
+
+/// Rich paste accepts formatting tags only. Text and entities remain text when
+/// the receiving editor parses the fragment. No attributes or URLs are allowed.
+pub(crate) fn valid_paste_markup(markup: &str) -> bool {
+    if markup.is_empty() || markup.len() > 32768 {
+        return false;
+    }
+    let mut rest = markup;
+    while let Some((_, after)) = rest.split_once('<') {
+        let Some((tag, tail)) = after.split_once('>') else {
+            return false;
+        };
+        if !matches!(
+            tag.strip_prefix('/').unwrap_or(tag),
+            "b" | "strong"
+                | "i"
+                | "em"
+                | "u"
+                | "s"
+                | "code"
+                | "pre"
+                | "br"
+                | "p"
+                | "div"
+                | "span"
+                | "ul"
+                | "ol"
+                | "li"
+                | "blockquote"
+        ) {
+            return false;
+        }
+        rest = tail;
+    }
+    true
 }
 
 impl Key {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Enter => "Enter",
-            Self::Tab => "Tab",
-            Self::Escape => "Escape",
-            Self::Backspace => "Backspace",
-            Self::ArrowDown => "ArrowDown",
-            Self::ArrowUp => "ArrowUp",
-            Self::ArrowLeft => "ArrowLeft",
-            Self::ArrowRight => "ArrowRight",
-        }
+    pub(crate) fn uses_system_clipboard(self, mods: Modifiers) -> bool {
+        ((mods.ctrl() || mods.meta())
+            && matches!(self, Self::Char(c) if matches!(c.to_ascii_lowercase(), 'c' | 'x' | 'v')))
+            || (mods.shift() && self == Self::Delete)
     }
+
+    /// Parses only the eight non-character navigation keys permitted on the
+    /// human takeover key lane without a focused text-control proof.
     pub fn parse(value: &str) -> Result<Self> {
         Ok(match value {
             "Enter" => Self::Enter,
@@ -526,6 +651,41 @@ impl Key {
             _ => return Err(Failure::new("browser_invalid_params")),
         })
     }
+    /// Parses keys for `browser_act` `press`, where target focus, actionability
+    /// and sensitive-input checks are enforced before native dispatch.
+    pub fn parse_ai(value: &str) -> Result<Self> {
+        if let Ok(key) = Self::parse(value) {
+            return Ok(key);
+        }
+        Ok(match value {
+            "Delete" => Self::Delete,
+            "Space" | " " => Self::Space,
+            "Home" => Self::Home,
+            "End" => Self::End,
+            "PageUp" => Self::PageUp,
+            "PageDown" => Self::PageDown,
+            _ => {
+                let mut chars = value.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(ch), None) if ch.is_ascii_alphanumeric() => Self::Char(ch),
+                    _ => return Err(Failure::new("browser_invalid_params")),
+                }
+            }
+        })
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Enter => "Enter",
+            Self::Tab => "Tab",
+            Self::Escape => "Escape",
+            Self::Backspace => "Backspace",
+            Self::ArrowDown => "ArrowDown",
+            Self::ArrowUp => "ArrowUp",
+            Self::ArrowLeft => "ArrowLeft",
+            Self::ArrowRight => "ArrowRight",
+            _ => unreachable!("human key input only parses navigation keys"),
+        }
+    }
     pub fn bidi(self) -> &'static str {
         match self {
             Self::Enter => "\u{e007}",
@@ -536,6 +696,73 @@ impl Key {
             Self::ArrowUp => "\u{e013}",
             Self::ArrowLeft => "\u{e012}",
             Self::ArrowRight => "\u{e014}",
+            _ => unreachable!("human key input only parses navigation keys"),
+        }
+    }
+    pub fn cdp_spec(self, modifiers: Modifiers) -> (String, String, u32, String) {
+        let chord = modifiers.has_chord();
+        match self {
+            Self::Enter => (
+                "Enter".into(),
+                "Enter".into(),
+                13,
+                if chord { String::new() } else { "\r".into() },
+            ),
+            Self::Tab => ("Tab".into(), "Tab".into(), 9, String::new()),
+            Self::Escape => ("Escape".into(), "Escape".into(), 27, String::new()),
+            Self::Backspace => ("Backspace".into(), "Backspace".into(), 8, String::new()),
+            Self::Delete => ("Delete".into(), "Delete".into(), 46, String::new()),
+            Self::Space => (
+                " ".into(),
+                "Space".into(),
+                32,
+                if chord { String::new() } else { " ".into() },
+            ),
+            Self::Home => ("Home".into(), "Home".into(), 36, String::new()),
+            Self::End => ("End".into(), "End".into(), 35, String::new()),
+            Self::PageUp => ("PageUp".into(), "PageUp".into(), 33, String::new()),
+            Self::PageDown => ("PageDown".into(), "PageDown".into(), 34, String::new()),
+            Self::ArrowDown => ("ArrowDown".into(), "ArrowDown".into(), 40, String::new()),
+            Self::ArrowUp => ("ArrowUp".into(), "ArrowUp".into(), 38, String::new()),
+            Self::ArrowLeft => ("ArrowLeft".into(), "ArrowLeft".into(), 37, String::new()),
+            Self::ArrowRight => ("ArrowRight".into(), "ArrowRight".into(), 39, String::new()),
+            Self::Char(ch) if ch.is_ascii_alphabetic() => {
+                let upper = ch.to_ascii_uppercase();
+                let key_ch = if (modifiers.shift() && !chord)
+                    || (ch.is_ascii_uppercase() && modifiers.is_empty())
+                {
+                    upper
+                } else {
+                    ch.to_ascii_lowercase()
+                };
+                let key = key_ch.to_string();
+                let text = if chord { String::new() } else { key.clone() };
+                (key, format!("Key{upper}"), u32::from(upper as u8), text)
+            }
+            Self::Char(ch) => {
+                let key = ch.to_string();
+                let text = if chord { String::new() } else { key.clone() };
+                (key, format!("Digit{ch}"), u32::from(ch as u8), text)
+            }
+        }
+    }
+    pub fn bidi_value(self) -> String {
+        match self {
+            Self::Enter => "\u{e007}".into(),
+            Self::Tab => "\u{e004}".into(),
+            Self::Escape => "\u{e00c}".into(),
+            Self::Backspace => "\u{e003}".into(),
+            Self::Delete => "\u{e017}".into(),
+            Self::Space => " ".into(),
+            Self::Home => "\u{e011}".into(),
+            Self::End => "\u{e010}".into(),
+            Self::PageUp => "\u{e00e}".into(),
+            Self::PageDown => "\u{e00f}".into(),
+            Self::ArrowDown => "\u{e015}".into(),
+            Self::ArrowUp => "\u{e013}".into(),
+            Self::ArrowLeft => "\u{e012}".into(),
+            Self::ArrowRight => "\u{e014}".into(),
+            Self::Char(ch) => ch.to_string(),
         }
     }
 }

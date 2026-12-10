@@ -224,9 +224,21 @@ pub(crate) enum Action {
     Click,
     /// A click that is not one press of the main button.
     ClickAs(types::Manner),
+    ClickWith {
+        manner: types::Manner,
+        modifiers: types::Modifiers,
+    },
     Check(bool),
     ReplaceText(String),
+    Paste {
+        text: String,
+        html: Option<String>,
+    },
     Press(Key),
+    PressWith {
+        key: Key,
+        modifiers: types::Modifiers,
+    },
     SetFormValue(String),
     AttachFile(crate::browser::files::Attachment),
     Drag {
@@ -239,10 +251,10 @@ impl Action {
         match self {
             Self::Scroll { .. } => Kind::Scroll,
             Self::Hover => Kind::Hover,
-            Self::Click | Self::ClickAs(_) => Kind::Click,
+            Self::Click | Self::ClickAs(_) | Self::ClickWith { .. } => Kind::Click,
             Self::Check(_) => Kind::Check,
-            Self::ReplaceText(_) => Kind::Fill,
-            Self::Press(_) => Kind::Press,
+            Self::ReplaceText(_) | Self::Paste { .. } => Kind::Fill,
+            Self::Press(_) | Self::PressWith { .. } => Kind::Press,
             Self::SetFormValue(_) => Kind::Select,
             Self::AttachFile(_) => Kind::AttachFile,
             Self::Drag { .. } => unreachable!("drag validates two endpoint grants"),
@@ -1797,7 +1809,9 @@ async fn perform<P: Port>(
             action,
             Action::Click
                 | Action::ClickAs(_)
+                | Action::ClickWith { .. }
                 | Action::Press(_)
+                | Action::PressWith { .. }
                 | Action::Hover
                 | Action::Scroll { .. }
         )
@@ -1830,6 +1844,32 @@ async fn perform<P: Port>(
             }
             if facts.value.as_ref() == Some(value) {
                 return Ok(ack(false, "native_edit"));
+            }
+        }
+        Action::Paste { text, html } => {
+            if text.chars().count() > 16384
+                || html
+                    .as_ref()
+                    .is_some_and(|markup| !types::valid_paste_markup(markup))
+            {
+                return Err(Failure::new("browser_invalid_params"));
+            }
+            if facts.sensitive {
+                return Err(Failure::new("browser_sensitive_input"));
+            }
+            if !actionability::requirements(&facts, kind, top_level).is_empty() {
+                return Err(Failure::new("browser_not_actionable"));
+            }
+        }
+        Action::Press(Key::Char(_))
+        | Action::PressWith {
+            key: Key::Char(_), ..
+        } => {
+            if facts.sensitive {
+                return Err(Failure::new("browser_sensitive_input"));
+            }
+            if !actionability::requirements(&facts, kind, top_level).is_empty() {
+                return Err(Failure::new("browser_not_actionable"));
             }
         }
         Action::Check(value) => {
@@ -1940,10 +1980,11 @@ async fn perform<P: Port>(
                 .await;
             "native_hover"
         }
-        Action::Click | Action::ClickAs(_) | Action::Check(_) => {
-            let manner = match &action {
-                Action::ClickAs(manner) => *manner,
-                _ => types::Manner::Once,
+        Action::Click | Action::ClickAs(_) | Action::ClickWith { .. } | Action::Check(_) => {
+            let (manner, modifiers) = match &action {
+                Action::ClickAs(manner) => (*manner, types::Modifiers::default()),
+                Action::ClickWith { manner, modifiers } => (*manner, *modifiers),
+                _ => (types::Manner::Once, types::Modifiers::default()),
             };
             let probe_armed = submit_validation != ValidationProbe::Disabled
                 && submit_probe_arm(
@@ -1967,6 +2008,7 @@ async fn perform<P: Port>(
                     x: facts.x,
                     y: facts.y,
                     manner,
+                    modifiers,
                 },
                 deadline,
             )
@@ -2043,7 +2085,68 @@ async fn perform<P: Port>(
             }
             "native_edit"
         }
-        Action::Press(key) => {
+        Action::Paste { text, html } => {
+            if !matches!(
+                port.program(
+                    &element.frame,
+                    Program::Focus {
+                        marker: marker.clone(),
+                        node
+                    },
+                    deadline
+                )
+                .await?,
+                Output::Applied(Some(true))
+            ) {
+                return Err(Failure::new("browser_not_actionable"));
+            }
+            inspect(port, element, deadline).await?;
+            let pasted = port
+                .program(
+                    &element.frame,
+                    Program::Paste {
+                        marker: marker.clone(),
+                        node,
+                        text: text.clone(),
+                        html,
+                    },
+                    deadline,
+                )
+                .await?;
+            let handled = match pasted {
+                Output::Applied(Some(handled)) => handled,
+                _ => return Err(Failure::new("browser_not_actionable")),
+            };
+            if !handled {
+                let plain = if facts.tag == "input" {
+                    text.replace(['\r', '\n'], "")
+                } else {
+                    text
+                };
+                if !plain.is_empty() {
+                    port.input(&element.frame, NativeInput::InsertText(plain), deadline)
+                        .await?;
+                }
+            }
+            same_document(
+                &element.frame,
+                &port.refresh(&element.frame, deadline).await?,
+            )?;
+            if handled {
+                "synthetic_paste"
+            } else {
+                "native_paste"
+            }
+        }
+        Action::Press(_) | Action::PressWith { .. } => {
+            let (key, modifiers) = match action {
+                Action::Press(key) => (key, types::Modifiers::default()),
+                Action::PressWith { key, modifiers } => (key, modifiers),
+                _ => unreachable!(),
+            };
+            if key.uses_system_clipboard(modifiers) {
+                return Err(Failure::new("browser_invalid_params"));
+            }
             if !matches!(
                 port.program(
                     &element.frame,
@@ -2061,6 +2164,7 @@ async fn perform<P: Port>(
             inspect(port, element, deadline).await?;
             let probe_armed = submit_validation != ValidationProbe::Disabled
                 && matches!(key, Key::Enter)
+                && modifiers.is_empty()
                 && submit_probe_arm(
                     port,
                     &element.frame,
@@ -2071,8 +2175,12 @@ async fn perform<P: Port>(
                     deadline,
                 )
                 .await;
-            port.input(&element.frame, NativeInput::Press(key), deadline)
-                .await?;
+            port.input(
+                &element.frame,
+                NativeInput::Press { key, modifiers },
+                deadline,
+            )
+            .await?;
             if probe_armed {
                 native_validation =
                     submit_probe_read(port, &element.frame, &marker, node, deadline).await;

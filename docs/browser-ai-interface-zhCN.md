@@ -40,19 +40,21 @@
 
 | 步骤 | 作用 |
 |---|---|
-| `{"open": 地址}` | 没有会话时打开一个会话，否则在当前标签页打开该地址 |
-| `{"click": 目标}` | 点击。加 `"count": 2` 是双击，加 `"button": "right"` 是右键点击，两者不能同时用 |
+| `{"open": 地址}` | 没有会话时打开一个会话，否则在当前标签页打开该地址。新开会话时可加 `"profile": 名称` 创建或复用命名持久化资料，可加 `"browser": "chromium"` 或 `"firefox"` 选择浏览器 |
+| `{"click": 目标}` | 点击。加 `"count": 2` 是双击，加 `"button": "right"` 是右键点击（两者不能同时用）；可加 `"modifiers": ["Alt"\|"Control"\|"Meta"\|"Shift"]` 组合修饰键 |
 | `{"hover": 目标}` | 悬停 |
 | `{"fill": 目标, "text": 文本}` | 把输入框的内容替换为文本 |
+| `{"paste": 目标, "text": 文本}` | 在隔离脚本环境构造 `ClipboardEvent('paste')` 投递到可编辑控件（可选 `"html": 富文本`，仅接受无属性的常用格式标签），不读写设备系统剪贴板；若页面未拦截默认行为则按原生输入插入纯文本 |
 | `{"select": 目标, "value": 值}` | 选择下拉项。原生的 `<select>` 按选项的 `value` 选；组件库自己搭的下拉（`role="combobox"` 加一组 `option`）按选项的名称选，做法是点开下拉再点那个选项 |
 | `{"check": 目标, "on": true}` | 勾选或取消勾选，`on` 省略时为勾选 |
-| `{"press": 键名, "on": 目标}` | 在目标上按键，例如 `Enter` |
+| `{"press": 键名, "on": 目标}` | 在目标上按键（如 `Enter`、`Space`、`Delete`、`Home`、`End`、`PageUp`、`PageDown`、方向键或单个字母数字键），可加 `"modifiers"` 发送快捷键组合，系统剪贴板快捷键会被拒绝 |
 | `{"scroll": 像素, "in": 目标}` | 纵向滚动，一步最多 100000 像素。省略 `in` 时滚动整个页面。`in` 可以是任何元素：它自己不能滚动时，滚动的是包住它的那个列表，例如写列表里的某一行 |
 | `{"drag": 目标, "to": 目标}` | 拖到另一个元素上。两端只在可拖放的元素里找：带 `draggable="true"` 的元素可以作为起点，也可以作为落点；声明了放置角色或 `ondrop` 的元素只能作为落点。由脚本跟着鼠标移动的元素也可以拖：带 jQuery UI、Angular CDK、react-draggable 或 react-beautiful-dnd 标记的元素是起点，它们标出的放置区是落点，这种拖动是按下、移动、松开，不经过浏览器自己的拖放 |
 | `{"upload": 目标, "grant": 授权}` | 把用户批准的文件交给文件输入框 |
 | `{"wait": {"text": 文本}}` | 等到页面出现这段文字。也可写 `{"url": 片段}` |
 | `{"dialog": "accept"}` | 回答浏览器对话框，或写 `"dismiss"` |
 | `{"tab": "new"}` | 新开标签页。`"close"` 关闭当前标签页，其他值是要切换到的标签页 ID |
+| `{"delete_profile": 名称}` | 删除未在使用中的命名持久化资料（可加 `"browser": "firefox"` 删除 Firefox 资料） |
 | `{"pause": true}`、`{"resume": true}` | 把浏览器交给人，或从人手里收回 |
 | `{"close": true}` | 关闭会话 |
 
@@ -78,9 +80,11 @@
 
 ### 目标
 
-目标有两种写法。
+目标有三种写法。
 
 **引用**是字符串，取自上一次回复中方括号里的内容，例如 `"r41886"`。
+
+**截图坐标**是对象 `{"at": [x, y]}`（可选 `"frame": "vfrm_…"`），在调用 `browser_see` 取得截图后使用一次，仅对 `<canvas>` 或闭合 Shadow DOM 组件放行 `click`、`hover` 或 `drag`。帧在 30 秒内且视口、滚动位置、截图摘要和视觉修订号均未变化时有效；普通 DOM 控件拒绝坐标点击并提示改用名称或引用。
 
 **描述**是对象：
 
@@ -238,7 +242,7 @@ not run: 3–3
 |---|---|
 | `what` | `page`（默认）、`tabs`、`sessions`、`console`、`network`、`styles` 或 `performance` |
 | `find` | 只读包含这段文字的部分 |
-| `filter` | 读页面时：`interactive` 只列可操作的控件，`viewport` 只列视口内的内容，`text` 与 `find` 同用，除控件外还列出包含这段文字的最小元素并给出引用。读控制台时：`errors`。读网络时：`failed` |
+| `filter` | 读页面时：`interactive` 只列可操作的控件，`viewport` 只列视口内的内容，`text` 与 `find` 同用，除控件外还列出包含这段文字的最小元素并给出引用，`changes` 只返回相对该标签页上一次完整读取增删的行（保留新元素的引用，未变化时返回 `(unchanged since last read)`）。读控制台时：`errors`。读网络时：`failed` |
 | `more` | 上一次回复末尾 `more:` 后面的值，接着读下一页 |
 | `max_chars` | 这一页的字符上限，默认 20000，小于 1024 时按 1024 处理 |
 | `session` | 同 `browser_do`，但不接受 `"new"` |
@@ -287,7 +291,7 @@ button "Hidden offer" — 200×40 at 8,151 in a 1280×633 viewport; covered at i
 - 每个元素的第一行是标签、名称、大小、在视口中的位置，以及元素中心点的情况：在最上层、被哪个元素盖住、在视口之外，或者不占空间。步骤以 `browser_not_actionable` 失败时，这一行说明原因。
 - 第二行是计算后的样式，共 22 个属性：显示与定位（`display`、`visibility`、`opacity`、`pointer-events`、`position`、`z-index`、`overflow`、`transform`）、文字（`font-family`、`font-size`、`font-weight`、`line-height`、`text-align`、`color`）、盒子（`margin`、`padding`、`border`、`border-radius`、`box-shadow`、`background-color`）和 `cursor`。取值是 CSS 初始值的属性不列出，宽和高已在第一行。
 - 文字按包含关系匹配，区分大小写。最多说明前 3 个匹配的元素。
-- 不说明某个值来自哪条 CSS 规则。
+- Chromium 会话额外读取原生无障碍状态与 CSS 规则来源：元素在无障碍树中被忽略时写出 `accessibility: ignored (...)` 及原因（如 `ariaHiddenSubtree`、`inertSubtree`）；`display: none`、非默认 `visibility` 或 `pointer-events` 写出匹配的样式表行号或行内规则（`rules:`），以及祖先节点遗传下来的阻塞规则（`ancestor +N:`）。
 
 ### 页面加载
 
@@ -323,11 +327,8 @@ long tasks: 2 totalling 380ms, the longest 210ms after 1.2s
 
 | 尚未完成 | 现状 |
 |---|---|
-| 诊断的缺口 | 样式不说明值来自哪条 CSS 规则；没有交互延迟（INP）；诊断日志只跟随当前标签页，不保留请求体，也不保留成功请求的响应体。Firefox 会话没有诊断日志 |
-| 按截图坐标点击 | 没有对应的步骤。`browser_see` 只返回截图，Canvas 等不能按名称指定的控件目前无法由 AI 点击 |
-| 命名资料 | `open` 步骤不能指定资料，所以每个会话都用临时资料。资料目录的代码（`src/browser/profiles.rs`）保留，等待能指定资料的步骤；此前用旧操作创建的命名资料留在设备上，Agent 不再列出或删除，解绑设备时一并删除 |
+| 诊断的缺口 | 没有交互延迟（INP）；诊断日志只跟随当前标签页，不保留请求体，也不保留成功请求的响应体。Firefox 会话没有诊断日志与 CSS 规则来源 |
 | 文件列表 | 仍通过 `browser_files`，它保留在工具列表中 |
-| Firefox | `open` 目前总是启动 Chromium |
 | 可用的平台 | 会话运行时只在带 `experimental-browser-bidi` 构建的 Linux x86_64 Agent 中编译。策略启用 `browser.enabled` 后三个操作即可用；`capability_v2` 默认开启，只有策略把它设为 `false` 时才关闭。其他平台和构建的 Agent 报告 `reason: "platform_or_build_unsupported"`，不通告任何浏览器操作，Server 以 `browser_unavailable` 拒绝。这些平台的进程监督和私有存储代码仍然编译，但没有调用方 |
 | 删除文件和取消下载 | 没有对应的步骤，只能由用户在文件页面上操作 |
 | 下载进行中的读取 | 点击触发下载后，默认的 `read: "changes"` 会等到下载结束。下载较慢时给这次调用加上 `read: "none"` |

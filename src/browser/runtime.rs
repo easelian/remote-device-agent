@@ -574,6 +574,7 @@ fn validate(operation: &str, params: &Value) -> Result<()> {
                         | "check"
                         | "select"
                         | "fill"
+                        | "paste"
                         | "press"
                         | "hover"
                         | "scroll"
@@ -620,9 +621,20 @@ fn validate(operation: &str, params: &Value) -> Result<()> {
             start["kind"] = "start".into();
             validate_capture_query(&start, true)?;
         }
+        if let Some(modifiers) = action.get("modifiers") {
+            if !matches!(kind, "click" | "press")
+                || action.get("read_native_validation").is_some()
+                || action.get("read_validation_field").is_some()
+            {
+                return Err(Failure::new("browser_invalid_params"));
+            }
+            super::semantic::types::Modifiers::parse(modifiers)?;
+        }
         let fields: &[&str] = match kind {
             "navigate" => &["kind", "url"],
             "fill" => &["kind", "ref", "text"],
+            "paste" if action.contains_key("html") => &["kind", "ref", "text", "html"],
+            "paste" => &["kind", "ref", "text"],
             "press"
                 if action.get("read_validation_field").is_some() && action["key"] == "Enter" =>
             {
@@ -645,6 +657,7 @@ fn validate(operation: &str, params: &Value) -> Result<()> {
             {
                 &["kind", "ref", "key", "read_native_validation"]
             }
+            "press" if action.contains_key("modifiers") => &["kind", "ref", "key", "modifiers"],
             "press" => &["kind", "ref", "key"],
             "check" => &["kind", "ref", "checked"],
             "select" => &["kind", "ref", "value"],
@@ -666,8 +679,13 @@ fn validate(operation: &str, params: &Value) -> Result<()> {
                 if !matches!(action["manner"].as_str(), Some("double" | "right")) {
                     return Err(Failure::new("browser_invalid_params"));
                 }
-                &["kind", "ref", "manner"]
+                if action.contains_key("modifiers") {
+                    &["kind", "ref", "manner", "modifiers"]
+                } else {
+                    &["kind", "ref", "manner"]
+                }
             }
+            "click" if action.contains_key("modifiers") => &["kind", "ref", "modifiers"],
             "click" => &["kind", "ref"],
             "hover" => &["kind", "ref"],
             "hover_submit_icon" => &["kind", "capture_id", "field_node_id", "source_node_id"],
@@ -746,7 +764,17 @@ fn validate(operation: &str, params: &Value) -> Result<()> {
         {
             return Err(Failure::new("browser_invalid_params"));
         }
-        if kind == "fill" && action["text"].as_str().is_none_or(|s| s.len() > 16384) {
+        if matches!(kind, "fill" | "paste")
+            && action["text"].as_str().is_none_or(|s| s.len() > 16384)
+        {
+            return Err(Failure::new("browser_invalid_params"));
+        }
+        if kind == "paste"
+            && action.get("html").is_some_and(|html| {
+                html.as_str()
+                    .is_none_or(|s| s.is_empty() || s.len() > 32768)
+            })
+        {
             return Err(Failure::new("browser_invalid_params"));
         }
         if kind == "attach_file"
@@ -773,19 +801,9 @@ fn validate(operation: &str, params: &Value) -> Result<()> {
             return Err(Failure::new("browser_invalid_params"));
         }
         if kind == "press"
-            && !action["key"].as_str().is_some_and(|s| {
-                [
-                    "Enter",
-                    "Tab",
-                    "Escape",
-                    "Backspace",
-                    "ArrowDown",
-                    "ArrowUp",
-                    "ArrowLeft",
-                    "ArrowRight",
-                ]
-                .contains(&s)
-            })
+            && action["key"]
+                .as_str()
+                .is_none_or(|s| super::semantic::types::Key::parse_ai(s).is_err())
         {
             return Err(Failure::new("browser_invalid_params"));
         }

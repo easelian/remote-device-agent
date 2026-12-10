@@ -59,11 +59,25 @@ fn invalid() -> Failure {
     Failure::new("browser_invalid_params")
 }
 
-/// What a step is aimed at: a reference from an earlier reply, or a
-/// description that is looked up on the page as it is now.
+fn valid_visual_frame(value: &str) -> bool {
+    value.strip_prefix("vfrm_").is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// What a step is aimed at: a reference from an earlier reply, a coordinate on
+/// the latest `browser_see` image, or a description looked up on the page now.
 #[derive(Debug, PartialEq)]
 enum Target {
     Reference(String),
+    Point {
+        x: u64,
+        y: u64,
+        frame: Option<String>,
+    },
     Described {
         name: String,
         role: Option<String>,
@@ -79,6 +93,34 @@ impl Target {
                 .ok_or_else(invalid);
         }
         let map = value.as_object().ok_or_else(invalid)?;
+        if let Some(at) = map.get("at") {
+            if map
+                .keys()
+                .any(|key| !["at", "frame"].contains(&key.as_str()))
+            {
+                return Err(invalid());
+            }
+            let pair = at
+                .as_array()
+                .filter(|pair| pair.len() == 2)
+                .ok_or_else(invalid)?;
+            let coord = |item: &Value| item.as_u64().filter(|&n| n < 1920).ok_or_else(invalid);
+            let frame = match map.get("frame") {
+                None => None,
+                Some(value) => Some(
+                    value
+                        .as_str()
+                        .filter(|id| valid_visual_frame(id))
+                        .ok_or_else(invalid)?
+                        .to_owned(),
+                ),
+            };
+            return Ok(Self::Point {
+                x: coord(&pair[0])?,
+                y: coord(&pair[1])?,
+                frame,
+            });
+        }
         if map
             .keys()
             .any(|key| !["name", "role", "in", "nth"].contains(&key.as_str()))
@@ -117,6 +159,7 @@ impl Target {
     fn written(&self) -> String {
         match self {
             Self::Reference(reference) => format!("[{reference}]"),
+            Self::Point { x, y, .. } => format!("at ({x}, {y})"),
             Self::Described {
                 name, role, within, ..
             } => {
@@ -150,6 +193,9 @@ fn advice(code: &str) -> &'static str {
         "browser_stale_reference" => {
             "what that reference stood for cannot be found; describe the target by name or read the page again"
         }
+        "browser_stale_frame" => {
+            "that screenshot can no longer authorize coordinates (none was taken, it was already used, or the page moved); call browser_see again first"
+        }
         "browser_not_actionable" => {
             "the element is hidden, disabled or covered right now; browser_read with what \"styles\" and find says what covers it"
         }
@@ -182,6 +228,14 @@ fn advice(code: &str) -> &'static str {
         "browser_target_ambiguous" => "narrow it with \"in\", \"role\" or \"nth\"",
         "browser_session_ambiguous" => "more than one session is open; name one with \"session\"",
         "browser_no_session" => "no session is open; begin with {\"open\":\"https://…\"}",
+        "browser_profile_disabled" => "saved profiles are disabled by the device owner's policy",
+        "browser_profile_busy" => "another open session is using that profile; close it first",
+        "browser_profile_unavailable" => "no saved profile has that name",
+        "browser_profile_limit" => {
+            "all 16 profile slots are full; remove an unused one with {\"delete_profile\":name}"
+        }
+        "browser_backend_unavailable" => "that browser is not installed or enabled on this device",
+        "browser_feature_unsupported" => "this browser backend does not support that step",
         _ => "",
     }
 }
@@ -219,6 +273,112 @@ impl Meaning {
                 .join(" "),
         }
     }
+}
+
+/// The latest complete compact reading of a tab, used to report only what
+/// changed when the caller asks for `filter: "changes"`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct LastPage {
+    tab: String,
+    url: String,
+    lines: Vec<String>,
+}
+
+/// Strips transient session-scoped `[ref]` and `--- iframe <id>` tokens so two
+/// readings of the same unchanged DOM compare equal line by line.
+fn canonical_page_line(line: &str) -> String {
+    if let Some(rest) = line.strip_prefix("--- iframe ")
+        && rest.len() == 32
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return "--- iframe".to_owned();
+    }
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    let trimmed = &line[indent..];
+    if let Some((head, tail)) = trimmed.split_once(" [r")
+        && !head.contains([' ', ':'])
+        && let Some((hex, after)) = tail.split_once(']')
+        && hex.len() >= 5
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return format!("{}{head}{after}", &line[..indent]);
+    }
+    line.to_owned()
+}
+
+/// Computes a compact line diff (`-` canonical old line, `+` live new line with
+/// fresh `[ref]`). Returns `None` when the diff is not smaller than reading the
+/// full page.
+fn compact_page_diff(
+    old_canonical: &[String],
+    new_raw: &[&str],
+    new_canonical: &[String],
+) -> Option<String> {
+    if old_canonical == new_canonical {
+        return Some(String::new());
+    }
+    let mut prefix = 0;
+    while prefix < old_canonical.len()
+        && prefix < new_canonical.len()
+        && old_canonical[prefix] == new_canonical[prefix]
+    {
+        prefix += 1;
+    }
+    let mut old_end = old_canonical.len();
+    let mut new_end = new_canonical.len();
+    while old_end > prefix
+        && new_end > prefix
+        && old_canonical[old_end - 1] == new_canonical[new_end - 1]
+    {
+        old_end -= 1;
+        new_end -= 1;
+    }
+    let old_mid = &old_canonical[prefix..old_end];
+    let new_mid_canon = &new_canonical[prefix..new_end];
+    let new_mid_raw = &new_raw[prefix..new_end];
+    if old_mid.len().saturating_mul(new_mid_canon.len()) > 65_536 {
+        return None;
+    }
+    let (m, n) = (old_mid.len(), new_mid_canon.len());
+    let width = n + 1;
+    let mut dp = vec![0u16; (m + 1) * width];
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            dp[i * width + j] = if old_mid[i] == new_mid_canon[j] {
+                dp[(i + 1) * width + j + 1].saturating_add(1)
+            } else {
+                dp[(i + 1) * width + j].max(dp[i * width + j + 1])
+            };
+        }
+    }
+    let mut diff = String::new();
+    let (mut i, mut j) = (0, 0);
+    while i < m && j < n {
+        if old_mid[i] == new_mid_canon[j] {
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * width + j] >= dp[i * width + j + 1] {
+            let _ = writeln!(diff, "- {}", old_mid[i]);
+            i += 1;
+        } else {
+            let _ = writeln!(diff, "+ {}", new_mid_raw[j]);
+            j += 1;
+        }
+    }
+    while i < m {
+        let _ = writeln!(diff, "- {}", old_mid[i]);
+        i += 1;
+    }
+    while j < n {
+        let _ = writeln!(diff, "+ {}", new_mid_raw[j]);
+        j += 1;
+    }
+    let full_len: usize = new_raw.iter().map(|line| line.len() + 1).sum();
+    (diff.len() + 25 < full_len).then(|| diff.trim_end().to_owned())
 }
 
 /// The meanings of the references a session has given out, the oldest
@@ -342,6 +502,7 @@ fn taking(verb: &str) -> &'static [&'static str] {
         ],
         "select" => &["combobox", "listbox"],
         "fill" => &["textbox", "searchbox", "spinbutton", "combobox", "slider"],
+        "paste" => &["textbox", "searchbox", "spinbutton", "combobox"],
         _ => &[],
     }
 }
@@ -510,9 +671,25 @@ struct Step<'a> {
     verb: &'static str,
     map: &'a serde_json::Map<String, Value>,
 }
-const VERBS: [&str; 16] = [
-    "open", "click", "hover", "fill", "select", "check", "press", "scroll", "drag", "upload",
-    "wait", "dialog", "tab", "close", "resume", "pause",
+const VERBS: [&str; 18] = [
+    "open",
+    "click",
+    "hover",
+    "fill",
+    "paste",
+    "select",
+    "check",
+    "press",
+    "scroll",
+    "drag",
+    "upload",
+    "wait",
+    "dialog",
+    "tab",
+    "close",
+    "resume",
+    "pause",
+    "delete_profile",
 ];
 impl<'a> Step<'a> {
     fn parse(value: &'a Value) -> Result<Self> {
@@ -523,11 +700,14 @@ impl<'a> Step<'a> {
             return Err(invalid());
         }
         let extra: &[&str] = match *verb {
-            "click" => &["button", "count"],
+            "open" => &["profile", "browser"],
+            "delete_profile" => &["browser"],
+            "click" => &["button", "count", "modifiers"],
             "fill" => &["text"],
+            "paste" => &["text", "html"],
             "select" => &["value"],
             "check" => &["on"],
-            "press" => &["on"],
+            "press" => &["on", "modifiers"],
             "scroll" => &["in"],
             "drag" => &["to"],
             "upload" => &["grant"],
@@ -541,7 +721,23 @@ impl<'a> Step<'a> {
         }
         let step = Self { verb, map };
         // Everything a step needs is checked before the first one runs.
-        step.targets()?;
+        let targets = step.targets()?;
+        if targets
+            .iter()
+            .any(|target| matches!(target, Target::Point { .. }))
+        {
+            match (*verb, targets.as_slice()) {
+                ("click" | "hover", [Target::Point { .. }]) => {}
+                (
+                    "drag",
+                    [
+                        Target::Point { frame: first, .. },
+                        Target::Point { frame: second, .. },
+                    ],
+                ) if first.is_none() || second.is_none() || first == second => {}
+                _ => return Err(invalid()),
+            }
+        }
         let text = |key: &str| map.get(key).and_then(Value::as_str).ok_or_else(invalid);
         match *verb {
             "click" => {
@@ -560,11 +756,66 @@ impl<'a> Step<'a> {
                 if right && twice {
                     return Err(invalid());
                 }
+                if let Some(modifiers) = map.get("modifiers") {
+                    sem::types::Modifiers::parse(modifiers)?;
+                }
+                if (right || twice || map.contains_key("modifiers"))
+                    && matches!(targets.first(), Some(Target::Point { .. }))
+                {
+                    return Err(invalid());
+                }
             }
-            "open" => drop(text("open")?),
-            "fill" => drop(text("text")?),
-            "select" => drop(text("value")?),
-            "press" => drop(text("press")?),
+            "open" => {
+                let _ = text("open")?;
+                if let Some(profile) = map.get("profile")
+                    && !profile.as_str().is_some_and(profiles::valid_name)
+                {
+                    return Err(invalid());
+                }
+                if let Some(browser) = map.get("browser")
+                    && !matches!(browser.as_str(), Some("chromium" | "firefox"))
+                {
+                    return Err(invalid());
+                }
+            }
+            "delete_profile" => {
+                let name = text("delete_profile")?;
+                if !profiles::valid_name(name) {
+                    return Err(invalid());
+                }
+                if let Some(browser) = map.get("browser")
+                    && !matches!(browser.as_str(), Some("chromium" | "firefox"))
+                {
+                    return Err(invalid());
+                }
+            }
+            "fill" => {
+                let _ = text("text")?;
+            }
+            "paste" => {
+                let plain = text("text")?;
+                if plain.len() > 16384 {
+                    return Err(invalid());
+                }
+                if let Some(html) = map.get("html")
+                    && html
+                        .as_str()
+                        .is_none_or(|s| !sem::types::valid_paste_markup(s))
+                {
+                    return Err(invalid());
+                }
+            }
+            "select" => {
+                let _ = text("value")?;
+            }
+            "press" => {
+                let key = sem::Key::parse_ai(text("press")?)?;
+                if let Some(modifiers) = map.get("modifiers")
+                    && key.uses_system_clipboard(sem::types::Modifiers::parse(modifiers)?)
+                {
+                    return Err(invalid());
+                }
+            }
             "upload" => drop(text("grant")?),
             "tab" => drop(text("tab")?),
             "check" => {
@@ -601,7 +852,7 @@ impl<'a> Step<'a> {
     }
     fn targets(&self) -> Result<Vec<Target>> {
         let keys: &[&str] = match self.verb {
-            "click" | "hover" | "fill" | "select" | "check" | "upload" => &[self.verb],
+            "click" | "hover" | "fill" | "paste" | "select" | "check" | "upload" => &[self.verb],
             "press" => &["on"],
             "drag" => &["drag", "to"],
             "scroll" if self.map.contains_key("in") => &["in"],
@@ -616,7 +867,7 @@ impl<'a> Step<'a> {
     fn acts(&self) -> bool {
         matches!(
             self.verb,
-            "click" | "hover" | "fill" | "select" | "check" | "press" | "scroll" | "drag"
+            "click" | "hover" | "fill" | "paste" | "select" | "check" | "press" | "scroll" | "drag"
         )
     }
     /// Whether the step leaves the page other than it was without a view of
@@ -626,7 +877,7 @@ impl<'a> Step<'a> {
     }
     fn action(&self, references: &[String]) -> Value {
         let first = references.first().cloned().unwrap_or_default();
-        match self.verb {
+        let mut value = match self.verb {
             "click" if self.map.get("button") == Some(&json!("right")) => {
                 json!({"kind":"click","ref":first,"manner":"right"})
             }
@@ -635,6 +886,13 @@ impl<'a> Step<'a> {
             }
             "click" | "hover" => json!({"kind":self.verb,"ref":first}),
             "fill" => json!({"kind":"fill","ref":first,"text":self.map["text"]}),
+            "paste" => {
+                let mut paste = json!({"kind":"paste","ref":first,"text":self.map["text"]});
+                if let Some(html) = self.map.get("html") {
+                    paste["html"] = html.clone();
+                }
+                paste
+            }
             "select" => json!({"kind":"select","ref":first,"value":self.map["value"]}),
             "check" => json!({"kind":"check","ref":first,
                 "checked":self.map.get("on").and_then(Value::as_bool).unwrap_or(true)}),
@@ -648,7 +906,13 @@ impl<'a> Step<'a> {
             }
             "scroll" => json!({"kind":"scroll","ref":first,"delta_y":self.map["scroll"]}),
             _ => Value::Null,
+        };
+        if let Some(modifiers) = self.map.get("modifiers")
+            && matches!(self.verb, "click" | "press")
+        {
+            value["modifiers"] = modifiers.clone();
         }
+        value
     }
 }
 
@@ -1026,6 +1290,123 @@ impl Call<'_> {
             if !said.is_empty() {
                 let _ = write!(text, "\n  {}", said.join("; "));
             }
+            if let Ok(ax) =
+                evidence(json!({"kind":"read_accessibility","node_id":node["node_id"]})).await
+            {
+                let info = &ax["accessibility"];
+                if info["status"] == "present" {
+                    if info["ignored"] == true {
+                        let reasons: Vec<&str> = info["ignored_reasons"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .collect();
+                        if reasons.is_empty() {
+                            text.push_str("\n  accessibility: ignored");
+                        } else {
+                            let _ =
+                                write!(text, "\n  accessibility: ignored ({})", reasons.join(", "));
+                        }
+                    } else {
+                        let mut states = Vec::new();
+                        for flag in ["disabled", "readonly"] {
+                            if info["states"][flag] == true {
+                                states.push(flag);
+                            }
+                        }
+                        if !states.is_empty() {
+                            let _ = write!(
+                                text,
+                                "\n  accessibility: {} ({})",
+                                info["role"].as_str().unwrap_or("element"),
+                                states.join(", ")
+                            );
+                        }
+                    }
+                }
+            }
+            let format_rule = |prop: &str, cand: &Value| -> Option<String> {
+                let origin = cand["origin"].as_str().filter(|&o| o != "user_agent")?;
+                let value = cand["value"].as_str().filter(|v| !v.is_empty())?;
+                let bang = if cand["important"] == true {
+                    " !important"
+                } else {
+                    ""
+                };
+                let where_from = if origin == "inline" {
+                    "inline".to_owned()
+                } else if let (Some(sheet), Some(line), Some(col)) = (
+                    cand["sheet"].as_u64(),
+                    cand["line"].as_u64(),
+                    cand["column"].as_u64(),
+                ) {
+                    format!("{origin} sheet #{sheet}@{line}:{col}")
+                } else {
+                    origin.to_owned()
+                };
+                Some(format!("{prop}: {value}{bang} ({where_from})"))
+            };
+            let mut direct_rules = Vec::new();
+            for (prop, usual) in [
+                ("display", None),
+                ("visibility", Some("visible")),
+                ("pointer-events", Some("auto")),
+            ] {
+                let current = computed[prop].as_str().unwrap_or("");
+                let unusual = match usual {
+                    None => current == "none",
+                    Some(expected) => !current.is_empty() && current != expected,
+                };
+                if unusual
+                    && let Ok(matched) = evidence(
+                        json!({"kind":"read_styles","node_id":node["node_id"],"property":prop}),
+                    )
+                    .await
+                {
+                    for cand in matched["styles"]["candidates"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|cand| format_rule(prop, cand))
+                        .take(2)
+                    {
+                        direct_rules.push(cand);
+                    }
+                }
+            }
+            if !direct_rules.is_empty() {
+                let _ = write!(text, "\n  rules: {}", direct_rules.join("; "));
+            }
+            for (prop, usual) in [("visibility", "visible"), ("pointer-events", "auto")] {
+                let current = computed[prop].as_str().unwrap_or("");
+                if !current.is_empty()
+                    && current != usual
+                    && let Ok(ancestors) = evidence(
+                        json!({"kind":"read_ancestor_styles","node_id":node["node_id"],"property":prop}),
+                    )
+                    .await
+                {
+                    for cand in ancestors["styles"]["candidates"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|cand| {
+                            matches!(
+                                cand["value"].as_str(),
+                                Some("none" | "hidden" | "collapse")
+                            )
+                        })
+                        .take(2)
+                    {
+                        if let (Some(depth), Some(rule)) =
+                            (cand["ancestor_depth"].as_u64(), format_rule(prop, cand))
+                        {
+                            let _ = write!(text, "\n  ancestor +{depth}: {rule}");
+                        }
+                    }
+                }
+            }
         }
         Ok(text)
     }
@@ -1246,6 +1627,10 @@ impl Call<'_> {
         let mut written = Vec::new();
         for target in targets {
             match target {
+                Target::Point { .. } => {
+                    references.push(String::new());
+                    written.push(target.written());
+                }
                 Target::Reference(reference) => match meant(target) {
                     Some(meaning) => {
                         let chosen = &found[recall(&meaning, &found)?];
@@ -1446,9 +1831,13 @@ impl Call<'_> {
             tab["url"].as_str().unwrap_or("")
         )
     }
-    /// The page as a full compact reading, under its title and address.
-    async fn page(&self, id: &str, mut query: Value) -> Result<String> {
+    /// The page as a full compact reading, or only what changed since the last
+    /// complete reading of the same tab and address when `changes_only` is set.
+    async fn page(&self, id: &str, mut query: Value, changes_only: bool) -> Result<String> {
         query["format"] = "compact".into();
+        let unscoped = query.get("find").is_none()
+            && query.get("cursor").is_none()
+            && query.get("filter").is_none();
         let whole = query.get("find").is_none() && query.get("cursor").is_none();
         let mut read = self.inner(id, "browser_observe", query.clone()).await?;
         // A document that has only just replaced another has nothing in it
@@ -1464,12 +1853,46 @@ impl Call<'_> {
             tokio::time::sleep(Duration::from_millis(100)).await;
             read = self.inner(id, "browser_observe", query.clone()).await?;
         }
-        let mut text = format!(
-            "{} — {}\n{}",
-            read["page"]["title"].as_str().unwrap_or(""),
-            read["page"]["url"].as_str().unwrap_or(""),
-            read["text"].as_str().unwrap_or("")
-        );
+        let title = read["page"]["title"].as_str().unwrap_or("");
+        let url = read["page"]["url"].as_str().unwrap_or("");
+        let body = read["text"].as_str().unwrap_or("");
+        let complete =
+            unscoped && read.get("next_cursor").is_none() && read["coverage"]["complete"] == true;
+        if complete && let Ok(slot) = self.slot(id) {
+            let tab = read["page"]["tab_id"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.active(id));
+            let raw_lines: Vec<&str> = body.lines().collect();
+            let canonical: Vec<String> = raw_lines
+                .iter()
+                .map(|line| canonical_page_line(line))
+                .collect();
+            let mut stored = slot.last_page.lock().unwrap();
+            if changes_only
+                && let Some(previous) = stored.as_ref()
+                && previous.tab == tab
+                && previous.url == url
+                && let Some(diff) = compact_page_diff(&previous.lines, &raw_lines, &canonical)
+            {
+                *stored = Some(LastPage {
+                    tab,
+                    url: url.to_owned(),
+                    lines: canonical,
+                });
+                return Ok(if diff.is_empty() {
+                    format!("{title} — {url}\n(unchanged since last read)")
+                } else {
+                    format!("{title} — {url}\nchanges since last read:\n{diff}")
+                });
+            }
+            *stored = Some(LastPage {
+                tab,
+                url: url.to_owned(),
+                lines: canonical,
+            });
+        }
+        let mut text = format!("{title} — {url}\n{body}");
         if let Some(cursor) = read["next_cursor"].as_str() {
             let _ = write!(text, "\nmore: {cursor}");
             if let Some(percent) = read["coverage"]["read_percent"].as_u64() {
@@ -1535,8 +1958,10 @@ impl Browsers {
         // Listing the sessions, or the tabs of all of them, is how a caller
         // with several learns their names.
         let all = operation == "browser_read"
-            && (map.get("what") == Some(&json!("sessions"))
-                || map.get("what") == Some(&json!("tabs")) && !map.contains_key("session"));
+            && (matches!(
+                map.get("what").and_then(Value::as_str),
+                Some("sessions" | "profiles")
+            ) || map.get("what") == Some(&json!("tabs")) && !map.contains_key("session"));
         let session = if all {
             None
         } else {
@@ -1568,20 +1993,51 @@ impl Call<'_> {
         session: Option<String>,
     ) -> Result<Value> {
         let what = map.get("what").map_or(Some("page"), Value::as_str);
+        if what == Some("profiles") {
+            if map.keys().any(|key| key != "what") {
+                return Err(invalid());
+            }
+            let mut text = String::new();
+            for (backend, item) in self.browsers.v2_list_profiles(self.principal)? {
+                let name = item["name"].as_str().unwrap_or("");
+                let mut notes = Vec::new();
+                if backend == Backend::Bidi {
+                    notes.push("firefox");
+                }
+                if item["in_use"] == true {
+                    notes.push("in use");
+                }
+                if notes.is_empty() {
+                    let _ = writeln!(text, "{name}");
+                } else {
+                    let _ = writeln!(text, "{name} ({})", notes.join(", "));
+                }
+            }
+            if text.is_empty() {
+                text.push_str("no saved profiles");
+            }
+            return Ok(json!({"text":text.trim_end()}));
+        }
         if what == Some("sessions") {
             let mut text = String::new();
             for listed in self.browsers.v2_listing(self.principal, false) {
                 let id = listed["session_id"].as_str().unwrap_or("");
+                let mut detail = String::from(if listed["controller"] == "ai" {
+                    "yours"
+                } else {
+                    "with a person"
+                });
+                if listed["selection"]["backend"] == "bidi" {
+                    detail.push_str(", firefox");
+                }
+                if let Some(profile) = listed["profile_name"].as_str() {
+                    let _ = write!(detail, ", profile {profile:?}");
+                }
                 let _ = writeln!(
                     text,
-                    "{} {} ({})",
+                    "{} {} ({detail})",
                     &id[..id.len().min(6)],
                     listed["state"].as_str().unwrap_or(""),
-                    if listed["controller"] == "ai" {
-                        "yours"
-                    } else {
-                        "with a person"
-                    }
                 );
             }
             if text.is_empty() {
@@ -1740,6 +2196,10 @@ impl Call<'_> {
                 self.styles(&id, find).await?
             }
             Some("page") => {
+                let changes_only = map.get("filter") == Some(&json!("changes"));
+                if changes_only && (map.contains_key("find") || map.contains_key("more")) {
+                    return Err(invalid());
+                }
                 let mut query = json!({});
                 for (from, to) in [
                     ("find", "find"),
@@ -1747,6 +2207,9 @@ impl Call<'_> {
                     ("more", "cursor"),
                     ("max_chars", "max_chars"),
                 ] {
+                    if changes_only && from == "filter" {
+                        continue;
+                    }
                     if let Some(value) = map.get(from) {
                         query[to] = value.clone();
                     }
@@ -1756,7 +2219,7 @@ impl Call<'_> {
                 if let Some(wished) = query["max_chars"].as_u64() {
                     query["max_chars"] = wished.max(1024).into();
                 }
-                self.page(&id, query).await?
+                self.page(&id, query, changes_only).await?
             }
             _ => return Err(invalid()),
         };
@@ -1957,7 +2420,7 @@ impl Call<'_> {
             // A page behind a dialog cannot be read until the dialog is answered.
             && self.dialog(id).is_none()
         {
-            match self.page(id, json!({})).await {
+            match self.page(id, json!({}), false).await {
                 Ok(page) => {
                     let _ = write!(text, "--- page\n{page}");
                 }
@@ -1997,11 +2460,28 @@ impl Call<'_> {
         {
             return Err(Failure::new("browser_dialog_open").into());
         }
+        if verb == "delete_profile" {
+            let name = step.map["delete_profile"].as_str().unwrap_or("");
+            let backend = match step.map.get("browser").and_then(Value::as_str) {
+                Some("firefox") => Backend::Bidi,
+                _ => Backend::Cdp,
+            };
+            self.browsers
+                .v2_delete_profile(self.principal, name, backend)?;
+            return Ok((format!("delete_profile {name:?}"), Value::Null, false));
+        }
         if verb == "open" {
             let url = step.map["open"].as_str().unwrap_or("");
             let began = Instant::now();
             let id = match session.clone() {
                 Some(id) => {
+                    if step.map.contains_key("profile") || step.map.contains_key("browser") {
+                        return Err(Stop {
+                            code: "browser_invalid_params",
+                            state: "not_sent",
+                            detail: "  a session is already open; pass \"session\": \"new\" to open a profile or choose a browser".into(),
+                        });
+                    }
                     self.inner(
                         &id,
                         "browser_act",
@@ -2015,8 +2495,15 @@ impl Call<'_> {
                     // The browser starts on an empty page, so that the journal
                     // is running when the address begins to load.
                     self.browsers.admit(&step.map["open"])?;
-                    let params = json!({"selection":{"version":2,
-                        "observation_profile":"semantic_dom_v1","backend":"cdp"}});
+                    let backend = match step.map.get("browser").and_then(Value::as_str) {
+                        Some("firefox") => "bidi",
+                        _ => "cdp",
+                    };
+                    let mut params = json!({"selection":{"version":2,
+                        "observation_profile":"semantic_dom_v1","backend":backend}});
+                    if let Some(profile) = step.map.get("profile").and_then(Value::as_str) {
+                        params["profile_name"] = profile.into();
+                    }
                     validate("browser_open", &params)?;
                     let selection =
                         crate::browser::selection::parse(&params)?.ok_or_else(invalid)?;
@@ -2053,11 +2540,14 @@ impl Call<'_> {
             } else {
                 ""
             };
-            return Ok((
-                format!("open {url} (session {}){slow}", &id[..6]),
-                Value::Null,
-                false,
-            ));
+            let mut meta = format!("session {}", &id[..6]);
+            if step.map.get("browser") == Some(&json!("firefox")) {
+                meta.push_str(", firefox");
+            }
+            if let Some(profile) = step.map.get("profile").and_then(Value::as_str) {
+                let _ = write!(meta, ", profile {profile:?}");
+            }
+            return Ok((format!("open {url} ({meta}){slow}"), Value::Null, false));
         }
         let id = session
             .clone()
@@ -2177,15 +2667,90 @@ impl Call<'_> {
                 let until = self.patience();
                 let (mut done, written) = loop {
                     let attempt: std::result::Result<_, Stop> = async {
+                        let visual_action = match (step.verb, targets.as_slice()) {
+                            ("click" | "hover", [Target::Point { x, y, frame }]) => {
+                                let tab = self.active(&id);
+                                let frame_id = match frame {
+                                    Some(explicit) => explicit.clone(),
+                                    None => self
+                                        .slot(&id)?
+                                        .last_visual_frame
+                                        .lock()
+                                        .unwrap()
+                                        .as_ref()
+                                        .filter(|(of, _)| *of == tab)
+                                        .map(|(_, fid)| fid.clone())
+                                        .ok_or_else(|| Stop {
+                                            code: "browser_stale_frame",
+                                            state: "not_sent",
+                                            detail: String::new(),
+                                        })?,
+                                };
+                                let kind = if step.verb == "click" {
+                                    "visual_click"
+                                } else {
+                                    "visual_hover"
+                                };
+                                Some(json!({"kind":kind,"frame_id":frame_id,"x":x,"y":y}))
+                            }
+                            (
+                                "drag",
+                                [
+                                    Target::Point {
+                                        x,
+                                        y,
+                                        frame: first,
+                                    },
+                                    Target::Point {
+                                        x: to_x,
+                                        y: to_y,
+                                        frame: second,
+                                    },
+                                ],
+                            ) => {
+                                let tab = self.active(&id);
+                                let frame_id = match first.as_ref().or(second.as_ref()) {
+                                    Some(explicit) => explicit.clone(),
+                                    None => self
+                                        .slot(&id)?
+                                        .last_visual_frame
+                                        .lock()
+                                        .unwrap()
+                                        .as_ref()
+                                        .filter(|(of, _)| *of == tab)
+                                        .map(|(_, fid)| fid.clone())
+                                        .ok_or_else(|| Stop {
+                                            code: "browser_stale_frame",
+                                            state: "not_sent",
+                                            detail: String::new(),
+                                        })?,
+                                };
+                                Some(json!({
+                                    "kind":"visual_drag",
+                                    "frame_id":frame_id,
+                                    "x":x,
+                                    "y":y,
+                                    "to_x":to_x,
+                                    "to_y":to_y
+                                }))
+                            }
+                            _ => None,
+                        };
+                        let is_visual = visual_action.is_some();
                         let (references, written) =
                             self.resolve(&id, &targets, again, step.verb).await?;
-                        let mut params = json!({"action":if as_value {
+                        let mut params = json!({"action":if let Some(visual) = visual_action {
+                            visual
+                        } else if as_value {
                             json!({"kind":"select","ref":references[0],"value":step.map["text"]})
                         } else if by_list {
                             json!({"kind":"click","ref":references[0]})
                         } else {
                             step.action(&references)
                         }});
+                        if is_visual {
+                            params["tab_id"] = self.active(&id).into();
+                        }
                         if wants_view && step.acts() && !by_list {
                             params["after_action_view"] = true.into();
                         }
@@ -2326,6 +2891,16 @@ impl Call<'_> {
                         Err(stop) if described && passing(&stop) && Instant::now() < until => {
                             tokio::time::sleep(RETRY).await;
                         }
+                        Err(mut stop)
+                            if stop.code == "browser_not_actionable"
+                                && stop.detail.is_empty()
+                                && targets
+                                    .iter()
+                                    .any(|target| matches!(target, Target::Point { .. })) =>
+                        {
+                            stop.detail = "  image coordinates only act on a canvas or closed component; target ordinary controls by name or [ref]".to_owned();
+                            break Err(stop)?;
+                        }
                         other => break other?,
                     }
                 };
@@ -2336,7 +2911,7 @@ impl Call<'_> {
                         None => format!("scroll by {by}"),
                     }
                 } else {
-                    let said = match verb {
+                    let base = match verb {
                         "click"
                             if step.map.contains_key("button") && step.map["button"] == "right" =>
                         {
@@ -2344,6 +2919,16 @@ impl Call<'_> {
                         }
                         "click" if step.map.get("count") == Some(&json!(2)) => "double-click",
                         _ => verb,
+                    };
+                    let said = match step
+                        .map
+                        .get("modifiers")
+                        .and_then(|value| sem::types::Modifiers::parse(value).ok())
+                    {
+                        Some(modifiers) if !modifiers.is_empty() => {
+                            format!("{}+{base}", modifiers.written())
+                        }
+                        _ => base.to_owned(),
                     };
                     format!("{said} {}", written.join(" to "))
                 };
@@ -2503,6 +3088,15 @@ mod tests {
             json!({"click":"r1","button":"right"}),
             json!({"click":"r1","count":2}),
             json!({"click":"r1","button":"left","count":1}),
+            json!({"click":{"at":[120,80]}}),
+            json!({"hover":{"at":[120,80],"frame":"vfrm_0123456789abcdef0123456789abcdef"}}),
+            json!({"drag":{"at":[10,20]},"to":{"at":[300,400]}}),
+            json!({"click":"r1","modifiers":["Shift"]}),
+            json!({"press":"a","on":"r2","modifiers":["Control"]}),
+            json!({"paste":"r2","text":"plain","html":"<b>bold</b>"}),
+            json!({"open":"https://example.com/","profile":"work","browser":"chromium"}),
+            json!({"delete_profile":"work"}),
+            json!({"delete_profile":"work","browser":"firefox"}),
         ] {
             assert!(Step::parse(&valid).is_ok(), "{valid}");
         }
@@ -2523,8 +3117,88 @@ mod tests {
             json!({"wait":{"text":"a","url":"b"}}),
             json!({"scroll":"down"}),
             json!({"close":false}),
+            json!({"click":{"at":[1920,10]}}),
+            json!({"click":{"at":[10,20],"frame":"vfrm_short"}}),
+            json!({"click":{"at":[10,20]},"button":"right"}),
+            json!({"click":{"at":[10,20]},"count":2}),
+            json!({"click":{"at":[10,20]},"modifiers":["Shift"]}),
+            json!({"drag":{"at":[10,20]},"to":"r1"}),
+            json!({"fill":{"at":[10,20]},"text":"x"}),
+            json!({"click":"r1","modifiers":[]}),
+            json!({"click":"r1","modifiers":["Shift","Shift"]}),
+            json!({"click":"r1","modifiers":["Super"]}),
+            json!({"paste":"r1"}),
+            json!({"paste":"r1","text":"x","html":""}),
+            json!({"paste":"r1","text":"x","html":"<b title=note>hello</b>"}),
+            json!({"press":"v","on":"r1","modifiers":["Control"]}),
+            json!({"open":"https://example.com/","profile":" bad "}),
+            json!({"open":"https://example.com/","browser":"webkit"}),
+            json!({"delete_profile":""}),
         ] {
             assert!(Step::parse(&invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn compact_page_diff_ignores_rotated_references_and_keeps_fresh_ones() {
+        let old = [
+            "<tr> Order P01 — Priority shipment",
+            "  button [r10a11]: Approve",
+            "<tr> Order P02 — Standard warehouse",
+            "  text: Pending",
+            "  button [r10a12]: Approve",
+            "<tr> Order P03 — International customs",
+            "  button [r10a13]: Approve",
+            "<tr> Order P04 — Scheduled delivery",
+            "  button [r10a14]: Approve",
+        ];
+        let old_canon: Vec<String> = old.iter().map(|line| canonical_page_line(line)).collect();
+        let unchanged = [
+            "<tr> Order P01 — Priority shipment",
+            "  button [r10a99]: Approve",
+            "<tr> Order P02 — Standard warehouse",
+            "  text: Pending",
+            "  button [r10aa0]: Approve",
+            "<tr> Order P03 — International customs",
+            "  button [r10aa1]: Approve",
+            "<tr> Order P04 — Scheduled delivery",
+            "  button [r10aa2]: Approve",
+        ];
+        let unchanged_canon: Vec<String> = unchanged
+            .iter()
+            .map(|line| canonical_page_line(line))
+            .collect();
+        assert_eq!(
+            compact_page_diff(&old_canon, &unchanged, &unchanged_canon),
+            Some(String::new())
+        );
+
+        let updated = [
+            "<tr> Order P01 — Priority shipment",
+            "  button [r10b01]: Approve",
+            "<tr> Order P02 — Standard warehouse",
+            "  text: Approved",
+            "  button [r10b02]: Undo",
+            "<tr> Order P03 — International customs",
+            "  button [r10b03]: Approve",
+            "<tr> Order P04 — Scheduled delivery",
+            "  button [r10b04]: Approve",
+        ];
+        let updated_canon: Vec<String> = updated
+            .iter()
+            .map(|line| canonical_page_line(line))
+            .collect();
+        let diff = compact_page_diff(&old_canon, &updated, &updated_canon).unwrap();
+        assert_eq!(
+            diff,
+            "-   text: Pending\n-   button: Approve\n+   text: Approved\n+   button [r10b02]: Undo"
+        );
+
+        let replaced = ["text: Entirely different short view"];
+        let replaced_canon: Vec<String> = replaced
+            .iter()
+            .map(|line| canonical_page_line(line))
+            .collect();
+        assert!(compact_page_diff(&old_canon, &replaced, &replaced_canon).is_none());
     }
 }

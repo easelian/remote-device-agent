@@ -1145,6 +1145,23 @@ function(operation, args, other) {
     while (active?.shadowRoot?.activeElement) active=active.shadowRoot.activeElement;
     return result(active===node);
   }
+  if (operation === 'paste') {
+    const node=target(); if (!node || !node.isConnected || disabled(node) || node.readOnly || node.getAttribute('aria-readonly')==='true' || sensitive(node)) return result(null);
+    const editable=editingHost(node) || node.localName==='textarea' || (node.localName==='input' && !['button','submit','reset','checkbox','radio','file','hidden','image','date','time','datetime-local','month','week','color','range'].includes(node.type));
+    if (!editable) return result(null);
+    const data=new DataTransfer(); data.setData('text/plain',args.text);
+    if (typeof args.html==='string') data.setData('text/html',args.html);
+    const event=new ClipboardEvent('paste',{bubbles:true,cancelable:true,composed:true,clipboardData:data});
+    const handled=!node.dispatchEvent(event);
+    if (!handled) {
+      let active=document.activeElement;
+      while (active?.shadowRoot?.activeElement) active=active.shadowRoot.activeElement;
+      if (active!==node || !node.isConnected || disabled(node) || node.readOnly || sensitive(node) || node.getAttribute('aria-readonly')==='true') return result(null);
+      if (editingHost(node) && (!node.contains(getSelection()?.anchorNode) || !node.contains(getSelection()?.focusNode))) return result(null);
+    }
+    state.mark(node);
+    return result(handled);
+  }
   if (operation === 'form' || operation === 'form_check') {
     const node=target(); if (!node || !node.isConnected || disabled(node) || node.readOnly || sensitive(node)) return result(null);
     const before=node.value;

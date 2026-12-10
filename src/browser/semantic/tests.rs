@@ -451,6 +451,24 @@ impl Port for Fake {
                         (row.id != "select" || matches!(value.as_str(), "a" | "b")).then_some(true),
                     ))
                 }
+                Program::Paste {
+                    node, text, html, ..
+                } => {
+                    let row = data
+                        .rows(frame.context)?
+                        .iter()
+                        .find(|row| row.node == node)
+                        .ok_or_else(types::stale)?;
+                    if !row.editable || row.readonly || row.sensitive {
+                        return Ok(Output::Applied(None));
+                    }
+                    let id = row.id.clone();
+                    self.effects.fetch_add(1, Ordering::AcqRel);
+                    data.events.push(
+                        json!({"type":"paste","id":id,"trusted":false,"text":text,"html":html}),
+                    );
+                    Ok(Output::Applied(Some(false)))
+                }
                 Program::Form { node, value, .. } => {
                     let row = data
                         .rows_mut(frame.context)?
@@ -494,7 +512,7 @@ impl Port for Fake {
             None
         };
         let pressed = match &input {
-            NativeInput::Press(key) => Some(format!("{key:?}")),
+            NativeInput::Press { key, modifiers } => Some((format!("{key:?}"), *modifiers)),
             _ => None,
         };
         self.submission.enqueue(Effect::Page, || {
@@ -519,9 +537,15 @@ impl Port for Fake {
                     data.events.push(json!({"type":"beforeinput","id":id,"trusted":true,"data":value}));
                     data.events.push(json!({"type":"input","id":id,"trusted":true,"data":value}));
                 },
-                NativeInput::Press(key)=>{
+                NativeInput::InsertText(value)=>{
+                    let focused=data.focused.unwrap();let row=data.rows_mut(frame.context)?.iter_mut().find(|row|row.node==focused).unwrap();
+                    let next=format!("{}{value}", row.value.as_deref().unwrap_or(""));
+                    row.value=Some(next);let id=row.id.clone();
+                    data.events.push(json!({"type":"input","id":id,"trusted":true,"data":value}));
+                },
+                NativeInput::Press { key, modifiers }=>{
                     let id=data.rows(frame.context)?.iter().find(|row|Some(row.node)==data.focused).unwrap().id.clone();let key=format!("{key:?}");
-                    data.events.push(json!({"type":"keydown","id":id,"key":key,"trusted":true,"ctrl":false,"meta":false}));
+                    data.events.push(json!({"type":"keydown","id":id,"key":key,"trusted":true,"ctrl":modifiers.ctrl(),"meta":modifiers.meta(),"shift":modifiers.shift()}));
                 }
             }
             Ok(())
@@ -536,7 +560,7 @@ impl Port for Fake {
         if !self.connected() {
             return Err(crate::browser::Failure::unknown("browser_lost"));
         }
-        if let Some(key) = pressed {
+        if let Some((key, modifiers)) = pressed {
             let mut data = self.data.lock().unwrap();
             let id = data
                 .rows(frame.context)?
@@ -546,7 +570,7 @@ impl Port for Fake {
                 .id
                 .clone();
             data.events.push(
-                json!({"type":"keyup","id":id,"key":key,"trusted":true,"ctrl":false,"meta":false}),
+                json!({"type":"keyup","id":id,"key":key,"trusted":true,"ctrl":modifiers.ctrl(),"meta":modifiers.meta(),"shift":modifiers.shift()}),
             );
         }
         if Instant::now() >= deadline {

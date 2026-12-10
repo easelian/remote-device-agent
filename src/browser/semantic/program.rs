@@ -106,6 +106,12 @@ pub(crate) enum Program {
         node: u64,
         value: String,
     },
+    Paste {
+        marker: Marker,
+        node: u64,
+        text: String,
+        html: Option<String>,
+    },
     FormCheck {
         marker: Marker,
         node: u64,
@@ -464,7 +470,8 @@ impl Program {
             | Self::ScrollViewport { .. }
             | Self::ScrollTarget { .. }
             | Self::Focus { .. }
-            | Self::Form { .. } => Effect::Page,
+            | Self::Form { .. }
+            | Self::Paste { .. } => Effect::Page,
             _ => Effect::None,
         }
     }
@@ -539,6 +546,19 @@ impl Program {
                 let mut args = target(marker, *node);
                 args["value"] = value.clone().into();
                 ("form", args)
+            }
+            Self::Paste {
+                marker,
+                node,
+                text,
+                html,
+            } => {
+                let mut args = target(marker, *node);
+                args["text"] = text.clone().into();
+                if let Some(html) = html {
+                    args["html"] = html.clone().into();
+                }
+                ("paste", args)
             }
             Self::FormCheck {
                 marker,
