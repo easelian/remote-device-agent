@@ -397,7 +397,10 @@ function(operation, args, other) {
     // what is around a control, it runs into a limit and would leave the control without a
     // reference: the control is then read by itself.
     const over = limits.has('record_node_limit') || limits.has('record_character_limit');
-    if (!alone && scopes[0] !== node && over) return material(node, mapped, true);
+    // A command button or link still needs the enclosing record to identify its target.
+    const field = node.localName === 'select' || node.localName === 'textarea' ||
+      node.localName === 'input' && !['button', 'submit', 'reset', 'image', 'file', 'hidden'].includes(node.type);
+    if (!alone && field && scopes[0] !== node && over) return material(node, mapped, true);
     // A list of hundreds of options is past the limit all by itself: it is known by itself alone.
     if (alone === true && over && node.localName === 'select') return material(node, mapped, 'bare');
     return {entries, owner_context:ownerContext.length ? ownerContext : undefined, owner_list:ownerList,
