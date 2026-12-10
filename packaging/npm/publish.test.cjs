@@ -77,3 +77,36 @@ test('blocks the launcher when a platform version is absent or has different byt
   await assert.rejects(publishRelease(directory, version, { getIntegrity, publish }), /integrity differs/);
   assert.equal(registry.has(version), false);
 });
+
+test('waits for published tarballs without uploading metadata-visible versions again', async (t) => {
+  const version = '1.2.3-rc.1';
+  const { directory, packages, registry, writes, publish } = fixture(t, version);
+  const first = packages[0];
+  publish(path.join(directory, tarballName(first)), 'native');
+  writes.length = 0;
+  let available = false;
+  let waits = 0;
+  t.mock.method(globalThis, 'fetch', async (input) => {
+    const url = new URL(input);
+    const pkgVersion = url.pathname.split('/').at(-1);
+    if (!registry.has(pkgVersion)) return new Response(null, { status: 404 });
+    if (url.pathname.startsWith('/tarballs/')) {
+      if (pkgVersion === first && !available) return new Response(null, { status: 404 });
+      return new Response(pkgVersion);
+    }
+    return Response.json({
+      name: '@easelian/remote-device-agent', version: pkgVersion,
+      dist: { integrity: registry.get(pkgVersion), tarball: `https://registry.npmjs.org/tarballs/${pkgVersion}` },
+    });
+  });
+  await publishRelease(directory, version, {
+    publish,
+    wait: async () => {
+      waits++;
+      assert.deepEqual(writes.map(([item]) => item), packages.slice(1, -1));
+      available = true;
+    },
+  });
+  assert.equal(waits, 1);
+  assert.deepEqual(writes.at(-1), [version, 'next']);
+});
