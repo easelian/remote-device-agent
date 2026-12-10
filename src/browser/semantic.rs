@@ -13,12 +13,17 @@ pub(crate) mod task_events;
 pub(crate) mod types;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use page::HumanPermit;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "experimental-browser-bidi"
+))]
+pub(crate) use page::SubmitRecordBinding;
 #[allow(unused_imports)]
 pub(crate) use page::{
     Acknowledgement, Action, Continuation, Observation, Page, ReadFrames, Reference, Row,
 };
-pub(crate) use page::{Coordination, DragEndpoint, SubmitRecordBinding, check_drag_endpoints};
-pub(crate) use program::SubmitFeedbackKind;
+pub(crate) use page::{Coordination, DragEndpoint, check_drag_endpoints};
 pub(crate) use types::*;
 
 use super::{Result, control::Control};

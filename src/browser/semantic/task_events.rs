@@ -413,7 +413,7 @@ impl Sink {
         &self,
         endpoint: &requests::RequestEndpoint,
         method: requests::Method,
-    ) -> Result<requests::SubmitResponse> {
+    ) -> Result<SubmitResponse> {
         self.read(|w, state| {
             w.requests
                 .as_ref()
