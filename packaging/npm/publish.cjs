@@ -10,7 +10,7 @@ const { name, packageVersions, tarballName } = require('./packages.cjs');
 const registry = 'https://registry.npmjs.org/';
 const validVersion = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
-async function registryIntegrity(version) {
+async function registryIntegrity(version, { download = false } = {}) {
   const response = await fetch(`${registry}${encodeURIComponent(name)}/${version}`, {
     headers: { 'Cache-Control': 'no-cache' },
     signal: AbortSignal.timeout(15000),
@@ -21,7 +21,23 @@ async function registryIntegrity(version) {
   if (record.name !== name || record.version !== version || !record.dist?.integrity) {
     throw new Error(`Unexpected npm registry response for ${name}@${version}`);
   }
-  return record.dist.integrity;
+  if (!download) return record.dist.integrity;
+
+  const url = new URL(record.dist.tarball);
+  if (url.origin !== new URL(registry).origin) {
+    throw new Error(`Unexpected npm tarball origin for ${name}@${version}`);
+  }
+  const tarball = await fetch(url, {
+    headers: { 'Cache-Control': 'no-cache' },
+    signal: AbortSignal.timeout(60000),
+  });
+  if (tarball.status === 404) return null;
+  if (!tarball.ok) throw new Error(`npm tarball returned HTTP ${tarball.status} for ${name}@${version}`);
+  const hash = createHash('sha512');
+  for await (const chunk of tarball.body) hash.update(chunk);
+  const integrity = `sha512-${hash.digest('base64')}`;
+  if (integrity !== record.dist.integrity) throw new Error(`Downloaded integrity differs for ${name}@${version}`);
+  return integrity;
 }
 
 function npmPublish(file, tag) {
@@ -51,13 +67,14 @@ async function publishRelease(directory, version, {
 
   async function publishBatch(batch) {
     const existing = await Promise.all(batch.map(({ pkgVersion }) => getIntegrity(pkgVersion)));
-    let pending = batch.filter((pkg, index) => !verify(pkg, existing[index]));
-    for (const { file, tag } of pending) publish(file, tag);
+    const missing = batch.filter((pkg, index) => !verify(pkg, existing[index]));
+    for (const { file, tag } of missing) publish(file, tag);
 
-    // npm scans newly uploaded packages before making them visible.
+    // Metadata can become visible before the tarball, including on a resumed run.
+    let pending = batch;
     for (let attempt = 0; pending.length && attempt <= 40; attempt++) {
       if (attempt) await wait(30000);
-      const available = await Promise.all(pending.map(({ pkgVersion }) => getIntegrity(pkgVersion)));
+      const available = await Promise.all(pending.map(({ pkgVersion }) => getIntegrity(pkgVersion, { download: true })));
       pending = pending.filter((pkg, index) => !verify(pkg, available[index]));
     }
     if (pending.length) {
