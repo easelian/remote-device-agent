@@ -24,9 +24,10 @@ impl Directory {
         if unsafe { libc::fstatfs(directory.as_raw_fd(), &mut stat) } < 0 {
             return Err(io::Error::last_os_error());
         }
+        let block_size = i128::from(stat.f_bsize);
         if stat.f_type as i128 != libc::TMPFS_MAGIC as i128
-            || (stat.f_blocks as u64).saturating_mul(stat.f_bsize as u64)
-                > crate::browser::files::MAX_FILE
+            || block_size <= 0
+            || i128::from(stat.f_blocks) > i128::from(crate::browser::files::MAX_FILE) / block_size
         {
             return Err(io::Error::other("browser_download_storage"));
         }
