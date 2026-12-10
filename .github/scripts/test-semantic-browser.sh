@@ -23,6 +23,18 @@ export RDH_BIDI_HELPER="$PWD/target/${RDH_TARGET:?}/ci/rdh"
 "$RDH_FIREFOX_EXECUTABLE" --version
 "${RDH_BROWSER_EXECUTABLE:?}" --version
 cargo +1.93.0 build --profile ci --locked -p rdh-agent --all-features --target "$RDH_TARGET" --bin rdh
-cargo +1.93.0 test --profile ci --locked -p rdh-agent --all-features --target "$RDH_TARGET" \
+if ! cargo +1.93.0 test --profile ci --locked -p rdh-agent --all-features --target "$RDH_TARGET" \
   --lib browser::semantic::tests:: -- --ignored --skip resource_cycles --skip performance_budget \
-  --nocapture --test-threads=1 2>&1 | tee "$fixture_root/native.log"
+  --nocapture --test-threads=1 2>&1 | tee "$fixture_root/native.log"; then
+  if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+    awk '/thread .* panicked at / {
+      location = $0
+      if (getline detail <= 0) detail = ""
+      message = substr(location " " detail, 1, 700)
+      gsub(/%/, "%25", message)
+      gsub(/\r/, "%0D", message)
+      print "::error::" message
+    }' "$fixture_root/native.log"
+  fi
+  exit 1
+fi
