@@ -266,8 +266,33 @@ mod tests {
     use std::fs::File;
     use std::time::{Duration, Instant};
 
+    // These tests require the current process to own the last client handle.
+    // A subprocess started by a parallel test can inherit the endpoint.
+    fn with_exclusive_pipe_handles(check: impl FnOnce()) {
+        const ISOLATED: &str = "RDH_TEST_EXCLUSIVE_PIPE_HANDLES";
+        let current = std::thread::current();
+        let test = current.name().expect("missing test name");
+        if std::env::var(ISOLATED).as_deref() == Ok(test) {
+            check();
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(ISOLATED, test)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "Isolated pipe test {test} failed: {output:?}"
+        );
+    }
+
     #[test]
     fn empty_output_is_nonblocking_and_eof_follows_the_last_byte() {
+        with_exclusive_pipe_handles(check_output_eof);
+    }
+
+    fn check_output_eof() {
         let (mut parent, child) = pair(false).unwrap();
         let mut child = File::from(child);
         let mut buffer = [0; 16];
@@ -313,6 +338,10 @@ mod tests {
 
     #[test]
     fn blocked_input_reports_partial_writes_without_waiting_for_the_child() {
+        with_exclusive_pipe_handles(check_blocked_input);
+    }
+
+    fn check_blocked_input() {
         let (mut parent, child) = pair(true).unwrap();
         let mut child = File::from(child);
         let bytes = [0x5a; 16384];
