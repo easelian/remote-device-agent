@@ -1943,3 +1943,398 @@ async fn front_controls() {
     );
     assert_eq!(did(&mut peer, json!([{"close":true}])).await, "1 close");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires RDH_BROWSER_EXECUTABLE and a sandbox-capable native host"]
+async fn front_codex_improvements() {
+    use axum::{Router, response::Html, routing::get};
+
+    let executable = std::env::var("RDH_BROWSER_EXECUTABLE").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route(
+            "/canvas",
+            get(|| async {
+                Html(
+                    r#"<!doctype html><html><head><title>Canvas pad</title>
+<style>body{margin:0;font-family:sans-serif}#pad{display:block;width:300px;height:200px;background:#eef}</style></head>
+<body>
+<canvas id="pad" width="300" height="200"></canvas>
+<div id="closed-host" style="width:200px;height:50px"></div>
+<button id="plain-btn" style="margin-top:8px">Plain DOM</button>
+<p id="out">idle</p>
+<script>
+const pad = document.getElementById('pad');
+const ctx = pad.getContext('2d');
+ctx.fillStyle = '#246';
+ctx.fillRect(20, 20, 260, 160);
+let down = null, moved = false;
+pad.addEventListener('pointerdown', e => { down = [Math.round(e.clientX), Math.round(e.clientY)]; moved = false; });
+pad.addEventListener('pointerup', e => {
+  const up = [Math.round(e.clientX), Math.round(e.clientY)];
+  if (down && (Math.abs(up[0] - down[0]) > 20 || Math.abs(up[1] - down[1]) > 20)) {
+    moved = true;
+    document.getElementById('out').textContent = `canvas-drag:${down[0]},${down[1]}->${up[0]},${up[1]}`;
+  }
+  down = null;
+});
+pad.addEventListener('click', e => {
+  if (moved) { moved = false; return; }
+  document.getElementById('out').textContent = `canvas-click:${Math.round(e.clientX)},${Math.round(e.clientY)}`;
+});
+const host = document.getElementById('closed-host');
+const shadow = host.attachShadow({mode: 'closed'});
+shadow.innerHTML = '<button style="width:200px;height:50px">Closed trigger</button>';
+shadow.querySelector('button').addEventListener('click', () => {
+  document.getElementById('out').textContent = 'closed-clicked';
+});
+</script></body></html>"#,
+                )
+            }),
+        )
+        .route(
+            "/editor",
+            get(|| async {
+                Html(
+                    r#"<!doctype html><html><head><title>Rich editor</title></head><body>
+<div role="textbox" aria-label="Rich note" contenteditable="true" id="rich" style="min-height:40px;border:1px solid #999"></div>
+<textarea aria-label="Plain note" id="plain"></textarea>
+<input type="password" aria-label="Secret" id="secret">
+<button id="mod-btn">Select row</button>
+<p id="mod-out">modifiers:none</p>
+<script>
+document.getElementById('rich').addEventListener('paste', e => {
+  e.preventDefault();
+  const html = e.clipboardData.getData('text/html');
+  const txt = e.clipboardData.getData('text/plain');
+  e.currentTarget.textContent = `HTML=${html}|TXT=${txt}`;
+});
+document.getElementById('mod-btn').addEventListener('click', e => {
+  document.getElementById('mod-out').textContent =
+    `click:shift=${e.shiftKey},ctrl=${e.ctrlKey},alt=${e.altKey}`;
+});
+document.getElementById('plain').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && e.ctrlKey) {
+    document.getElementById('mod-out').textContent = 'chord:ctrl+enter';
+  }
+});
+</script></body></html>"#,
+                )
+            }),
+        )
+        .route(
+            "/diff",
+            get(|| async {
+                Html(
+                    r#"<!doctype html><html><head><title>Orders queue</title></head><body>
+<table>
+<tr><td>Order Q01 — Warehouse North</td><td><span>Pending</span></td><td><button onclick="this.parentNode.previousSibling.firstChild.textContent='Approved';this.textContent='Undo'">Approve</button></td></tr>
+<tr><td>Order Q02 — Warehouse South</td><td><span>Pending</span></td><td><button onclick="this.parentNode.previousSibling.firstChild.textContent='Approved';this.textContent='Undo'">Approve</button></td></tr>
+<tr><td>Order Q03 — Warehouse East</td><td><span>Pending</span></td><td><button onclick="this.parentNode.previousSibling.firstChild.textContent='Approved';this.textContent='Undo'">Approve</button></td></tr>
+<tr><td>Order Q04 — Warehouse West</td><td><span>Pending</span></td><td><button onclick="this.parentNode.previousSibling.firstChild.textContent='Approved';this.textContent='Undo'">Approve</button></td></tr>
+<tr><td>Order Q05 — Priority Air</td><td><span>Pending</span></td><td><button onclick="this.parentNode.previousSibling.firstChild.textContent='Approved';this.textContent='Undo'">Approve</button></td></tr>
+<tr><td>Order Q06 — Ground Freight</td><td><span>Pending</span></td><td><button onclick="this.parentNode.previousSibling.firstChild.textContent='Approved';this.textContent='Undo'">Approve</button></td></tr>
+</table></body></html>"#,
+                )
+            }),
+        )
+        .route(
+            "/styles",
+            get(|| async {
+                Html(
+                    r#"<!doctype html><html><head><title>Style diagnostics</title>
+<style>
+.ghost { visibility: hidden !important; }
+</style></head><body>
+<div style="pointer-events: none"><button>Blocked child</button></div>
+<div aria-hidden="true"><button class="ghost">Hidden ghost</button></div>
+</body></html>"#,
+                )
+            }),
+        )
+        .route(
+            "/profile",
+            get(|| async {
+                Html(
+                    r#"<!doctype html><html><head><title>Profile check</title></head><body>
+<p id="stored"></p>
+<button onclick="localStorage.setItem('rdh_profile_token','persisted-42');document.getElementById('stored').textContent='persisted-42'">Remember token</button>
+<script>
+document.getElementById('stored').textContent = localStorage.getItem('rdh_profile_token') || 'empty';
+</script></body></html>"#,
+                )
+            }),
+        );
+    let _server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let temp = Temp(std::env::temp_dir().join(format!(
+        "rdh-browser-codex-test-{}",
+        random::hex_token::<8>().unwrap()
+    )));
+    rdh_agent::storage::create_private_dir(&temp.0).unwrap();
+    let mut peer = policy_peer(
+        &temp.0,
+        json!({
+            "enabled": true,
+            "capability_v2": true,
+            "persistent_profiles": true,
+            "executable": executable
+        }),
+    );
+
+    async fn did(peer: &mut Peer, params: Value) -> Value {
+        let reply = peer.call("browser_do", params).await;
+        assert!(reply.get("error").is_none(), "{reply}");
+        reply["result"].clone()
+    }
+    async fn read(peer: &mut Peer, params: Value) -> String {
+        let reply = peer.call("browser_read", params).await;
+        reply["result"]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{reply}"))
+            .to_owned()
+    }
+
+    // 1. One-use screenshot coordinates on canvas and closed shadow roots.
+    did(
+        &mut peer,
+        json!({"steps":[{"open":format!("{origin}/canvas")}]}),
+    )
+    .await;
+    let stale = did(&mut peer, json!({"steps":[{"click":{"at":[100,100]}}]})).await;
+    assert_eq!(stale["failed"]["code"], "browser_stale_frame", "{stale}");
+
+    let seen = peer.call("browser_see", json!({})).await;
+    assert!(seen["result"]["frame_id"].as_str().is_some(), "{seen}");
+    let clicked = did(&mut peer, json!({"steps":[{"click":{"at":[100,100]}}]})).await;
+    assert!(
+        clicked.get("failed").is_none()
+            && clicked["text"]
+                .as_str()
+                .unwrap()
+                .contains("canvas-click:100,100"),
+        "{clicked}"
+    );
+    // The frame token is one-use: repeating without another browser_see fails.
+    let reused = did(&mut peer, json!({"steps":[{"click":{"at":[100,100]}}]})).await;
+    assert_eq!(reused["failed"]["code"], "browser_stale_frame", "{reused}");
+
+    // Dragging across the canvas after a fresh screenshot.
+    peer.call("browser_see", json!({})).await;
+    let dragged = did(
+        &mut peer,
+        json!({"steps":[{"drag":{"at":[50,60]},"to":{"at":[200,140]}}]}),
+    )
+    .await;
+    assert!(
+        dragged.get("failed").is_none()
+            && dragged["text"]
+                .as_str()
+                .unwrap()
+                .contains("canvas-drag:50,60->200,140"),
+        "{dragged}"
+    );
+
+    // Closed shadow host at y=220 allows coordinate clicks; ordinary DOM button at y=265 refuses.
+    peer.call("browser_see", json!({})).await;
+    let closed_hit = did(&mut peer, json!({"steps":[{"click":{"at":[80,220]}}]})).await;
+    assert!(
+        closed_hit.get("failed").is_none()
+            && closed_hit["text"]
+                .as_str()
+                .unwrap()
+                .contains("closed-clicked"),
+        "{closed_hit}"
+    );
+
+    peer.call("browser_see", json!({})).await;
+    let dom_refused = did(&mut peer, json!({"steps":[{"click":{"at":[40,268]}}]})).await;
+    assert_eq!(
+        dom_refused["failed"]["code"], "browser_not_actionable",
+        "{dom_refused}"
+    );
+    assert!(
+        dom_refused["text"]
+            .as_str()
+            .unwrap()
+            .contains("canvas or closed component"),
+        "{dom_refused}"
+    );
+
+    // 2. Controlled synthetic paste & modifier keys.
+    did(
+        &mut peer,
+        json!({"steps":[{"open":format!("{origin}/editor")}]}),
+    )
+    .await;
+    let rich = did(
+        &mut peer,
+        json!({"steps":[
+            {"paste":{"name":"Rich note"},"text":"fallback","html":"<b>Rich</b>"},
+            {"paste":{"name":"Plain note"},"text":"hello world"},
+            {"click":{"name":"Select row"},"modifiers":["Shift"]}
+        ]}),
+    )
+    .await;
+    let rich_text = rich["text"].as_str().unwrap();
+    assert!(
+        rich.get("failed").is_none()
+            && rich_text.contains("HTML=<b>Rich</b>|TXT=fallback")
+            && rich_text.contains("hello world")
+            && rich_text.contains("Shift+click")
+            && rich_text.contains("click:shift=true,ctrl=false,alt=false"),
+        "{rich}"
+    );
+    let chord = did(
+        &mut peer,
+        json!({"steps":[
+            {"press":"Enter","on":{"name":"Plain note"},"modifiers":["Control"]},
+            {"press":"a","on":{"name":"Plain note"},"modifiers":["Control"]},
+            {"press":"Backspace","on":{"name":"Plain note"}}
+        ]}),
+    )
+    .await;
+    assert!(
+        chord.get("failed").is_none()
+            && chord["text"].as_str().unwrap().contains("chord:ctrl+enter"),
+        "{chord}"
+    );
+    let page_now = read(&mut peer, json!({})).await;
+    assert!(!page_now.contains("hello world"), "{page_now}");
+
+    for secret_step in [
+        json!({"paste":{"name":"Secret"},"text":"hunter2"}),
+        json!({"press":"x","on":{"name":"Secret"}}),
+    ] {
+        let refused = did(&mut peer, json!({"steps":[secret_step]})).await;
+        assert_eq!(
+            refused["failed"]["code"], "browser_sensitive_input",
+            "{refused}"
+        );
+    }
+
+    // 3. Whole-page compact diff via filter: "changes".
+    did(
+        &mut peer,
+        json!({"steps":[{"open":format!("{origin}/diff")}]}),
+    )
+    .await;
+    let same = read(&mut peer, json!({"filter":"changes"})).await;
+    assert!(same.ends_with("(unchanged since last read)"), "{same}");
+
+    did(
+        &mut peer,
+        json!({"steps":[{"click":{"name":"Approve","in":"Order Q03"}}],"read":"none"}),
+    )
+    .await;
+    let delta = read(&mut peer, json!({"filter":"changes"})).await;
+    assert!(
+        delta.contains("changes since last read:\n")
+            && delta.contains("- <tr> Order Q03 — Warehouse East | Pending")
+            && delta.contains("-   button: Approve")
+            && delta.contains("+ <tr> Order Q03 — Warehouse East | Approved")
+            && delta.contains(": Undo")
+            && !delta.contains("Order Q01"),
+        "{delta}"
+    );
+    let undo_ref = delta
+        .lines()
+        .find_map(|line| {
+            let (_, tail) = line.split_once("button [")?;
+            let (id, _) = tail.split_once(']')?;
+            Some(id.to_owned())
+        })
+        .unwrap_or_else(|| panic!("{delta}"));
+    let undone = did(&mut peer, json!({"steps":[{"click":undo_ref}]})).await;
+    assert!(undone.get("failed").is_none(), "{undone}");
+
+    // 4. Deep CSS rule origins, ancestor pointer-events, and native AX ignored reasons.
+    did(
+        &mut peer,
+        json!({"steps":[{"open":format!("{origin}/styles")}]}),
+    )
+    .await;
+    let ancestor = read(&mut peer, json!({"what":"styles","find":"Blocked child"})).await;
+    assert!(
+        ancestor.contains("pointer-events: none")
+            && ancestor.contains("ancestor +1: pointer-events: none (inline)"),
+        "{ancestor}"
+    );
+    let ghost = read(&mut peer, json!({"what":"styles","find":"Hidden ghost"})).await;
+    assert!(
+        ghost.contains("accessibility: ignored (ariaHiddenSubtree)")
+            && ghost.contains("rules: visibility: hidden !important (author sheet #1@2:"),
+        "{ghost}"
+    );
+
+    // 5. Named persistent profiles, listing, exclusive lease, and deletion.
+    did(&mut peer, json!({"steps":[{"close":true}]})).await;
+    assert_eq!(
+        read(&mut peer, json!({"what":"profiles"})).await,
+        "no saved profiles"
+    );
+    let opened_profile = did(
+        &mut peer,
+        json!({"steps":[
+            {"open":format!("{origin}/profile"),"profile":"work"},
+            {"click":{"name":"Remember token"}}
+        ]}),
+    )
+    .await;
+    assert!(
+        opened_profile.get("failed").is_none()
+            && opened_profile["text"]
+                .as_str()
+                .unwrap()
+                .contains(r#"profile "work""#)
+            && opened_profile["text"]
+                .as_str()
+                .unwrap()
+                .contains("persisted-42"),
+        "{opened_profile}"
+    );
+    assert_eq!(
+        read(&mut peer, json!({"what":"profiles"})).await,
+        "work (in use)"
+    );
+    assert!(
+        read(&mut peer, json!({"what":"sessions"}))
+            .await
+            .contains(r#"profile "work""#)
+    );
+    let busy = did(
+        &mut peer,
+        json!({"session":"new","steps":[{"open":format!("{origin}/profile"),"profile":"work"}]}),
+    )
+    .await;
+    assert_eq!(busy["failed"]["code"], "browser_profile_busy", "{busy}");
+
+    did(&mut peer, json!({"steps":[{"close":true}]})).await;
+    assert_eq!(read(&mut peer, json!({"what":"profiles"})).await, "work");
+
+    let reopened = did(
+        &mut peer,
+        json!({"steps":[{"open":format!("{origin}/profile"),"profile":"work"}]}),
+    )
+    .await;
+    assert!(
+        reopened.get("failed").is_none()
+            && reopened["text"].as_str().unwrap().contains("persisted-42"),
+        "{reopened}"
+    );
+    did(&mut peer, json!({"steps":[{"close":true}]})).await;
+    let deleted = did(
+        &mut peer,
+        json!({"steps":[{"delete_profile":"work"}],"read":"none"}),
+    )
+    .await;
+    assert!(
+        deleted.get("failed").is_none() && deleted["text"] == r#"1 delete_profile "work""#,
+        "{deleted}"
+    );
+    assert_eq!(
+        read(&mut peer, json!({"what":"profiles"})).await,
+        "no saved profiles"
+    );
+}

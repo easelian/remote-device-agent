@@ -199,9 +199,17 @@ impl Profiles {
             lease,
         })
     }
-    // Listing and deleting wait for a step that names a profile: `open` cannot
-    // ask for one yet, so no named profile is created either.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            test,
+            all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                feature = "experimental-browser-bidi"
+            )
+        )),
+        allow(dead_code)
+    )]
     pub fn list_scoped(&self, root: &Path, principal: &Principal, scope: Scope) -> Result<Value> {
         let _catalog = self.catalog.lock().unwrap();
         let directory = root.join("profiles");
@@ -228,7 +236,17 @@ impl Profiles {
         profiles.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
         Ok(json!({"profiles":profiles,"max_profiles_per_namespace":MAX_PROFILES}))
     }
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            test,
+            all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                feature = "experimental-browser-bidi"
+            )
+        )),
+        allow(dead_code)
+    )]
     pub fn delete_scoped(
         &self,
         root: &Path,

@@ -43,6 +43,10 @@ pub(super) struct Slot {
     /// What each reference given to the AI stood for, so that one the page
     /// has outlived can be found again by its meaning.
     meanings: Mutex<front::Meanings>,
+    /// The latest one-use screenshot token issued for a tab by `browser_see`.
+    last_visual_frame: Mutex<Option<(String, String)>>,
+    /// The latest complete compact reading of a tab, for `filter: "changes"`.
+    last_page: Mutex<Option<front::LastPage>>,
     session: AsyncMutex<Session>,
     _storage_lock: Arc<crate::profile_lock::ProfileLocks>,
 }
@@ -118,6 +122,8 @@ impl Slot {
             .ok_or_else(|| Failure::new("browser_busy"))
     }
     fn pause(&self) {
+        *self.last_visual_frame.lock().unwrap() = None;
+        *self.last_page.lock().unwrap() = None;
         self.coordination.pause();
     }
     async fn lock_for_handoff(
@@ -174,6 +180,7 @@ fn capability(settings: &Settings, backend: Backend) -> Value {
         "navigate",
         "click",
         "fill",
+        "paste",
         "press",
         "select",
         "check",
@@ -394,6 +401,43 @@ async fn capture(
     Ok((image, before, frame, meta))
 }
 impl Browsers {
+    pub(super) fn v2_list_profiles(&self, principal: &Principal) -> Result<Vec<(Backend, Value)>> {
+        if !self.settings.persistent_profiles {
+            return Err(Failure::new("browser_profile_disabled"));
+        }
+        self.prepare_storage()?;
+        let root = self.root.as_deref().unwrap();
+        let mut out = Vec::new();
+        for backend in [Backend::Cdp, Backend::Bidi] {
+            let scoped = crate::browser::process::prepare_v2(root, backend.id())?;
+            let listed = self
+                .profiles
+                .list_scoped(&scoped, principal, backend.profile_scope())?;
+            for item in listed["profiles"].as_array().into_iter().flatten() {
+                out.push((backend, item.clone()));
+            }
+        }
+        Ok(out)
+    }
+    pub(super) fn v2_delete_profile(
+        &self,
+        principal: &Principal,
+        name: &str,
+        backend: Backend,
+    ) -> Result<()> {
+        if !profiles::valid_name(name) {
+            return Err(Failure::new("browser_invalid_params"));
+        }
+        if !self.settings.persistent_profiles {
+            return Err(Failure::new("browser_profile_disabled"));
+        }
+        self.prepare_storage()?;
+        let scoped =
+            crate::browser::process::prepare_v2(self.root.as_deref().unwrap(), backend.id())?;
+        self.profiles
+            .delete_scoped(&scoped, principal, name, backend.profile_scope())
+            .map(drop)
+    }
     pub(super) fn v2_listing(&self, principal: &Principal, human: bool) -> Vec<Value> {
         self.v2_sessions
             .lock()
@@ -454,6 +498,8 @@ impl Browsers {
             port: Mutex::new(None),
             journal: Mutex::new(None),
             meanings: Mutex::new(front::Meanings::default()),
+            last_visual_frame: Mutex::new(None),
+            last_page: Mutex::new(None),
             session: AsyncMutex::new(Session {
                 native: None,
                 active: String::new(),
@@ -764,8 +810,12 @@ impl Browsers {
                 }
                 "browser_screenshot" => {
                     session.visual_frame = None;
+                    *slot.last_visual_frame.lock().unwrap() = None;
                     let (value, frame) =
                         visual::Frame::capture(&page, &tab, epoch, deadline).await?;
+                    *slot.last_visual_frame.lock().unwrap() = value["frame_id"]
+                        .as_str()
+                        .map(|fid| (tab.clone(), fid.to_owned()));
                     session.visual_frame = frame;
                     Ok(value)
                 }
@@ -785,6 +835,7 @@ impl Browsers {
                         session.clear_references();
                         session.presentation.clear();
                         session.visual_frame.take();
+                        *slot.last_visual_frame.lock().unwrap() = None;
                         let capture = session
                             .task_events
                             .as_ref()
@@ -798,12 +849,24 @@ impl Browsers {
                         previous.stop_if_action_owned();
                     }
                     let frame = session.visual_frame.take();
+                    *slot.last_visual_frame.lock().unwrap() = None;
                     if matches!(
                         params["action"]["kind"].as_str(),
                         Some("visual_click" | "visual_hover" | "visual_drag")
                     ) {
                         let frame = frame.ok_or_else(|| Failure::new("browser_stale_frame"))?;
+                        let carried = (params["after_action_view"] == true
+                            && session.reference_tab.as_deref() == Some(tab.as_str())
+                            && !session.observed_frames.is_empty())
+                        .then(|| {
+                            (
+                                std::mem::take(&mut session.references),
+                                session.frames.clone(),
+                                session.observed_frames.clone(),
+                            )
+                        });
                         session.clear_references();
+                        session.carried = carried;
                         return frame
                             .act(&page, &tab, epoch, &params["action"], deadline)
                             .await;
@@ -1046,6 +1109,8 @@ impl Browsers {
             return Err(Failure::new("browser_paused"));
         }
         let pause_epoch = (action == "pause").then(|| slot.coordination.pause());
+        *slot.last_visual_frame.lock().unwrap() = None;
+        *slot.last_page.lock().unwrap() = None;
         session.invalidate();
         session.touched = Instant::now();
         if action == "close" {
@@ -1365,18 +1430,49 @@ async fn act(
             "attach_file" => sem::Action::AttachFile(
                 attachment.ok_or_else(|| Failure::new("browser_upload_denied"))?,
             ),
-            "click" => match action["manner"].as_str() {
-                Some("double") => sem::Action::ClickAs(sem::types::Manner::Twice),
-                Some("right") => sem::Action::ClickAs(sem::types::Manner::Other),
-                _ => sem::Action::Click,
-            },
+            "click" => {
+                let manner = match action["manner"].as_str() {
+                    Some("double") => sem::types::Manner::Twice,
+                    Some("right") => sem::types::Manner::Other,
+                    _ => sem::types::Manner::Once,
+                };
+                let modifiers = action
+                    .get("modifiers")
+                    .map(sem::types::Modifiers::parse)
+                    .transpose()?
+                    .unwrap_or_default();
+                if modifiers.is_empty() {
+                    match manner {
+                        sem::types::Manner::Once => sem::Action::Click,
+                        other => sem::Action::ClickAs(other),
+                    }
+                } else {
+                    sem::Action::ClickWith { manner, modifiers }
+                }
+            }
             "hover" => sem::Action::Hover,
             "drag" => sem::Action::Drag {
                 target: drag_target.ok_or_else(|| Failure::new("browser_invalid_params"))?,
             },
             "check" => sem::Action::Check(action["checked"].as_bool().unwrap()),
             "fill" => sem::Action::ReplaceText(action["text"].as_str().unwrap().into()),
-            "press" => sem::Action::Press(sem::Key::parse(action["key"].as_str().unwrap())?),
+            "paste" => sem::Action::Paste {
+                text: action["text"].as_str().unwrap().into(),
+                html: action["html"].as_str().map(str::to_owned),
+            },
+            "press" => {
+                let key = sem::Key::parse_ai(action["key"].as_str().unwrap())?;
+                let modifiers = action
+                    .get("modifiers")
+                    .map(sem::types::Modifiers::parse)
+                    .transpose()?
+                    .unwrap_or_default();
+                if modifiers.is_empty() {
+                    sem::Action::Press(key)
+                } else {
+                    sem::Action::PressWith { key, modifiers }
+                }
+            }
             "select" => sem::Action::SetFormValue(action["value"].as_str().unwrap().into()),
             "scroll" => sem::Action::Scroll {
                 delta: action["delta_y"]

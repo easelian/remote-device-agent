@@ -1124,9 +1124,13 @@ impl Port for Semantic {
         };
         let result = async {
             let hover = matches!(input, sem::NativeInput::Hover { .. });
-            let reuse_radio = match &input {
-                sem::NativeInput::Click { reuse_radio, .. } => *reuse_radio,
-                _ => None,
+            let (reuse_radio, click_modifiers) = match &input {
+                sem::NativeInput::Click {
+                    reuse_radio,
+                    modifiers,
+                    ..
+                } => (*reuse_radio, *modifiers),
+                _ => (None, sem::types::Modifiers::default()),
             };
             match input {
                 sem::NativeInput::Drag { .. } => Err(Failure::new("browser_feature_unsupported")),
@@ -1223,12 +1227,38 @@ impl Port for Semantic {
                         )
                         .await?;
                     }
+                    let held = click_modifiers.bidi_keys();
+                    for code in &held {
+                        owned
+                            .action(
+                                &context,
+                                Action::Key {
+                                    value: (*code).to_owned(),
+                                    down: true,
+                                },
+                                deadline,
+                            )
+                            .await?;
+                    }
                     owned
                         .action(&context, Action::Button { down: true }, deadline)
                         .await?;
                     owned
                         .action(&context, Action::Button { down: false }, deadline)
-                        .await
+                        .await?;
+                    for code in held.into_iter().rev() {
+                        owned
+                            .action(
+                                &context,
+                                Action::Key {
+                                    value: code.to_owned(),
+                                    down: false,
+                                },
+                                deadline,
+                            )
+                            .await?;
+                    }
+                    Ok(())
                 }
                 sem::NativeInput::ReplaceText(text) => {
                     owned.action(&context, Action::SelectAll, deadline).await?;
@@ -1241,18 +1271,44 @@ impl Port for Semantic {
                     }
                     Ok(())
                 }
-                sem::NativeInput::Press(key) => {
-                    let value = match key {
-                        sem::Key::Enter => "\u{e007}",
-                        sem::Key::Tab => "\u{e004}",
-                        sem::Key::Escape => "\u{e00c}",
-                        sem::Key::Backspace => "\u{e003}",
-                        sem::Key::ArrowDown => "\u{e015}",
-                        sem::Key::ArrowUp => "\u{e013}",
-                        sem::Key::ArrowLeft => "\u{e012}",
-                        sem::Key::ArrowRight => "\u{e014}",
-                    };
-                    owned.key(&context, value, deadline).await
+                sem::NativeInput::InsertText(text) => {
+                    let chars = text.chars().collect::<Vec<_>>();
+                    for chunk in chars.chunks(64) {
+                        owned
+                            .action(&context, Action::Text(chunk.iter().collect()), deadline)
+                            .await?;
+                    }
+                    Ok(())
+                }
+                sem::NativeInput::Press { key, modifiers } => {
+                    let held = modifiers.bidi_keys();
+                    for code in &held {
+                        owned
+                            .action(
+                                &context,
+                                Action::Key {
+                                    value: (*code).to_owned(),
+                                    down: true,
+                                },
+                                deadline,
+                            )
+                            .await?;
+                    }
+                    let value = key.bidi_value();
+                    owned.key(&context, &value, deadline).await?;
+                    for code in held.into_iter().rev() {
+                        owned
+                            .action(
+                                &context,
+                                Action::Key {
+                                    value: code.to_owned(),
+                                    down: false,
+                                },
+                                deadline,
+                            )
+                            .await?;
+                    }
+                    Ok(())
                 }
             }
         }
