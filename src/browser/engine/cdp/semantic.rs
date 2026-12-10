@@ -1411,13 +1411,18 @@ impl Port for Semantic {
         let native = self.native(frame)?;
         let session = self.adapter.session(&native.session)?;
         let hover = matches!(input, sem::NativeInput::Hover { .. });
-        let (reuse_radio, manner) = match &input {
+        let (reuse_radio, manner, modifiers) = match &input {
             sem::NativeInput::Click {
                 reuse_radio,
                 manner,
+                modifiers,
                 ..
-            } => (*reuse_radio, *manner),
-            _ => (None, sem::types::Manner::Once),
+            } => (*reuse_radio, *manner, *modifiers),
+            _ => (
+                None,
+                sem::types::Manner::Once,
+                sem::types::Modifiers::default(),
+            ),
         };
         match input {
             sem::NativeInput::Drag { source, target } => {
@@ -1468,12 +1473,13 @@ impl Port for Semantic {
                 };
                 // The second press of a pair says that it is the second, which
                 // is what makes the page hear a double click.
+                let mask = modifiers.cdp_mask();
                 for count in 1..=presses {
                     self.leased_pair(
                         session,
                         InputPair::Mouse,
-                        json!({"type":"mousePressed","x":x,"y":y,"button":button,"clickCount":count}),
-                        json!({"type":"mouseReleased","x":x,"y":y,"button":button,"clickCount":count}),
+                        json!({"type":"mousePressed","x":x,"y":y,"button":button,"clickCount":count,"modifiers":mask}),
+                        json!({"type":"mouseReleased","x":x,"y":y,"button":button,"clickCount":count,"modifiers":mask}),
                         deadline,
                     )
                     .await?;
@@ -1503,18 +1509,28 @@ impl Port for Semantic {
                     .await
                     .map(drop)
             }
-            sem::NativeInput::Press(key) => {
-                let (key, code) = match key {
-                    sem::Key::Enter => ("Enter", 13),
-                    sem::Key::Tab => ("Tab", 9),
-                    sem::Key::Escape => ("Escape", 27),
-                    sem::Key::Backspace => ("Backspace", 8),
-                    sem::Key::ArrowDown => ("ArrowDown", 40),
-                    sem::Key::ArrowUp => ("ArrowUp", 38),
-                    sem::Key::ArrowLeft => ("ArrowLeft", 37),
-                    sem::Key::ArrowRight => ("ArrowRight", 39),
-                };
-                self.key_pair(session, key, key, code, 0, deadline).await
+            sem::NativeInput::InsertText(text) => self
+                .adapter
+                .wire
+                .call(
+                    Some(session),
+                    Command::InputInsertText,
+                    json!({"text":text}),
+                    deadline,
+                )
+                .await
+                .map(drop),
+            sem::NativeInput::Press { key, modifiers } => {
+                let (key, code, vk, text) = key.cdp_spec(modifiers);
+                let mask = modifiers.cdp_mask();
+                self.leased_pair(
+                    session,
+                    InputPair::Key,
+                    json!({"type":"keyDown","key":key,"code":code,"windowsVirtualKeyCode":vk,"modifiers":mask,"text":text}),
+                    json!({"type":"keyUp","key":key,"code":code,"windowsVirtualKeyCode":vk,"modifiers":mask}),
+                    deadline,
+                )
+                .await
             }
         }
     }
