@@ -500,17 +500,52 @@ async fn assert_native_geometry<P: NativeRead>(port: P, url: &str) -> Value {
     }
     for change in [frames::Change::Hide, frames::Change::ChildNavigate] {
         port.mount(url).await.unwrap();
-        let target = reference(&page, "deep").await;
+        let observed = observation::read(&page).await;
+        let row = observed
+            .rows
+            .iter()
+            .find(|row| row.facts.id == "deep")
+            .unwrap();
+        let target = row.reference.clone().unwrap();
         port.frame_change(change).await.unwrap();
         let result = page.diagnose(target, K::Click, deadline()).await;
-        if matches!(change, frames::Change::Hide) {
-            // The inner node remains eligible in its own document, while the
-            // hidden ancestor makes its screen geometry unprovable.
-            let result = result.unwrap();
-            assert_eq!(result.status, S::Indeterminate);
-            assert_eq!(result.reasons, [R::UnsupportedGeometry]);
-        } else {
-            assert_eq!(result.unwrap_err().code, "browser_stale_reference");
+        match (change, result) {
+            (frames::Change::Hide, Ok(result)) => {
+                // The child still has a layout box, but the hidden ancestor cannot project it.
+                assert_eq!(result.status, S::Indeterminate);
+                assert_eq!(result.reasons, [R::UnsupportedGeometry]);
+            }
+            (frames::Change::Hide, Err(error)) => {
+                // Chrome can discard the child's layout before the diagnostic read.
+                assert_eq!(
+                    (error.code, error.state),
+                    ("browser_stale_reference", "not_sent")
+                );
+                let frame = observed
+                    .end_frames
+                    .iter()
+                    .find(|f| f.context == row.context)
+                    .unwrap();
+                let inspect = Program::Inspect {
+                    marker: frame.marker.clone(),
+                    node: row.facts.node,
+                };
+                let Output::Facts(Some(current)) =
+                    port.program(frame, inspect, deadline()).await.unwrap()
+                else {
+                    panic!("hidden target must still belong to its original document");
+                };
+                assert_eq!(current.fingerprint(), row.facts.fingerprint());
+                assert!(!current.visible);
+            }
+            (frames::Change::ChildNavigate, result) => {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    (error.code, error.state),
+                    ("browser_stale_reference", "not_sent")
+                );
+            }
+            _ => unreachable!(),
         }
         assert!(port.frame_clicks().await.unwrap().is_empty());
     }
