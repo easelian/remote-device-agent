@@ -351,7 +351,8 @@ impl Attempt {
             || observed.as_ref().is_some_and(|item| {
                 matches!(
                     item.kind,
-                    sem::SubmitFeedbackKind::FieldError | sem::SubmitFeedbackKind::RecordRejection
+                    sem::program::SubmitFeedbackKind::FieldError
+                        | sem::program::SubmitFeedbackKind::RecordRejection
                 )
             });
         if status == 200 {
