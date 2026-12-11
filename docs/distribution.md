@@ -23,8 +23,14 @@ existence of a cross-compiled artifact does not establish native runtime support
 ## Bootstrap installation
 
 The [README](../README.md#install-with-a-script) contains the download commands.
-The scripts select the newest published GitHub release, including prereleases,
-verify the checksum and executable version, and install:
+The scripts select the newest published release, including prereleases, then
+verify the checksum and executable version before installation. They try GitHub
+first and download the same version from the RDH mirror if GitHub fails or times
+out. If GitHub version discovery is unavailable, they use the mirror's version
+index. Obtain the current bootstrap scripts directly from RDH using the
+[POSIX installer](https://rdh.easelian.com/agent/release/install.sh) or
+[PowerShell installer](https://rdh.easelian.com/agent/release/install.ps1).
+The scripts install:
 
 - Linux/macOS: `$HOME/.local/bin/rdh`.
 - Windows: `%LOCALAPPDATA%\RemoteDeviceAgent\rdh.exe`.
@@ -39,7 +45,7 @@ Use `RDH_VERSION` to select a release, `RDH_BASE` for an HTTPS mirror or local
 artifact directory, and `RDH_LIBC=gnu` for the GNU build on Linux. Linux otherwise
 uses musl. Explicit installer options override their corresponding environment
 variables. Without an explicit version or offline binary, version selection still
-uses GitHub even when `RDH_BASE` is set.
+tries GitHub first even when `RDH_BASE` is set.
 
 On POSIX, the command directory is saved in the user's shell startup files;
 `RDH_SHELL_RC` selects a custom file. New terminals load that PATH. The installer
