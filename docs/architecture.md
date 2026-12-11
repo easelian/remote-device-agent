@@ -83,7 +83,8 @@ capabilities, overlay metadata, or more than 64 attributes or 256 KiB of values)
 It never copies a security label to new content; a visible SELinux label must
 already match. On macOS, the Agent accepts a system-assigned `com.apple.provenance`
 when it is the only visible attribute on both files and its values match.
-Other visible attributes or a provenance mismatch prevent replacement. These
+Other visible attributes or a provenance mismatch prevent replacement. macOS file
+replacements preserve the Finder hidden and nodump flags and refuse other BSD file flags. These
 checks do not turn replacement into an in-place edit or preserve hard-link relationships.
 
 ## State and resource lifetime
