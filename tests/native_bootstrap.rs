@@ -310,6 +310,85 @@ fn bootstrap_accepts_script_input_without_arguments() {
 
 #[cfg(unix)]
 #[test]
+fn bootstrap_falls_back_to_same_release_and_rejects_a_different_checksum() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let version = env!("CARGO_PKG_VERSION");
+    let bytes = fs::read(initial_binary::path()).unwrap();
+    let name = artifact_name(version);
+    let binary = artifact(&fixture.0, version, &bytes);
+    let manifest = fixture.0.join("SHA256SUMS");
+    fs::copy(fixture.0.join(format!("{name}.sha256")), &manifest).unwrap();
+    let bad_manifest = fixture.0.join("invalid-sums");
+    fs::write(&bad_manifest, format!("{}  {name}\n", "0".repeat(64))).unwrap();
+
+    for (mode, succeeds) in [
+        ("api-timeout", true),
+        ("partial", true),
+        ("mismatch", false),
+    ] {
+        let prefix = fixture.0.join(mode);
+        let mut command = bootstrap_defaults_command(&fixture.0, &prefix, version);
+        let curl = fixture.0.join("mock-release-api/curl");
+        fs::write(
+            &curl,
+            r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    case $1 in
+        --output) destination=$2; shift ;;
+        https://*) url=$1 ;;
+    esac
+    shift
+done
+github=https://github.com/easelian/remote-device-agent/releases/download/v$RDH_TEST_RELEASE_VERSION
+mirror=https://rdh.easelian.com/agent/release
+case $url in
+    'https://api.github.com/repos/easelian/remote-device-agent/releases?per_page=1')
+        [ "$RDH_TEST_MODE" != api-timeout ] || exit 28
+        printf '[{"tag_name":"v%s","draft":false}]\n' "$RDH_TEST_RELEASE_VERSION" ;;
+    "$mirror/latest.json")
+        [ "$RDH_TEST_MODE" = api-timeout ] || exit 66
+        printf '{"tag":"v%s"}\n' "$RDH_TEST_RELEASE_VERSION" ;;
+    "$github/SHA256SUMS")
+        [ "$RDH_TEST_MODE" != api-timeout ] || exit 66
+        cp "$RDH_TEST_MANIFEST" "$destination" ;;
+    "$github/$RDH_TEST_NAME")
+        printf incomplete > "$destination"
+        exit 28 ;;
+    "$mirror/v$RDH_TEST_RELEASE_VERSION/SHA256SUMS")
+        manifest=$RDH_TEST_MANIFEST
+        if [ "$RDH_TEST_MODE" = mismatch ]; then manifest=$RDH_TEST_BAD_MANIFEST; fi
+        cp "$manifest" "$destination" ;;
+    "$mirror/v$RDH_TEST_RELEASE_VERSION/$RDH_TEST_NAME")
+        cp "$RDH_TEST_BINARY" "$destination" ;;
+    *) exit 66 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = command
+            .env_remove("RDH_BASE")
+            .env("RDH_TEST_MODE", mode)
+            .env("RDH_TEST_NAME", &name)
+            .env("RDH_TEST_BINARY", &binary)
+            .env("RDH_TEST_MANIFEST", &manifest)
+            .env("RDH_TEST_BAD_MANIFEST", &bad_manifest)
+            .output()
+            .unwrap();
+        if succeeds {
+            success(output);
+            assert_eq!(fs::read(selected_binary(&prefix, version)).unwrap(), bytes);
+        } else {
+            failure(output, "mirror checksum differs from github");
+            assert!(!prefix.exists());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn bootstrap_persists_a_quoted_nonduplicating_shell_path() {
     let fixture = Fixture::new();
     let version = env!("CARGO_PKG_VERSION");

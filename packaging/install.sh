@@ -16,8 +16,9 @@ usage() {
 usage: install.sh [--version VERSION] [--base HTTPS_URL|DIRECTORY]
                   [--offline BINARY] [--libc musl|gnu] [--no-start] [--no-modify-path]
 
-Install the newest published GitHub release (including prereleases) as
+Install the newest published release (including prereleases) as
 $HOME/.local/bin/rdh, verify its SHA256SUMS entry and version, and launch rdh.
+Downloads use GitHub first and fall back to Remote Device Hub for the same release.
 RDH_INSTALL_DIR overrides the absolute installation directory.
 RDH_VERSION, RDH_BASE and RDH_LIBC override release defaults (Linux: musl).
 RDH_NO_START=1 disables launch; RDH_NO_MODIFY_PATH=1 leaves shell files unchanged.
@@ -66,26 +67,48 @@ if [ -n "$rdh_offline" ]; then
     [ -z "$rdh_version" ] || [ "$rdh_version" = "$rdh_detected" ] || die 'offline binary version differs from --version'
     rdh_version=$rdh_detected
 fi
+rdh_mirror=https://rdh.easelian.com/agent/release
+rdh_discovered_from_mirror=0
+version_from_json() {
+    printf '%s\n' "$1" | tr '\n' ' ' | \
+        sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*"\(v[0-9][0-9A-Za-z.-]*\)".*/\1/p'
+}
+fetch_release_index() {
+    curl --fail --show-error --silent --location --proto '=https' --proto-redir '=https' \
+        --connect-timeout 8 --max-time 15 --max-filesize 1048576 \
+        -H 'Accept: application/json' "$1"
+}
 if [ -z "$rdh_version" ]; then
     have curl || die 'curl is required to find the latest release'
-    rdh_release=$(curl --fail --show-error --silent --location --proto '=https' --proto-redir '=https' \
-        --connect-timeout 15 --max-time 30 --max-filesize 1048576 \
-        -H 'Accept: application/vnd.github+json' \
-        'https://api.github.com/repos/easelian/remote-device-agent/releases?per_page=1') \
-        || die 'could not find the latest release; retry or specify --version'
-    rdh_tag=$(printf '%s\n' "$rdh_release" | tr '\n' ' ' | \
-        sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
-    case $rdh_tag in
-        v*) rdh_version=${rdh_tag#v} ;;
-        *) die 'the latest release has no supported version tag' ;;
-    esac
+    if rdh_release=$(fetch_release_index \
+        'https://api.github.com/repos/easelian/remote-device-agent/releases?per_page=1') &&
+        rdh_tag=$(version_from_json "$rdh_release" tag_name) && [ -n "$rdh_tag" ]; then
+        rdh_version=${rdh_tag#v}
+    else
+        printf 'GitHub release lookup failed. Checking Remote Device Hub.\n' >&2
+        rdh_release=$(fetch_release_index "$rdh_mirror/latest.json") \
+            || die 'could not find the latest release; retry or specify --version'
+        rdh_tag=$(version_from_json "$rdh_release" tag)
+        [ -n "$rdh_tag" ] || die 'the mirror did not return a supported version tag'
+        rdh_version=${rdh_tag#v}
+        rdh_discovered_from_mirror=1
+    fi
 fi
 printf '%s\n' "$rdh_version" | LC_ALL=C awk '
     /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$/ { valid=1 }
     END { exit !valid }' || die 'invalid version'
 case $rdh_version in *'
 '*) die 'invalid version' ;; esac
-rdh_base=${rdh_base:-https://github.com/easelian/remote-device-agent/releases/download/v$rdh_version}
+rdh_mirror_base=$rdh_mirror/v$rdh_version
+rdh_primary=0
+if [ -z "$rdh_base" ]; then
+    if [ "$rdh_discovered_from_mirror" = 1 ]; then
+        rdh_base=$rdh_mirror_base
+    else
+        rdh_base=https://github.com/easelian/remote-device-agent/releases/download/v$rdh_version
+        rdh_primary=1
+    fi
+fi
 rdh_name=rdh-$rdh_version-$rdh_platform
 rdh_temporary=$(mktemp -d "${TMPDIR:-/tmp}/rdh-install.XXXXXXXX") || die 'cannot create temporary directory'
 trap 'if [ -n "$rdh_temporary" ]; then rm -rf "$rdh_temporary"; fi' 0
@@ -97,20 +120,52 @@ fetch() {
     case $rdh_base in
         https://*)
             have curl || die 'curl is required for HTTPS downloads'
+            rdh_fetch_timeout=20
+            rdh_fetch_limit=65536
+            set --
             if [ "$rdh_fetch_name" = "$rdh_name" ]; then
+                rdh_fetch_timeout=300
+                rdh_fetch_limit=134217728
+                if [ "$rdh_primary" = 1 ]; then
+                    rdh_fetch_timeout=120
+                    set -- --speed-time 15 --speed-limit 1024
+                fi
                 printf 'Downloading Remote Device Hub %s (%s)...\n' "$rdh_version" "$rdh_platform" >&2
                 rdh_progress=--progress-bar
             else
                 rdh_progress=--silent
             fi
             curl --fail --show-error "$rdh_progress" --location --proto '=https' --proto-redir '=https' \
-                --connect-timeout 15 --max-time 300 --max-filesize 134217728 \
+                --connect-timeout 8 --max-time "$rdh_fetch_timeout" --max-filesize "$rdh_fetch_limit" "$@" \
                 --output "$rdh_fetch_destination" "${rdh_base%/}/$rdh_fetch_name"
             ;;
         *://*) die '--base must use HTTPS or a local directory' ;;
         *) cp "$rdh_base/$rdh_fetch_name" "$rdh_fetch_destination" ;;
     esac
 }
+fetch_release() {
+    rdh_checksum_part=$rdh_temporary/checksum.part
+    if fetch SHA256SUMS "$rdh_checksum_part"; then
+        :
+    else
+        rdh_checksum_status=$?
+        # Older releases and explicit local sources can provide a per-file checksum.
+        if [ "$rdh_primary" = 1 ] && [ "$rdh_checksum_status" -ne 22 ]; then
+            return "$rdh_checksum_status"
+        fi
+        fetch "$rdh_name.sha256" "$rdh_checksum_part" || return
+    fi
+    mv "$rdh_checksum_part" "$rdh_temporary/checksum" || return
+    fetch "$rdh_name" "$rdh_temporary/$rdh_name"
+}
+expected_hash() {
+    [ "$(wc -c < "$1")" -le 65536 ] || die 'checksum record is too large'
+    LC_ALL=C awk -v name="$rdh_name" '
+        NF != 2 || length($1) != 64 || $1 ~ /[^0-9a-f]/ { invalid=1 }
+        $2 == name { count++; hash=$1 }
+        END { if (invalid || count != 1) exit 1; print hash }' "$1"
+}
+rdh_github_hash=
 if [ -n "$rdh_offline" ]; then
     rdh_checksum_dir=${rdh_offline%/*}
     if [ -f "$rdh_checksum_dir/SHA256SUMS" ]; then
@@ -119,18 +174,21 @@ if [ -n "$rdh_offline" ]; then
         cp "$rdh_offline.sha256" "$rdh_temporary/checksum"
     fi
     cp "$rdh_offline" "$rdh_temporary/$rdh_name"
-else
-    if ! fetch SHA256SUMS "$rdh_temporary/checksum"; then
-        fetch "$rdh_name.sha256" "$rdh_temporary/checksum"
+elif [ "$rdh_primary" = 0 ]; then
+    fetch_release || die 'download failed for the selected release'
+elif ! fetch_release; then
+    if [ -f "$rdh_temporary/checksum" ]; then
+        rdh_github_hash=$(expected_hash "$rdh_temporary/checksum") || die 'invalid GitHub checksum record'
     fi
-    fetch "$rdh_name" "$rdh_temporary/$rdh_name"
+    rm -f "$rdh_temporary/checksum" "$rdh_temporary/checksum.part" "$rdh_temporary/$rdh_name"
+    printf 'GitHub download failed. Trying Remote Device Hub for %s.\n' "$rdh_version" >&2
+    rdh_primary=0
+    rdh_base=$rdh_mirror_base
+    fetch_release || die 'Remote Device Hub download failed for the selected release'
 fi
-[ "$(wc -c < "$rdh_temporary/checksum")" -le 65536 ] || die 'checksum record is too large'
 [ "$(wc -c < "$rdh_temporary/$rdh_name")" -le 134217728 ] || die 'native executable is too large'
-rdh_expected=$(LC_ALL=C awk -v name="$rdh_name" '
-    NF != 2 || length($1) != 64 || $1 ~ /[^0-9a-f]/ { invalid=1 }
-    $2 == name { count++; hash=$1 }
-    END { if (invalid || count != 1) exit 1; print hash }' "$rdh_temporary/checksum") || die 'invalid checksum record'
+rdh_expected=$(expected_hash "$rdh_temporary/checksum") || die 'invalid checksum record'
+[ -z "$rdh_github_hash" ] || [ "$rdh_github_hash" = "$rdh_expected" ] || die 'mirror checksum differs from GitHub'
 if have sha256sum; then
     rdh_actual=$(sha256sum "$rdh_temporary/$rdh_name")
 elif have shasum; then
