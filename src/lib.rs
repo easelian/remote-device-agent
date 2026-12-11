@@ -11,6 +11,7 @@ pub mod files;
 pub mod installation;
 mod json_number;
 pub mod network;
+pub mod online_update;
 pub mod pairing;
 pub mod policy;
 mod private_roots;

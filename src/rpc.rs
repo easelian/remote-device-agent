@@ -542,6 +542,14 @@ impl Runtime {
         self.browsers.resolve_with(resolver);
     }
 
+    pub(crate) fn ready_for_update(&self) -> bool {
+        self.active.load(Ordering::Acquire) == 0
+            && self.responses.load(Ordering::Acquire) == 0
+            && self.receipts.quiescent()
+            && self.processes.quiescent()
+            && self.searches.quiescent()
+            && self.browsers.quiescent()
+    }
     pub fn info(&self) -> Value {
         let system = system::info();
         let mut operations = vec!["device_info", "get_operation_status"];
@@ -555,6 +563,9 @@ impl Runtime {
         }
         if self.startup.is_some() {
             operations.extend_from_slice(STARTUP_OPERATIONS);
+        }
+        if crate::online_update::managed() {
+            operations.extend_from_slice(&["get_agent_update", "update_agent"]);
         }
         let effective = self.policy.effective_operations(&operations, &self.config);
         let readonly: Vec<_> = self
@@ -603,7 +614,7 @@ impl Runtime {
             "shell":self.config.shell, "file_limit_bytes":1024 * 1024,
             "process_output_limit_chars":256 * 1024,
             "shell_authority":"Agent OS user; file roots do not sandbox shell commands",
-            "capabilities":{"operation_receipts":{"version":1,"instance_id":self.receipts.instance_id,
+            "capabilities":{"agent_update":if crate::online_update::managed(){json!({"protocol":1,"version":env!("CARGO_PKG_VERSION")})}else{Value::Null},"operation_receipts":{"version":1,"instance_id":self.receipts.instance_id,
                 "max_records":self.receipts.max_records,"ttl_seconds":self.receipts.ttl.as_secs(),"response_ack":1},
                 "request_budget":1,"chunk_encoding":1,"browser":browser,"process_tree_termination":Processes::TREE_TERMINATION,
                 "operations":operations},
@@ -754,6 +765,20 @@ impl Runtime {
                         )
                         .map_err(|error| Failure::new(error.code, error.code, error.state))
                 }),
+            "get_agent_update" | "update_agent" if crate::online_update::managed() => {
+                if !request.params.as_object().is_some_and(|p| p.is_empty()) {
+                    Err(Failure::new(
+                        "invalid_request",
+                        "Unexpected update parameters",
+                        "not_sent",
+                    ))
+                } else {
+                    crate::online_update::update_status(
+                        (request.operation == "update_agent").then_some(request.id.as_str()),
+                    )
+                    .map_err(|e| Failure::new("update_unavailable", e.to_string(), "not_sent"))
+                }
+            }
             "device_info" => Ok(self.info()),
             "get_operation_status" => self
                 .receipts
