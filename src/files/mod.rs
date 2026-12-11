@@ -1268,6 +1268,42 @@ mod mutation_tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn replacements_preserve_hidden_and_nodump_and_refuse_other_flags() {
+        use std::os::{fd::AsRawFd, macos::fs::MetadataExt, unix::fs::MetadataExt as _};
+
+        let fixture = Fixture::new(true);
+        for (name, operation, flags) in [
+            ("edit", "edit_file", libc::UF_HIDDEN | libc::UF_NODUMP),
+            ("write", "write_file", libc::UF_HIDDEN | libc::UF_NODUMP),
+            ("other", "edit_file", libc::UF_OPAQUE),
+        ] {
+            let path = fixture.path.join(name);
+            fixture
+                .call("write_file", json!({"path":name,"content":"old"}))
+                .unwrap();
+            let original = fs::File::open(&path).unwrap();
+            // SAFETY: the descriptor refers to our temporary test file.
+            assert_eq!(unsafe { libc::fchflags(original.as_raw_fd(), flags) }, 0);
+            let result = fixture.call(
+                operation,
+                json!({"path":name,"old_text":"old",
+                "new_text":"new","content":"new","expected_sha256":digest(b"old")}),
+            );
+            let after = fs::metadata(&path).unwrap();
+            assert_eq!(after.st_flags(), flags);
+            if flags == libc::UF_OPAQUE {
+                assert!(result.unwrap_err().contains("Cannot safely preserve file flags"));
+                assert_eq!(after.ino(), original.metadata().unwrap().ino());
+                assert_eq!(fs::read(&path).unwrap(), b"old");
+            } else {
+                result.unwrap();
+                assert_eq!(fs::read(&path).unwrap(), b"new");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn edit_preserves_original_when_it_has_an_extra_macos_attribute() {
         use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
 

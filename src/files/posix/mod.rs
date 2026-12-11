@@ -501,6 +501,28 @@ impl Drop for Temporary<'_> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn preserve_flags(source: &Metadata, candidate: &File) -> Result<(), String> {
+    use std::os::macos::fs::MetadataExt;
+
+    let supported = libc::UF_HIDDEN | libc::UF_NODUMP;
+    let wanted = source.st_flags();
+    let current = candidate.metadata().map_err(io_error)?.st_flags();
+    if (wanted | current) & !supported != 0 {
+        return Err("Cannot safely preserve file flags".into());
+    }
+    if wanted != current {
+        // SAFETY: only the private replacement's live descriptor is changed.
+        if unsafe { libc::fchflags(candidate.as_raw_fd(), wanted) } < 0 {
+            return Err(io_error(std::io::Error::last_os_error()));
+        }
+        if candidate.metadata().map_err(io_error)?.st_flags() != wanted {
+            return Err("Cannot safely preserve file flags".into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn write_atomic(
     parent: &Parent<'_>,
     name: &str,
@@ -531,6 +553,10 @@ pub(super) fn write_atomic(
         // SAFETY: fchmod operates on our live, exclusively created file.
         if unsafe { libc::fchmod(temporary.file.as_raw_fd(), mode as libc::mode_t) } < 0 {
             return Err(io_error(std::io::Error::last_os_error()));
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(previous) = existing {
+            preserve_flags(&previous.metadata, &temporary.file)?;
         }
         temporary.file.sync_all().map_err(io_error)?;
         parent.verify()?;
