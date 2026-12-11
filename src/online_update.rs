@@ -377,9 +377,20 @@ pub async fn launch(mut shutdown: watch::Receiver<bool>) -> Result<()> {
     if let Some(dir) = slot()? {
         return worker(&dir, shutdown).await;
     }
+    let config = binding::prepare_options(false)?.config;
+    // Direct Gateway bindings have no Core takeover acknowledgement. Preserve
+    // their foreground process and existing local update lifecycle.
+    if DeviceConfig::read(&config).is_ok_and(|cfg| cfg.discovery_url.is_none()) {
+        let (stop, rx) = watch::channel(false);
+        let task = crate::app::launch(binding::prepare_options(true)?, rx, stop.clone());
+        tokio::pin!(task);
+        return tokio::select! {
+            result = &mut task => result,
+            _ = shutdown.changed() => { let _ = stop.send(true); task.await }
+        };
+    }
     let root = root()?;
     directory(&root)?;
-    let config = binding::prepare_options(false)?.config;
     let supervisor = binding::sidecar(&config, ".launcher");
     let _lock = match binding::acquire(std::slice::from_ref(&supervisor)) {
         Ok(lock) => lock,
