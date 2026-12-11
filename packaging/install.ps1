@@ -16,9 +16,10 @@ if ($Help) {
 usage: install.ps1 [-Version VERSION] [-Base HTTPS_URL|DIRECTORY] [-Offline BINARY]
                   [-Update | -Force] [-NoStart] [-NoModifyPath]
 
-Install the newest published GitHub release (including prereleases) as
+Install the newest published release (including prereleases) as
 %LOCALAPPDATA%\RemoteDeviceAgent\rdh.exe, verify its SHA256SUMS entry and version,
-and launch rdh. RDH_INSTALL_DIR overrides the absolute installation directory.
+and launch rdh. Downloads use GitHub first and fall back to Remote Device Hub
+for the same release. RDH_INSTALL_DIR overrides the absolute installation directory.
 RDH_VERSION and RDH_BASE override release defaults. RDH_NO_START=1 disables launch;
 RDH_NO_MODIFY_PATH=1 leaves PATH unchanged. Existing rdh.exe files are preserved
 unless -Update (alias -Force) or RDH_UPDATE=1 is specified. Stop the Agent first.
@@ -116,19 +117,40 @@ if ($Offline) {
     if ($Version -and $Version -ne $rdhDetected) { throw 'Offline version differs from -Version.' }
     $Version = $rdhDetected
 }
+$rdhMirror = 'https://rdh.easelian.com/agent/release'
+$rdhDiscoveredFromMirror = $false
 if (!$Version) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    $rdhReleases = @(Invoke-RestMethod -Uri 'https://api.github.com/repos/easelian/remote-device-agent/releases?per_page=1' `
-        -Headers @{Accept = 'application/vnd.github+json'} -TimeoutSec 30)
-    if ($rdhReleases.Count -ne 1 -or $rdhReleases[0].draft -ne $false -or $rdhReleases[0].tag_name -notmatch '^v(.+)$') {
-        throw 'The latest release has no supported version tag. Retry or specify -Version.'
+    try {
+        $rdhApi = 'https://api.github.com/repos/easelian/remote-device-agent/releases?per_page=1'
+        $rdhReleases = @(Invoke-RestMethod -Uri $rdhApi -Headers @{Accept = 'application/vnd.github+json'} -TimeoutSec 15)
+        if ($rdhReleases.Count -ne 1 -or $rdhReleases[0].draft -ne $false -or $rdhReleases[0].tag_name -notmatch '^v([0-9][0-9A-Za-z.-]*)$') {
+            throw 'GitHub did not return a supported release tag.'
+        }
+        $Version = $Matches[1]
+    } catch {
+        Write-Warning 'GitHub release lookup failed. Checking Remote Device Hub.'
+        $rdhRelease = Invoke-RestMethod -Uri "$rdhMirror/latest.json" -TimeoutSec 15
+        if ($rdhRelease.tag -notmatch '^v([0-9][0-9A-Za-z.-]*)$') {
+            throw 'The mirror did not return a supported version tag.'
+        }
+        $Version = $Matches[1]
+        $rdhDiscoveredFromMirror = $true
     }
-    $Version = $Matches[1]
 }
 if ($Version -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?\z') {
     throw 'Supply a valid -Version when downloading.'
 }
-if (!$Base) { $Base = "https://github.com/easelian/remote-device-agent/releases/download/v$Version" }
+$rdhMirrorBase = "$rdhMirror/v$Version"
+$rdhPrimary = $false
+if (!$Base) {
+    if ($rdhDiscoveredFromMirror) {
+        $Base = $rdhMirrorBase
+    } else {
+        $Base = "https://github.com/easelian/remote-device-agent/releases/download/v$Version"
+        $rdhPrimary = $true
+    }
+}
 $rdhName = "rdh-$Version-$rdhPlatform.exe"
 $rdhTemporary = Join-Path ([IO.Path]::GetTempPath()) ('rdh-install-' + [Guid]::NewGuid().ToString('N'))
 $rdhIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -143,16 +165,26 @@ if ($PSVersionTable.PSEdition -eq 'Core') {
 } else {
     $rdhDirectory.Create($rdhAcl)
 }
-function Fetch-Native([string]$Name, [string]$Destination) {
-    if ($Base -match '^https://') {
+function Fetch-Native([string]$Source, [bool]$Primary, [string]$Name, [string]$Destination) {
+    if ($Source -match '^https://') {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-        $rdhUri = [Uri]::new($Base.TrimEnd('/') + '/' + $Name)
+        $rdhUri = [Uri]::new($Source.TrimEnd('/') + '/' + $Name)
+        $rdhFileLimit = 65536
+        $rdhTimeout = 20000
+        if ($Name -eq $rdhName) {
+            $rdhFileLimit = 134217728
+            $rdhTimeout = if ($Primary) { 120000 } else { 300000 }
+        }
+        $rdhClock = [Diagnostics.Stopwatch]::StartNew()
         for ($rdhRedirect = 0; $rdhRedirect -le 8; $rdhRedirect++) {
             if ($rdhUri.Scheme -cne 'https') { throw 'Download redirects must use HTTPS.' }
             $rdhRequest = [Net.HttpWebRequest]::Create($rdhUri)
             $rdhRequest.AllowAutoRedirect = $false
-            $rdhRequest.Timeout = 300000
-            $rdhRequest.ReadWriteTimeout = 300000
+            $rdhRequest.UserAgent = 'RemoteDeviceAgent/installer'
+            $rdhRemaining = $rdhTimeout - $rdhClock.ElapsedMilliseconds
+            if ($rdhRemaining -le 0) { throw 'Download timed out.' }
+            $rdhRequest.Timeout = [Math]::Min(10000, $rdhRemaining)
+            $rdhRequest.ReadWriteTimeout = [Math]::Min(15000, $rdhRemaining)
             $rdhResponse = $rdhRequest.GetResponse()
             try {
                 $rdhStatus = [int]$rdhResponse.StatusCode
@@ -174,7 +206,8 @@ function Fetch-Native([string]$Name, [string]$Destination) {
                     $rdhTotal = 0L
                     while (($rdhCount = $rdhInput.Read($rdhBuffer, 0, $rdhBuffer.Length)) -gt 0) {
                         $rdhTotal += $rdhCount
-                        if ($rdhTotal -gt 134217728) { throw 'Download is too large.' }
+                        if ($rdhTotal -gt $rdhFileLimit) { throw 'Download is too large.' }
+                        if ($rdhClock.ElapsedMilliseconds -ge $rdhTimeout) { throw 'Download timed out.' }
                         $rdhOutput.Write($rdhBuffer, 0, $rdhCount)
                         if ($rdhShowProgress -and $rdhProgressClock.ElapsedMilliseconds - $rdhProgressAt -ge 200) {
                             $rdhProgressAt = $rdhProgressClock.ElapsedMilliseconds
@@ -187,6 +220,9 @@ function Fetch-Native([string]$Name, [string]$Destination) {
                             Write-Progress -Id 1 -Activity "Downloading $Name" -Status $rdhStatusText -PercentComplete $rdhPercent
                         }
                     }
+                    if ($rdhResponse.ContentLength -ge 0 -and $rdhTotal -ne $rdhResponse.ContentLength) {
+                        throw 'Download ended before the advertised length.'
+                    }
                 } finally {
                     $rdhOutput.Dispose()
                     $rdhInput.Dispose()
@@ -198,15 +234,43 @@ function Fetch-Native([string]$Name, [string]$Destination) {
             }
         }
         throw 'Too many download redirects.'
-    } elseif ($Base -match '://') {
+    } elseif ($Source -match '://') {
         throw '-Base must use HTTPS or a local directory.'
     } else {
         # Treat local bases as filesystem paths, including verbatim \\?\ paths,
         # rather than asking the PowerShell provider to resolve a drive.
-        Copy-Item -LiteralPath ([IO.Path]::Combine($Base, $Name)) -Destination $Destination -ErrorAction Stop
+        Copy-Item -LiteralPath ([IO.Path]::Combine($Source, $Name)) -Destination $Destination -ErrorAction Stop
         if (![IO.File]::Exists($Destination)) { throw "Local source did not provide $Name." }
     }
 }
+function Get-ExpectedHash([string]$Checksum) {
+    if ((Get-Item -LiteralPath $Checksum).Length -gt 65536) { throw 'Checksum record is too large.' }
+    $rdhExpected = $null
+    foreach ($rdhLine in [IO.File]::ReadAllLines($Checksum)) {
+        $rdhMatch = [regex]::Match($rdhLine, '\A([0-9a-f]{64})  ([^\r\n]+)\z')
+        if (!$rdhMatch.Success) { throw 'Invalid checksum record.' }
+        if ($rdhMatch.Groups[2].Value -ceq $rdhName) {
+            if ($null -ne $rdhExpected) { throw 'Duplicate checksum record.' }
+            $rdhExpected = $rdhMatch.Groups[1].Value
+        }
+    }
+    if ($null -eq $rdhExpected) { throw 'Invalid checksum record.' }
+    return $rdhExpected
+}
+function Fetch-Release([string]$Source, [bool]$Primary, [string]$Checksum, [string]$Binary) {
+    $rdhChecksumPart = $Checksum + '.part'
+    try {
+        Fetch-Native $Source $Primary 'SHA256SUMS' $rdhChecksumPart
+    } catch {
+        $rdhFailure = $_.Exception.GetBaseException()
+        if ($Primary -and (!$rdhFailure.Response -or [int]$rdhFailure.Response.StatusCode -ne 404)) { throw }
+        Remove-Item -LiteralPath $rdhChecksumPart -Force -ErrorAction SilentlyContinue
+        Fetch-Native $Source $Primary ($rdhName + '.sha256') $rdhChecksumPart
+    }
+    [IO.File]::Move($rdhChecksumPart, $Checksum)
+    Fetch-Native $Source $Primary $rdhName $Binary
+}
+$rdhGitHubHash = $null
 try {
     $rdhBinary = Join-Path $rdhTemporary $rdhName
     $rdhChecksum = Join-Path $rdhTemporary 'checksum'
@@ -218,27 +282,23 @@ try {
             Copy-Item -LiteralPath ($Offline + '.sha256') -Destination $rdhChecksum
         }
         Copy-Item -LiteralPath $Offline -Destination $rdhBinary
-    } else {
+    } elseif ($rdhPrimary) {
         try {
-            Fetch-Native 'SHA256SUMS' $rdhChecksum
+            Fetch-Release $Base $true $rdhChecksum $rdhBinary
         } catch {
-            Remove-Item -LiteralPath $rdhChecksum -Force -ErrorAction SilentlyContinue
-            Fetch-Native ($rdhName + '.sha256') $rdhChecksum
+            if ([IO.File]::Exists($rdhChecksum)) {
+                $rdhGitHubHash = Get-ExpectedHash $rdhChecksum
+            }
+            Remove-Item -LiteralPath @($rdhChecksum, ($rdhChecksum + '.part'), $rdhBinary) -Force -ErrorAction SilentlyContinue
+            Write-Warning "GitHub download failed. Trying Remote Device Hub for $Version."
+            Fetch-Release $rdhMirrorBase $false $rdhChecksum $rdhBinary
         }
-        Fetch-Native $rdhName $rdhBinary
+    } else {
+        Fetch-Release $Base $false $rdhChecksum $rdhBinary
     }
-    if ((Get-Item -LiteralPath $rdhChecksum).Length -gt 65536) { throw 'Checksum record is too large.' }
     if ((Get-Item -LiteralPath $rdhBinary).Length -gt 134217728) { throw 'Native executable is too large.' }
-    $rdhExpected = $null
-    foreach ($rdhLine in [IO.File]::ReadAllLines($rdhChecksum)) {
-        $rdhMatch = [regex]::Match($rdhLine, '\A([0-9a-f]{64})  ([^\r\n]+)\z')
-        if (!$rdhMatch.Success) { throw 'Invalid checksum record.' }
-        if ($rdhMatch.Groups[2].Value -ceq $rdhName) {
-            if ($null -ne $rdhExpected) { throw 'Duplicate checksum record.' }
-            $rdhExpected = $rdhMatch.Groups[1].Value
-        }
-    }
-    if ($null -eq $rdhExpected) { throw 'Invalid checksum record.' }
+    $rdhExpected = Get-ExpectedHash $rdhChecksum
+    if ($rdhGitHubHash -and $rdhGitHubHash -cne $rdhExpected) { throw 'Mirror checksum differs from GitHub.' }
     if ((Get-FileHash -LiteralPath $rdhBinary -Algorithm SHA256).Hash.ToLowerInvariant() -ne $rdhExpected) {
         throw 'Native executable checksum mismatch.'
     }
