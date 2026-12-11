@@ -35,7 +35,7 @@ pub(super) fn choose_stable_executable(
 }
 
 pub(super) fn stable_executable() -> Result<PathBuf> {
-    let actual = std::env::current_exe()?.canonicalize()?;
+    let actual = crate::online_update::launcher_executable()?;
     let mut candidates = Vec::new();
     if let Some(argument) = std::env::args_os().next() {
         let argument = PathBuf::from(argument);

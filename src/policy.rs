@@ -37,6 +37,8 @@ pub const KNOWN_OPERATIONS: &[&str] = &[
     "get_operation_status",
     "get_startup",
     "set_startup",
+    "get_agent_update",
+    "update_agent",
     "list_directory",
     "read_file",
     "write_file",
