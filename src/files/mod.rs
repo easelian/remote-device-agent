@@ -1292,7 +1292,11 @@ mod mutation_tests {
             let after = fs::metadata(&path).unwrap();
             assert_eq!(after.st_flags(), flags);
             if flags == libc::UF_OPAQUE {
-                assert!(result.unwrap_err().contains("Cannot safely preserve file flags"));
+                assert!(
+                    result
+                        .unwrap_err()
+                        .contains("Cannot safely preserve file flags")
+                );
                 assert_eq!(after.ino(), original.metadata().unwrap().ino());
                 assert_eq!(fs::read(&path).unwrap(), b"old");
             } else {
