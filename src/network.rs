@@ -169,6 +169,14 @@ fn tls_config(ca_file: Option<&Path>) -> Result<rustls::ClientConfig> {
 
 impl Network {
     pub fn from_env() -> Result<Self> {
+        Self::from_env_with_connect_timeout(Duration::from_secs(15))
+    }
+
+    pub(crate) fn for_update() -> Result<Self> {
+        Self::from_env_with_connect_timeout(Duration::from_secs(5))
+    }
+
+    fn from_env_with_connect_timeout(connect_timeout: Duration) -> Result<Self> {
         let enabled = std::env::var_os("RDH_USE_ENV_PROXY").is_some_and(|value| value == "1");
         let (http, https, no) = if enabled {
             (
@@ -180,7 +188,13 @@ impl Network {
             (None, None, String::new())
         };
         let ca = std::env::var_os("RDH_CA_BUNDLE").filter(|value| !value.is_empty());
-        Self::new(http, https, &no, ca.as_deref().map(Path::new))
+        Self::with_connect_timeout(
+            http,
+            https,
+            &no,
+            ca.as_deref().map(Path::new),
+            connect_timeout,
+        )
     }
 
     pub fn new(
@@ -188,6 +202,16 @@ impl Network {
         https: Option<String>,
         no: &str,
         ca_file: Option<&Path>,
+    ) -> Result<Self> {
+        Self::with_connect_timeout(http, https, no, ca_file, Duration::from_secs(15))
+    }
+
+    fn with_connect_timeout(
+        http: Option<String>,
+        https: Option<String>,
+        no: &str,
+        ca_file: Option<&Path>,
+        connect_timeout: Duration,
     ) -> Result<Self> {
         let policy = Arc::new(ProxyPolicy::new(http, https, no)?);
         let tls = tls_config(ca_file)?;
@@ -200,7 +224,7 @@ impl Network {
             .use_preconfigured_tls(tls.clone())
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
-            .connect_timeout(Duration::from_secs(15))
+            .connect_timeout(connect_timeout)
             .build()
             .map_err(|error| {
                 Error::message(format!(
@@ -333,11 +357,21 @@ impl Network {
 
     /// Download update metadata or a binary without device credentials. Each
     /// redirect is checked independently; HTTPS cannot downgrade to HTTP.
-    pub async fn get_update(&self, initial: &Url, limit: usize) -> Result<Vec<u8>> {
+    pub(crate) async fn get_update(
+        &self,
+        initial: &Url,
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let mut url = initial.clone();
         let mut was_https = false;
         for redirects in 0..=5 {
             validate_update_target(&url, &mut was_https)?;
+            let remaining = deadline
+                .checked_duration_since(tokio::time::Instant::now())
+                .filter(|remaining| !remaining.is_zero())
+                .ok_or_else(|| Error::message("Native update download timed out"))?;
             let mut response = self
                 .client
                 .get(url.clone())
@@ -345,7 +379,7 @@ impl Network {
                     header::USER_AGENT,
                     concat!("rdh/", env!("CARGO_PKG_VERSION")),
                 )
-                .timeout(Duration::from_secs(300))
+                .timeout(remaining)
                 .send()
                 .await
                 .map_err(|error| {
@@ -697,11 +731,24 @@ mod tests {
         let network = Network::new(None, None, "", None).unwrap();
         let url = |path: &str| Url::parse(&format!("http://{address}/{path}")).unwrap();
         assert_eq!(
-            network.get_update(&url("redirect"), 3).await.unwrap(),
+            network
+                .get_update(&url("redirect"), 3, Duration::from_secs(5))
+                .await
+                .unwrap(),
             b"abc"
         );
-        assert!(network.get_update(&url("oversize"), 4).await.is_err());
-        assert!(network.get_update(&url("escape"), 16).await.is_err());
+        assert!(
+            network
+                .get_update(&url("oversize"), 4, Duration::from_secs(5))
+                .await
+                .is_err()
+        );
+        assert!(
+            network
+                .get_update(&url("escape"), 16, Duration::from_secs(5))
+                .await
+                .is_err()
+        );
         for request in server.await.unwrap() {
             let request = request.to_ascii_lowercase();
             assert!(!request.contains("authorization:"));
