@@ -189,12 +189,7 @@ exit 1
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            r#"function Invoke-RestMethod {
-                param($Uri, $Headers, $TimeoutSec)
-                if ($Uri -ne 'https://api.github.com/repos/easelian/remote-device-agent/releases?per_page=1') { throw 'Unexpected release API request' }
-                [pscustomobject]@{ tag_name = ('v' + $env:RDH_TEST_RELEASE_VERSION); draft = $false }
-            }
-            $rdhTestRegistry = $null
+            r#"$rdhTestRegistry = $null
             if ($env:RDH_TEST_USER_PATH) {
                 $rdhTestRegistry = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
                 $rdhTestSavedPath = $rdhTestRegistry.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
@@ -247,6 +242,8 @@ exit 1
         .env_remove("RDH_TEST_USER_PATH")
         .env_remove("RDH_VERSION")
         .current_dir(directory);
+    #[cfg(windows)]
+    command.env("RDH_VERSION", release_version);
     command
 }
 
