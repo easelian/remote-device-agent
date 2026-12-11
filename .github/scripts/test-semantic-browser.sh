@@ -38,3 +38,6 @@ if ! cargo +1.93.0 test --profile ci --locked -p rdh-agent --all-features --targ
   fi
   exit 1
 fi
+
+cargo +1.93.0 test --profile ci --locked -p rdh-agent --all-features --target "$RDH_TARGET" \
+  --test browser_scenarios front_codex_improvements -- --ignored --exact --test-threads=1
