@@ -81,6 +81,11 @@ impl Browsers {
             _ => Ok(()),
         }
     }
+    pub fn quiescent(&self) -> bool {
+        self.v2_sessions
+            .try_lock()
+            .is_ok_and(|sessions| sessions.is_empty())
+    }
     pub fn info(&self) -> Value {
         let reason = if !self.settings.enabled {
             Some("disabled_by_local_policy")

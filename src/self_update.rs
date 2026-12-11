@@ -431,9 +431,15 @@ fn replace_windows(candidate: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Install the newest published release, including prereleases, as the bootstrap
-/// installers do. No configuration, credentials or startup entries are modified.
-pub async fn run() -> Result<()> {
+// Preparing a replacement must leave both the running image and the installed
+// entry point intact. Dropping a prepared update removes only the candidate.
+struct PreparedUpdate {
+    candidate: Candidate,
+    target: PathBuf,
+    version: String,
+}
+
+async fn prepare(target: PathBuf, current: &str) -> Result<Option<PreparedUpdate>> {
     let platform = platform()?;
     let network = Network::for_update()?;
     let github = ReleaseSource {
@@ -450,12 +456,8 @@ pub async fn run() -> Result<()> {
         base: &mirror_base,
     };
     let (version, use_mirror) = select_release(&network, &github, &mirror).await?;
-    if compare_versions(&version, env!("CARGO_PKG_VERSION"))? != std::cmp::Ordering::Greater {
-        println!(
-            "Already running {}; no update needed.",
-            env!("CARGO_PKG_VERSION")
-        );
-        return Ok(());
+    if compare_versions(&version, current)? != std::cmp::Ordering::Greater {
+        return Ok(None);
     }
     let name = format!(
         "rdh-{version}-{platform}{}",
@@ -463,11 +465,52 @@ pub async fn run() -> Result<()> {
     );
     let (bytes, expected) =
         download_release(&network, &github, &mirror, &version, &name, use_mirror).await?;
-    let target = std::env::current_exe()?.canonicalize()?;
     let candidate = stage(&target, &bytes, &expected)?;
     validate_version(&candidate.0, &version).await?;
-    replace(&candidate.0, &target)?;
-    println!("Updated to {version}. Run rdh to start the Agent.");
+    Ok(Some(PreparedUpdate {
+        candidate,
+        target,
+        version,
+    }))
+}
+
+/// Keep managed installations intact; the supervisor selects a verified image
+/// in private device storage only after its first Core activation.
+pub(crate) async fn prepare_online(
+    root: &Path,
+    current: &str,
+) -> Result<Option<(String, PathBuf)>> {
+    let Some(update) = prepare(root.join("worker"), current).await? else {
+        return Ok(None);
+    };
+    let image = root.join(format!(
+        "rdh-{}-{}{}",
+        update.version,
+        crate::random::hex_token::<8>()?,
+        std::env::consts::EXE_SUFFIX
+    ));
+    fs::rename(&update.candidate.0, &image)?;
+    #[cfg(unix)]
+    crate::storage::sync_directory(&fs::File::open(root)?)?;
+    Ok(Some((update.version, image)))
+}
+
+/// Install a verified release when invoked by the stopped-Agent CLI.
+pub async fn run() -> Result<()> {
+    let Some(update) = prepare(
+        std::env::current_exe()?.canonicalize()?,
+        env!("CARGO_PKG_VERSION"),
+    )
+    .await?
+    else {
+        println!(
+            "Already running {}; no update needed.",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(());
+    };
+    replace(&update.candidate.0, &update.target)?;
+    println!("Updated to {}. Run rdh to start the Agent.", update.version);
     Ok(())
 }
 

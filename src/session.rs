@@ -81,6 +81,7 @@ impl RetryDelays {
 }
 
 struct SessionState {
+    running: Option<Arc<crate::binding::Running>>,
     failed_assignment: Option<String>,
     discovery_attempt: Option<String>,
     previous_connection: Option<crate::cluster::Identity>,
@@ -94,6 +95,7 @@ struct SessionState {
 impl SessionState {
     fn new() -> Self {
         Self {
+            running: None,
             failed_assignment: None,
             discovery_attempt: None,
             previous_connection: None,
@@ -287,9 +289,22 @@ async fn session(
     let mut alive = true;
     let mut writer_finished = false;
     let mut pending_receipts = std::collections::VecDeque::<String>::new();
+    let mut update_tick = tokio::time::interval(Duration::from_millis(200));
     let outcome = loop {
         tokio::select! {
             _ = interrupted(shutdown) => break End::Stop,
+            _=update_tick.tick(),if ready && crate::online_update::managed()=>{
+                if crate::online_update::pause_requested().unwrap_or(false) && runtime.ready_for_update() &&
+                    crate::online_update::report("drained").is_ok() {
+                    // Serialize freezing admission with the WebSocket reader.
+                    loop {
+                        if *shutdown.borrow(){break;}
+                        if !crate::online_update::pause_requested().unwrap_or(false){break;}
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    if *shutdown.borrow(){break End::Stop;}
+                }
+            }
             _ = &mut ready_deadline, if !ready => {
                 transport_interrupted = true;
                 break End::Retry {
@@ -417,6 +432,15 @@ async fn session(
                         break End::Fatal("Agent could not bind the ready connection".into());
                     }
                     }
+                    if let Some(running) = &state.running
+                        && let Err(error) = running.status(json!({
+                            "state":"active","device_id":config.device_id,
+                            "version":env!("CARGO_PKG_VERSION"),"instance_id":runtime.receipts.instance_id,
+                            "connection":runtime.last_cluster_identity()
+                        })) {
+                            eprintln!("Could not publish local Agent readiness: {error}");
+                        }
+                    if accepted.is_some(){let _=crate::online_update::report("active");}
                     ready = true;
                     pending_receipts = runtime.receipts.pending().into();
                     state.failed_assignment=None;
@@ -496,7 +520,14 @@ async fn session(
         state.recovery_started = Some(Instant::now());
         state.fast_core_attempts = 0;
         state.retried_activation = false;
+        let _ = crate::online_update::report("disconnected");
         state.report("disconnected", json!({}));
+    }
+    if let Some(running) = &state.running
+        && let Err(error) =
+            running.status(json!({"state":"disconnected","device_id":config.device_id}))
+    {
+        eprintln!("Could not update local Agent readiness: {error}");
     }
     runtime.unbind(generation);
     drop(sender);
@@ -511,10 +542,21 @@ pub async fn run(
     network: &Network,
     config: &DeviceConfig,
     runtime: &Arc<Runtime>,
+    shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    run_with_status(network, config, runtime, shutdown, None).await
+}
+
+pub(crate) async fn run_with_status(
+    network: &Network,
+    config: &DeviceConfig,
+    runtime: &Arc<Runtime>,
     mut shutdown: watch::Receiver<bool>,
+    running: Option<Arc<crate::binding::Running>>,
 ) -> Result<()> {
     let mut delays = RetryDelays::new();
     let mut state = SessionState::new();
+    state.running = running;
     loop {
         let outcome = session(network, config, runtime, &mut shutdown, &mut state).await;
         match outcome {

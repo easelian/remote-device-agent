@@ -195,7 +195,7 @@ pub(crate) struct NativeStartup {
 }
 impl NativeStartup {
     pub(crate) fn new(config: PathBuf) -> Result<Self> {
-        let executable = std::env::current_exe()?.canonicalize()?;
+        let executable = crate::online_update::launcher_executable()?;
         for path in [&config, &executable] {
             if !path.is_absolute()
                 || path

@@ -38,7 +38,7 @@ pub async fn launch(
     if binding::pending_unbind(path)? {
         return Ok(());
     }
-    let running = binding::Running::start(path, stop)?;
+    let running = Arc::new(binding::Running::start(path, stop)?);
     let network = Network::from_env()?;
     let config = match DeviceConfig::read(path) {
         Ok(config) => {
@@ -166,7 +166,9 @@ pub async fn launch(
     }
     running.status(json!({"state":"bound","device_id":config.device_id}))?;
     println!("Connecting to the Hub. Keep this terminal open; press Ctrl+C to stop.");
-    let outcome = session::run(&network, &config, &runtime, shutdown).await;
+    let outcome =
+        session::run_with_status(&network, &config, &runtime, shutdown, Some(running.clone()))
+            .await;
     if !runtime.shutdown().await {
         locks.retain_on_drop();
         return Err(Error::message(
