@@ -21,15 +21,53 @@ fn list_result(n: libc::ssize_t) -> Result<Option<usize>, String> {
 
 #[cfg(target_os = "macos")]
 pub(super) fn preserve(source: &File, target: &File) -> Result<(), String> {
-    // Darwin has no equivalent of Linux's user.* namespace. Refuse rather
-    // than drop visible xattrs (e.g. quarantine) or relabel replacement bytes.
-    // This is not an inventory of separate Darwin ACLs, BSD flags, etc.
+    const PROVENANCE: &std::ffi::CStr = c"com.apple.provenance";
+    fn read_provenance(file: &File) -> Result<Vec<u8>, String> {
+        let fd = file.as_raw_fd();
+        let mut names = [0u8; PROVENANCE.to_bytes_with_nul().len()];
+        // SAFETY: the open descriptor and buffers stay live for each call.
+        let listed = unsafe { libc::flistxattr(fd, names.as_mut_ptr().cast(), names.len(), 0) };
+        if listed != names.len() as isize || names != PROVENANCE.to_bytes_with_nul() {
+            return Err(UNSAFE_METADATA.into());
+        }
+        // SAFETY: the name is NUL terminated; a null buffer queries the size.
+        let size =
+            unsafe { libc::fgetxattr(fd, PROVENANCE.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
+        if !(0..=64 * 1024).contains(&size) {
+            return Err(UNSAFE_METADATA.into());
+        }
+        let mut value = vec![0u8; size as usize];
+        // SAFETY: the value buffer holds the requested number of bytes.
+        let read = unsafe {
+            libc::fgetxattr(
+                fd,
+                PROVENANCE.as_ptr(),
+                value.as_mut_ptr().cast(),
+                value.len(),
+                0,
+                0,
+            )
+        };
+        if read != size {
+            return Err(UNSAFE_METADATA.into());
+        }
+        Ok(value)
+    }
     let list_size = |file: &File| {
         // SAFETY: the fd is live; a null buffer and size zero query length.
         list_result(unsafe { libc::flistxattr(file.as_raw_fd(), std::ptr::null_mut(), 0, 0) })
     };
     match (list_size(source)?, list_size(target)?) {
         (Some(0), Some(0)) | (None, None) => Ok(()),
+        // macOS may stamp both files itself. Accept only a naturally equal
+        // provenance value; never copy it or discard other visible attributes.
+        (Some(src), Some(dst))
+            if src == PROVENANCE.to_bytes_with_nul().len()
+                && dst == src
+                && read_provenance(source)? == read_provenance(target)? =>
+        {
+            Ok(())
+        }
         _ => Err(UNSAFE_METADATA.into()),
     }
 }

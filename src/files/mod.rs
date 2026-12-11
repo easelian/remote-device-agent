@@ -1266,6 +1266,46 @@ mod mutation_tests {
         assert_eq!(batch["files"][0]["read_only"], true);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn edit_preserves_original_when_it_has_an_extra_macos_attribute() {
+        use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+
+        let fixture = Fixture::new(true);
+        let path = fixture.path.join("tagged");
+        fs::write(&path, b"old").unwrap();
+        let original = fs::File::open(&path).unwrap();
+        // SAFETY: the open descriptor, NUL-terminated name and value stay live.
+        let set = unsafe {
+            libc::fsetxattr(
+                original.as_raw_fd(),
+                c"org.easelian.testtag".as_ptr(),
+                b"tag".as_ptr().cast(),
+                3,
+                0,
+                0,
+            )
+        };
+        if set < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ENOTSUP) {
+                return; // The fixture filesystem cannot store an attribute.
+            }
+            panic!("set fixture xattr: {error}");
+        }
+        let error = fixture.call("edit_file", json!({"path":"tagged","old_text":"old","new_text":"new","expected_sha256":digest(b"old")})).unwrap_err();
+        assert!(
+            error.contains("Cannot safely preserve file extended attributes"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().ino(),
+            original.metadata().unwrap().ino()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&fixture.path).unwrap().count(), 1);
+    }
+
     #[test]
     fn edits_keep_bom_and_require_exactly_one_nonoverlapping_match() {
         let fixture = Fixture::new(true);
