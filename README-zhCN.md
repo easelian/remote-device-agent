@@ -83,7 +83,7 @@ rdh update
 
 ## 浏览器任务
 
-Linux、macOS 和 Windows 上可选择启用浏览器会话，使用结构化页面读取、浏览器内输入、人工登录、截图、命名资料和受限文件传输。浏览器能力为预览功能，默认关闭，需要配套的 Gate、Core 和 Business 网页构建。[使用指南](docs/browser-zhCN.md)说明本地启用步骤、已验证平台和剩余验收范围。
+浏览器会话目前支持以 `experimental-browser-bidi` 特性构建的 Linux x86_64 Agent。在账户和本地策略中启用浏览器后，通过 `device_info.capabilities.browser.available` 核对可用性。配置步骤和支持的操作见[使用指南](docs/browser-zhCN.md)。
 
 ## 开发与文档
 

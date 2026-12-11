@@ -141,12 +141,7 @@ See [Network configuration](docs/network.md) and [Hardening](docs/hardening.md).
 
 ## Browser tasks
 
-Opt-in Linux, macOS and Windows browser sessions support structured page reads, browser-only input,
-human login, screenshots, named profiles and bounded file transfer. Use the
-[Browser guide](docs/browser.md) to enable the local policy and check the matching
-Hub requirements. Browser support is a preview feature and is disabled by
-default. It requires matching Gate, Core and Business web builds; the guide records
-the validated platforms and remaining acceptance limits.
+Browser sessions are available on Linux x86_64 with an Agent built with the `experimental-browser-bidi` feature. Enable browser access in the account and local policy, then check `device_info.capabilities.browser.available`. See the [browser guide](docs/browser.md) for supported actions and setup.
 
 ## Development and documentation
 
