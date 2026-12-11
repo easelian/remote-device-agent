@@ -2,7 +2,7 @@
 
 [English](browser.md) | 简体中文
 
-通过已连接 RDH 的 AI 客户端，可以在已绑定的 Linux、macOS 或 Windows 设备上读取和操作网页，在同一个浏览器中人工登录，并取得受支持的文件。浏览器能力为预览功能，默认关闭。本指南适用于报告 `capabilities.browser.version = 1` 的 Agent，以及配套的 Gate、Core 和 Business 网页构建。模块职责和源码位置见[浏览器实现现状](browser-implementation-zhCN.md)。
+通过已连接 RDH 的 AI 客户端，可以在受支持且已绑定的 Linux x86_64 设备上读取和操作网页，在同一个浏览器中人工登录，并取得受支持的文件。浏览器能力为预览功能，默认关闭。本指南适用于报告 `capabilities.browser.version = 1` 的 Agent，以及配套的 Gate、Core 和 Business 网页构建。模块职责和源码位置见[浏览器实现现状](browser-implementation-zhCN.md)。
 
 服务端需将 Core 的 `http.browser_user_url` 设为用户网站的 origin，在 Gate 的网页登录动作列表允许 `browser:control`，并应用包含 `device-browser` 用途的配套 Auth application-access 契约。Server 示例配置已包含这些设置；发布 Agent 不会部署配套服务。
 
@@ -10,7 +10,7 @@
 
 ## 启用浏览器
 
-远程设备需要能以 Agent 所属操作系统账号、在启用沙箱的条件下运行的 Chromium 可执行文件。Agent 使用独立的浏览器资料目录和私有协议管道，不接管日常浏览器。共用运行时支持 Linux 和 macOS；Windows 构建需要原生进程及私有存储功能，默认构建已启用。原生验证覆盖 Linux x64、macOS ARM64 和 Windows 11 ARM64，其他架构与浏览器安装包仍需各自运行证据。
+在受支持的 Linux 设备上安装 Chromium，或配置 Firefox 可执行文件。Agent 使用独立的浏览器资料目录启动选定的浏览器。
 
 1. 正常运行候选 `rdh`，按需完成设备绑定。终端会显示 `AI browser sessions` 和确切的 `Local browser policy` 路径；已绑定设备继续使用原身份。
 2. 停止 Agent，打开这个策略文件；文件不存在时再创建。保留已有配置，并添加下方的 `browser` 对象。文件必须属于 Agent 用户：Linux/macOS 使用 `0600`，Windows 使用关闭继承的私有 ACL；不接受符号链接或 Windows 重解析路径，详见[本地策略文件](hardening.md#policy-file)。
