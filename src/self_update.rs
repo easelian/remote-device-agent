@@ -24,6 +24,10 @@ use crate::{
 const RELEASE_API: &str =
     "https://api.github.com/repos/easelian/remote-device-agent/releases?per_page=1";
 const RELEASE_BASE: &str = "https://github.com/easelian/remote-device-agent/releases/download";
+const INDEX_TIMEOUT: Duration = Duration::from_secs(15);
+const CHECKSUM_TIMEOUT: Duration = Duration::from_secs(20);
+const GITHUB_BINARY_TIMEOUT: Duration = Duration::from_secs(120);
+const MIRROR_BINARY_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn platform() -> Result<String> {
     let arch = match std::env::consts::ARCH {
@@ -61,6 +65,119 @@ fn release_version(bytes: &[u8]) -> Result<String> {
         .filter(|v| valid_version(v))
         .ok_or_else(|| Error::message("Published release has an invalid version tag"))?;
     Ok(version.to_owned())
+}
+
+fn mirror_version(bytes: &[u8]) -> Result<String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
+    let version = value
+        .get("tag")
+        .and_then(|tag| tag.as_str())
+        .and_then(|tag| tag.strip_prefix('v'))
+        .filter(|version| valid_version(version) && value["version"].as_str() == Some(version))
+        .ok_or_else(|| Error::message("The Easelian mirror returned an invalid version tag"))?;
+    Ok(version.to_owned())
+}
+
+struct ReleaseSource<'a> {
+    index: &'a str,
+    base: &'a str,
+}
+
+impl ReleaseSource<'_> {
+    async fn index(&self, network: &Network) -> Result<Vec<u8>> {
+        network
+            .get_update(&Url::parse(self.index).unwrap(), 1024 * 1024, INDEX_TIMEOUT)
+            .await
+    }
+
+    async fn asset(
+        &self,
+        network: &Network,
+        version: &str,
+        file: &str,
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        let url = Url::parse(&format!("{}/v{version}/{file}", self.base)).unwrap();
+        network.get_update(&url, limit, timeout).await
+    }
+}
+
+async fn select_release(
+    network: &Network,
+    github: &ReleaseSource<'_>,
+    mirror: &ReleaseSource<'_>,
+) -> Result<(String, bool)> {
+    match github
+        .index(network)
+        .await
+        .and_then(|bytes| release_version(&bytes))
+    {
+        Ok(version) => Ok((version, false)),
+        Err(error) => {
+            eprintln!("GitHub release lookup failed ({error}). Checking the Easelian mirror.");
+            let bytes = mirror.index(network).await?;
+            Ok((mirror_version(&bytes)?, true))
+        }
+    }
+}
+
+async fn download_release(
+    network: &Network,
+    github: &ReleaseSource<'_>,
+    mirror: &ReleaseSource<'_>,
+    version: &str,
+    name: &str,
+    use_mirror: bool,
+) -> Result<(Vec<u8>, String)> {
+    let mut github_hash = None;
+    if !use_mirror {
+        let sums = github
+            .asset(network, version, "SHA256SUMS", 65536, CHECKSUM_TIMEOUT)
+            .await;
+        let error = match sums {
+            Ok(sums) => {
+                let expected = checksum(&sums, name)?;
+                match github
+                    .asset(
+                        network,
+                        version,
+                        name,
+                        MAX_BINARY_BYTES as usize,
+                        GITHUB_BINARY_TIMEOUT,
+                    )
+                    .await
+                {
+                    Ok(binary) => return Ok((binary, expected)),
+                    Err(error) => {
+                        github_hash = Some(expected);
+                        error
+                    }
+                }
+            }
+            Err(error) => error,
+        };
+        eprintln!("GitHub download failed ({error}). Trying the Easelian mirror for {version}.");
+    }
+    let sums = mirror
+        .asset(network, version, "SHA256SUMS", 65536, CHECKSUM_TIMEOUT)
+        .await?;
+    let expected = checksum(&sums, name)?;
+    if github_hash.is_some_and(|hash| hash != expected) {
+        return Err(Error::message(
+            "Easelian mirror checksum differs from GitHub",
+        ));
+    }
+    let binary = mirror
+        .asset(
+            network,
+            version,
+            name,
+            MAX_BINARY_BYTES as usize,
+            MIRROR_BINARY_TIMEOUT,
+        )
+        .await?;
+    Ok((binary, expected))
 }
 
 fn checksum(bytes: &[u8], name: &str) -> Result<String> {
@@ -318,12 +435,21 @@ fn replace_windows(candidate: &Path, target: &Path) -> Result<()> {
 /// installers do. No configuration, credentials or startup entries are modified.
 pub async fn run() -> Result<()> {
     let platform = platform()?;
-    let network = Network::from_env()?;
-    let version = release_version(
-        &network
-            .get_update(&Url::parse(RELEASE_API).unwrap(), 1024 * 1024)
-            .await?,
-    )?;
+    let network = Network::for_update()?;
+    let github = ReleaseSource {
+        index: RELEASE_API,
+        base: RELEASE_BASE,
+    };
+    let mirror_base = format!(
+        "{}/agent/release",
+        crate::deployment_defaults::PUBLIC_URL.trim_end_matches('/')
+    );
+    let mirror_index = format!("{mirror_base}/latest.json");
+    let mirror = ReleaseSource {
+        index: &mirror_index,
+        base: &mirror_base,
+    };
+    let (version, use_mirror) = select_release(&network, &github, &mirror).await?;
     if compare_versions(&version, env!("CARGO_PKG_VERSION"))? != std::cmp::Ordering::Greater {
         println!(
             "Already running {}; no update needed.",
@@ -335,17 +461,8 @@ pub async fn run() -> Result<()> {
         "rdh-{version}-{platform}{}",
         if cfg!(windows) { ".exe" } else { "" }
     );
-    let base = format!("{RELEASE_BASE}/v{version}");
-    let sums = network
-        .get_update(&Url::parse(&format!("{base}/SHA256SUMS")).unwrap(), 65536)
-        .await?;
-    let expected = checksum(&sums, &name)?;
-    let bytes = network
-        .get_update(
-            &Url::parse(&format!("{base}/{name}")).unwrap(),
-            MAX_BINARY_BYTES as usize,
-        )
-        .await?;
+    let (bytes, expected) =
+        download_release(&network, &github, &mirror, &version, &name, use_mirror).await?;
     let target = std::env::current_exe()?.canonicalize()?;
     let candidate = stage(&target, &bytes, &expected)?;
     validate_version(&candidate.0, &version).await?;
@@ -375,6 +492,134 @@ mod tests {
         assert!(checksum(record.as_bytes(), "other").is_err());
         assert!(checksum(format!("{record}{record}").as_bytes(), "rdh").is_err());
         assert_eq!(checksum(record.as_bytes(), "rdh").unwrap(), "a".repeat(64));
+    }
+
+    async fn update_fixture(
+        responses: Vec<(&'static str, u16, Vec<u8>)>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            for (path, status, body) in responses {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(peer.read_u8().await.unwrap());
+                }
+                assert!(request.starts_with(format!("GET {path} ").as_bytes()));
+                let headers = format!(
+                    "HTTP/1.1 {status} fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                peer.write_all(headers.as_bytes()).await.unwrap();
+                peer.write_all(&body).await.unwrap();
+            }
+        });
+        (endpoint, task)
+    }
+
+    #[tokio::test]
+    async fn update_mirror_recovers_discovery_and_pins_the_selected_version() {
+        let name = "rdh-0.9.0-rc.11-linux-x64-gnu";
+        let binary = b"fixture update";
+        let digest = format!("{:x}", Sha256::digest(binary));
+        let file = "/mirror/v0.9.0-rc.11/rdh-0.9.0-rc.11-linux-x64-gnu";
+        let (url, server) = update_fixture(vec![
+            ("/github/index", 503, Vec::new()),
+            (
+                "/mirror/latest.json",
+                200,
+                br#"{"tag":"v0.9.0-rc.11","version":"0.9.0-rc.11"}"#.to_vec(),
+            ),
+            (
+                "/mirror/v0.9.0-rc.11/SHA256SUMS",
+                200,
+                format!("{digest}  {name}\n").into_bytes(),
+            ),
+            (file, 200, binary.to_vec()),
+        ])
+        .await;
+        let github = ReleaseSource {
+            index: &format!("{url}/github/index"),
+            base: &format!("{url}/github"),
+        };
+        let mirror = ReleaseSource {
+            index: &format!("{url}/mirror/latest.json"),
+            base: &format!("{url}/mirror"),
+        };
+        let network = Network::new(None, None, "", None).unwrap();
+        let (version, use_mirror) = select_release(&network, &github, &mirror).await.unwrap();
+        assert_eq!(version, "0.9.0-rc.11");
+        assert!(use_mirror);
+        let (data, hash) = download_release(&network, &github, &mirror, &version, name, use_mirror)
+            .await
+            .unwrap();
+        assert_eq!(data, binary);
+        assert_eq!(hash, digest);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn update_mirror_requires_the_github_checksum_after_a_binary_failure() {
+        let name = "rdh-0.9.0-rc.11-linux-x64-gnu";
+        let binary = b"fixture update";
+        let digest = format!("{:x}", Sha256::digest(binary));
+        for matching in [true, false] {
+            let mirror_digest = if matching {
+                digest.clone()
+            } else {
+                "0".repeat(64)
+            };
+            let mut responses = vec![
+                (
+                    "/github/v0.9.0-rc.11/SHA256SUMS",
+                    200,
+                    format!("{digest}  {name}\n").into_bytes(),
+                ),
+                (
+                    "/github/v0.9.0-rc.11/rdh-0.9.0-rc.11-linux-x64-gnu",
+                    504,
+                    Vec::new(),
+                ),
+                (
+                    "/mirror/v0.9.0-rc.11/SHA256SUMS",
+                    200,
+                    format!("{mirror_digest}  {name}\n").into_bytes(),
+                ),
+            ];
+            if matching {
+                responses.push((
+                    "/mirror/v0.9.0-rc.11/rdh-0.9.0-rc.11-linux-x64-gnu",
+                    200,
+                    binary.to_vec(),
+                ));
+            }
+            let (url, server) = update_fixture(responses).await;
+            let github = ReleaseSource {
+                index: "",
+                base: &format!("{url}/github"),
+            };
+            let mirror = ReleaseSource {
+                index: "",
+                base: &format!("{url}/mirror"),
+            };
+            let network = Network::new(None, None, "", None).unwrap();
+            let result =
+                download_release(&network, &github, &mirror, "0.9.0-rc.11", name, false).await;
+            if matching {
+                assert_eq!(result.unwrap(), (binary.to_vec(), digest.clone()));
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("checksum differs from GitHub")
+                );
+            }
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]
