@@ -2,7 +2,12 @@
 
 const { appendFileSync } = require('node:fs');
 const { execFileSync } = require('node:child_process');
-const { setTimeout: sleep } = require('node:timers/promises');
+const { targets } = require('../../packaging/npm/packages.cjs');
+
+const requiredJobs = [
+  'preflight', 'native / Native semantic browser (Linux x86_64)',
+  ...Object.keys(targets).map(target => `native / Development checks (${target})`),
+];
 
 // Only a release of this exact tag and commit can own the eight native checks.
 // API failures, incomplete scheduling and unsuccessful releases retain normal CI.
@@ -15,33 +20,25 @@ async function findRelease({ repository, sha, tag, request }) {
     if (run.head_sha !== sha || run.head_branch !== tag
       || run.path !== '.github/workflows/release.yml'
       || !['push', 'workflow_dispatch'].includes(run.event)
-      || !['queued', 'in_progress', 'completed'].includes(run.status)
-      || (run.status === 'completed' && run.conclusion !== 'success')) continue;
+      || run.status !== 'completed' || run.conclusion !== 'success') continue;
     const { jobs } = await request(`${base}/runs/${run.id}/jobs?filter=latest&per_page=100`);
-    const native = jobs.filter(job => job.name.startsWith('native / Development checks ('));
-    if (jobs.some(job => job.name === 'preflight' && job.conclusion === 'success')
-      && native.length === 8 && new Set(native.map(job => job.name)).size === 8
-      && native.every(job => ['queued', 'in_progress'].includes(job.status)
-        || (job.status === 'completed' && job.conclusion === 'success'))) return run.id;
+    const passed = new Set(jobs.filter(job =>
+      job.status === 'completed' && job.conclusion === 'success').map(job => job.name));
+    if (requiredJobs.every(name => passed.has(name))) return run.id;
   }
   return null;
 }
 
-async function plan({ event, ref, taggedSha, sha, tag, repository, request, wait = sleep }) {
+async function plan({ event, ref, taggedSha, sha, tag, repository, request }) {
   if (event !== 'push' || ref !== 'refs/heads/main' || taggedSha !== sha) {
     return { nativeRequired: true };
   }
-  // Atomic branch+tag pushes can expose the branch run before the release jobs.
-  for (let attempt = 0; attempt < 4; attempt++) {
-    try {
-      const release = await findRelease({ repository, sha, tag, request });
-      if (release) return { nativeRequired: false, release };
-    } catch {
-      return { nativeRequired: true };
-    }
-    if (attempt < 3) await wait(10000);
+  try {
+    const release = await findRelease({ repository, sha, tag, request });
+    return release ? { nativeRequired: false, release } : { nativeRequired: true };
+  } catch {
+    return { nativeRequired: true };
   }
-  return { nativeRequired: true };
 }
 
 async function main() {
