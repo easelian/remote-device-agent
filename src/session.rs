@@ -223,6 +223,11 @@ async fn session(
     let socket = tokio::select! {
         value = connect => match value {
             Ok(socket) => socket,
+            Err(WebSocketError::Unauthorized(status)) if assignment.is_some() => {
+                // This handshake used a short-lived ticket. Only discovery
+                // authenticates the persistent device credential.
+                return End::Retry { was_ready: false, reason: format!("Core ticket rejected (HTTP {status})") };
+            }
             Err(WebSocketError::Unauthorized(status)) => return End::Authorization(format!("Gateway authorization rejected (HTTP {status})")),
             Err(WebSocketError::Network(reason)) => return End::Retry { was_ready: false, reason },
         },
@@ -341,6 +346,15 @@ async fn session(
                         continue;
                     }
                     Some(Ok(Message::Close(frame))) => {
+                        if !ready && assignment.is_some() && frame.as_ref().is_some_and(|frame| {
+                            frame.code == CloseCode::Policy
+                                && matches!(frame.reason.as_ref(), "Cluster handshake required" | "unauthorized")
+                        }) {
+                            // Older Cores used 1008 when the assigned boot had
+                            // changed. Request a new ticket with the same Agent instance.
+                            state.failed_assignment = None;
+                            break End::Retry { was_ready: false, reason: "Core rejected the cluster assignment".into() };
+                        }
                         if frame.as_ref().is_some_and(|frame| frame.code == CloseCode::Policy) {
                             break End::Authorization("Gateway authorization was revoked or the connection was rejected".into());
                         }
@@ -643,9 +657,9 @@ mod admission_tests {
                     requests.push(body.clone());
                     let count = requests.len();
                     // A generic 503 must keep the same reconnect proof and attempt.
-                    let (status, response) = if count == 3 {
+                    let (status, response) = if count == 4 {
                         (axum::http::StatusCode::SERVICE_UNAVAILABLE, json!({"error":"cluster_unavailable"}))
-                    } else if count >= 4 && body.get("previous_connection").is_some() {
+                    } else if count >= 5 && body.get("previous_connection").is_some() {
                         (axum::http::StatusCode::SERVICE_UNAVAILABLE, json!({"error":"cluster_reconnect_stale"}))
                     } else {
                         (axum::http::StatusCode::OK, json!({
@@ -661,7 +675,7 @@ mod admission_tests {
         let peer_audit = audit.clone();
         let core_task = tokio::spawn(async move {
             let mut audit_before = Value::Null;
-            for generation in 1..=3 {
+            for generation in 0..=3 {
                 let (stream, _) = core.accept().await.unwrap();
                 let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
                 let hello = next(&mut socket).await;
@@ -670,6 +684,17 @@ mod admission_tests {
                     .unwrap();
                 let identity = json!({"device_id":"replay-test","node_id":"node","boot_id":"boot",
                     "connection_id":format!("connection-{generation}"),"generation":generation,"instance_id":instance});
+                if generation == 0 {
+                    // A rolling restart on a legacy Core rejects the previous boot.
+                    socket
+                        .close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                            code: CloseCode::Policy,
+                            reason: "Cluster handshake required".into(),
+                        }))
+                        .await
+                        .unwrap();
+                    continue;
+                }
                 if generation == 2 {
                     // Core has claimed a new generation, but the socket drops
                     // before the Agent receives its ready frame; Core retires it.
@@ -752,14 +777,18 @@ mod admission_tests {
         assert!(matches!(outcome, Err(Error::AuthorizationRejected(_))));
         core_task.await.unwrap();
         let requests = requests.lock().unwrap().clone();
-        assert_eq!(requests.len(), 5);
+        assert_eq!(requests.len(), 6);
+        assert!(requests[0].get("previous_connection").is_none());
+        assert_ne!(requests[0]["attempt_id"], requests[1]["attempt_id"]);
+        assert_eq!(requests[0]["instance_id"], requests[1]["instance_id"]);
+        let requests = &requests[1..];
         assert!(requests[0].get("previous_connection").is_none());
         assert_eq!(requests[1]["previous_connection"]["generation"], 1);
         assert_eq!(
             requests[2]["previous_connection"],
             requests[1]["previous_connection"]
         );
-        assert_eq!(requests[2]["failed_assignment_id"], "assignment-2");
+        assert_eq!(requests[2]["failed_assignment_id"], "assignment-3");
         assert_eq!(requests[3], requests[2]);
         assert!(requests[4].get("previous_connection").is_none());
         assert!(requests[4]["failed_assignment_id"].is_null());
