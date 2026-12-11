@@ -81,9 +81,10 @@ attributes on the new inode. The Agent refuses the replacement before rename if
 it cannot preserve the visible attributes safely (for example, an extended ACL,
 capabilities, overlay metadata, or more than 64 attributes or 256 KiB of values).
 It never copies a security label to new content; a visible SELinux label must
-already match. On macOS the Agent conservatively refuses replacement when it sees
-extended attributes rather than silently discarding them. These checks do not
-turn replacement into an in-place edit or preserve hard-link relationships.
+already match. On macOS, the Agent accepts a system-assigned `com.apple.provenance`
+when it is the only visible attribute on both files and its values match.
+Other visible attributes or a provenance mismatch prevent replacement. These
+checks do not turn replacement into an in-place edit or preserve hard-link relationships.
 
 ## State and resource lifetime
 
