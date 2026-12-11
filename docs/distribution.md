@@ -25,9 +25,9 @@ existence of a cross-compiled artifact does not establish native runtime support
 The [README](../README.md#install-with-a-script) contains the download commands.
 The scripts select the newest published release, including prereleases, then
 verify the checksum and executable version before installation. They try GitHub
-first and download the same version from the RDH mirror if GitHub fails or times
-out. If GitHub version discovery is unavailable, they use the mirror's version
-index. Obtain the current bootstrap scripts directly from RDH using the
+first with a five-second connection timeout. If GitHub fails or times out,
+they download the same version from the RDH mirror. If GitHub version discovery
+is unavailable, they use the mirror's version index. Obtain the current bootstrap scripts directly from RDH using the
 [POSIX installer](https://rdh.easelian.com/agent/release/install.sh) or
 [PowerShell installer](https://rdh.easelian.com/agent/release/install.ps1).
 The scripts install:
@@ -90,11 +90,12 @@ boundary.
 
 ## Executable updates
 
-`rdh update` uses the GitHub Releases API and raw binary assets from
-`easelian/remote-device-agent`. It downloads `SHA256SUMS` and the matching platform
-binary from the selected release. Its release location is compiled into
-[self_update.rs](../src/self_update.rs). Installer mirror variables do not change
-that update source.
+`rdh update` first checks GitHub for a newer published release, including
+prereleases. It uses a five-second connection timeout and falls back to the
+Easelian mirror when GitHub version lookup or download fails. After selecting
+a release, it uses the same version and platform on either host. It verifies
+SHA-256 and runs the executable's version check before replacement. Installer
+mirror variables apply only to the bootstrap scripts.
 
 The Agent must be stopped, and a pending unbind must finish first. Replacement
 retains the executable path so recorded startup entries continue to refer to it.
