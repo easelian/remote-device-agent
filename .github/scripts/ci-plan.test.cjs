@@ -3,26 +3,28 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { plan } = require('./ci-plan.cjs');
+const { targets } = require('../../packaging/npm/packages.cjs');
 
 const sha = 'a'.repeat(40);
 const run = {
   id: 42, head_sha: sha, head_branch: 'v1.2.3-rc.1',
-  path: '.github/workflows/release.yml', event: 'push', status: 'in_progress', conclusion: null,
+  path: '.github/workflows/release.yml', event: 'push', status: 'completed', conclusion: 'success',
 };
 const jobs = [
   { name: 'preflight', status: 'completed', conclusion: 'success' },
-  ...Array.from({ length: 8 }, (_, i) => ({ name: `native / Development checks (target-${i})`, status: 'queued', conclusion: null })),
+  ...Object.keys(targets).map(target => ({ name: `native / Development checks (${target})`, status: 'completed', conclusion: 'success' })),
+  { name: 'native / Native semantic browser (Linux x86_64)', status: 'completed', conclusion: 'success' },
 ];
 
 function options(runs = [run], resultJobs = jobs) {
   return {
     event: 'push', ref: 'refs/heads/main', taggedSha: sha, sha, tag: run.head_branch,
-    repository: 'example/agent', wait: async () => {},
+    repository: 'example/agent',
     request: async path => path.includes('/jobs?') ? { jobs: resultJobs } : { workflow_runs: runs },
   };
 }
 
-test('an exact release with all eight checks scheduled owns validation', async () => {
+test('an exact release with all eight checks passed owns validation', async () => {
   assert.deepEqual(await plan(options()), { nativeRequired: false, release: 42 });
   assert.equal((await plan(options([{ ...run, status: 'completed', conclusion: 'success' }],
     jobs.map(job => ({ ...job, status: 'completed', conclusion: 'success' }))))).nativeRequired, false);
@@ -46,7 +48,8 @@ test('wrong commit, tag, workflow, event or failed release cannot replace CI', a
 });
 
 test('failed preflight, missing, duplicated, skipped or failed native jobs retain CI', async () => {
-  for (const incomplete of [[], jobs.slice(1), jobs.slice(0, 8), [...jobs.slice(0, 8), jobs[1]],
+  for (const incomplete of [[], jobs.slice(1), jobs.slice(0, -1), jobs.map((job, i) => i === 2 ? jobs[1] : job),
+    jobs.map((job, i) => i === 1 ? { ...job, name: 'native / Development checks (unexpected)' } : job),
     jobs.map((job, i) => i === 0 ? { ...job, conclusion: 'failure' } : job),
     jobs.map((job, i) => i === 1 ? { ...job, status: 'completed', conclusion: 'failure' } : job),
     jobs.map((job, i) => i === 1 ? { ...job, status: 'completed', conclusion: 'skipped' } : job)]) {
@@ -60,22 +63,10 @@ test('API errors and malformed responses retain all checks', async () => {
   }
 });
 
-test('waits a bounded time for release scheduling, then retains CI', async () => {
-  let requests = 0;
-  const delays = [];
-  const result = await plan({ ...options(), request: async () => { requests++; return { workflow_runs: [] }; }, wait: async ms => delays.push(ms) });
-  assert.deepEqual(result, { nativeRequired: true });
-  assert.equal(requests, 4);
-  assert.deepEqual(delays, [10000, 10000, 10000]);
-});
-
-test('detects the matching release when its jobs appear after the branch push', async () => {
-  let attempts = 0;
-  const config = options();
-  const request = async path => {
-    if (!path.includes('/jobs?') && attempts++ === 0) return { workflow_runs: [] };
-    return config.request(path);
-  };
-  assert.deepEqual(await plan({ ...config, request }), { nativeRequired: false, release: 42 });
-  assert.equal(attempts, 2);
+test('a scheduled release cannot turn branch CI green before its result exists', async () => {
+  for (const status of ['queued', 'in_progress']) {
+    assert.deepEqual(await plan(options([{ ...run, status, conclusion: null }])), { nativeRequired: true });
+    assert.deepEqual(await plan(options([run], jobs.map((job, i) =>
+      i === 1 ? { ...job, status, conclusion: null } : job))), { nativeRequired: true });
+  }
 });
