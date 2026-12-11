@@ -119,11 +119,42 @@ if ($Offline) {
 }
 $rdhMirror = 'https://rdh.easelian.com/agent/release'
 $rdhDiscoveredFromMirror = $false
+$rdhGitHubConnectMilliseconds = 5000
+function Get-GitHubResponse([Net.HttpWebRequest]$Request, [int]$Timeout) {
+    # Bound the caller's wait even when the Windows resolver is still working.
+    $pending = $Request.GetResponseAsync()
+    if (!$pending.Wait($Timeout)) {
+        $Request.Abort()
+        throw [TimeoutException]::new('GitHub connection timed out.')
+    }
+    return $pending.GetAwaiter().GetResult()
+}
+function Get-GitHubReleaseIndex {
+    $request = [Net.HttpWebRequest]::Create('https://api.github.com/repos/easelian/remote-device-agent/releases?per_page=1')
+    $request.Accept = 'application/vnd.github+json'
+    $request.UserAgent = 'RemoteDeviceAgent/installer'
+    $request.AllowAutoRedirect = $false
+    $request.ReadWriteTimeout = 15000
+    $response = Get-GitHubResponse $request $rdhGitHubConnectMilliseconds
+    try {
+        if ([int]$response.StatusCode -ne 200) { throw 'GitHub release lookup did not return HTTP 200.' }
+        $reader = [IO.StreamReader]::new($response.GetResponseStream())
+        try {
+            $buffer = [char[]]::new(1048577)
+            $count = $reader.ReadBlock($buffer, 0, $buffer.Length)
+            if ($count -eq $buffer.Length) { throw 'GitHub release index is too large.' }
+            ConvertFrom-Json -InputObject ([string]::new($buffer, 0, $count))
+        } finally {
+            $reader.Dispose()
+        }
+    } finally {
+        $response.Dispose()
+    }
+}
 if (!$Version) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     try {
-        $rdhApi = 'https://api.github.com/repos/easelian/remote-device-agent/releases?per_page=1'
-        $rdhReleases = @(Invoke-RestMethod -Uri $rdhApi -Headers @{Accept = 'application/vnd.github+json'} -TimeoutSec 15)
+        $rdhReleases = @(Get-GitHubReleaseIndex)
         if ($rdhReleases.Count -ne 1 -or $rdhReleases[0].draft -ne $false -or $rdhReleases[0].tag_name -notmatch '^v([0-9][0-9A-Za-z.-]*)$') {
             throw 'GitHub did not return a supported release tag.'
         }
@@ -185,7 +216,11 @@ function Fetch-Native([string]$Source, [bool]$Primary, [string]$Name, [string]$D
             if ($rdhRemaining -le 0) { throw 'Download timed out.' }
             $rdhRequest.Timeout = [Math]::Min(10000, $rdhRemaining)
             $rdhRequest.ReadWriteTimeout = [Math]::Min(15000, $rdhRemaining)
-            $rdhResponse = $rdhRequest.GetResponse()
+            $rdhResponse = if ($Primary) {
+                Get-GitHubResponse $rdhRequest ([Math]::Min($rdhGitHubConnectMilliseconds, $rdhRemaining))
+            } else {
+                $rdhRequest.GetResponse()
+            }
             try {
                 $rdhStatus = [int]$rdhResponse.StatusCode
                 if ($rdhStatus -in @(301, 302, 303, 307, 308)) {

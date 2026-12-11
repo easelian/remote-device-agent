@@ -69,24 +69,25 @@ if [ -n "$rdh_offline" ]; then
 fi
 rdh_mirror=https://rdh.easelian.com/agent/release
 rdh_discovered_from_mirror=0
+rdh_github_connect_timeout=5
 version_from_json() {
     printf '%s\n' "$1" | tr '\n' ' ' | \
         sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*"\(v[0-9][0-9A-Za-z.-]*\)".*/\1/p'
 }
 fetch_release_index() {
     curl --fail --show-error --silent --location --proto '=https' --proto-redir '=https' \
-        --connect-timeout 8 --max-time 15 --max-filesize 1048576 \
+        --connect-timeout "$2" --max-time 15 --max-filesize 1048576 \
         -H 'Accept: application/json' "$1"
 }
 if [ -z "$rdh_version" ]; then
     have curl || die 'curl is required to find the latest release'
     if rdh_release=$(fetch_release_index \
-        'https://api.github.com/repos/easelian/remote-device-agent/releases?per_page=1') &&
+        'https://api.github.com/repos/easelian/remote-device-agent/releases?per_page=1' "$rdh_github_connect_timeout") &&
         rdh_tag=$(version_from_json "$rdh_release" tag_name) && [ -n "$rdh_tag" ]; then
         rdh_version=${rdh_tag#v}
     else
         printf 'GitHub release lookup failed. Checking Remote Device Hub.\n' >&2
-        rdh_release=$(fetch_release_index "$rdh_mirror/latest.json") \
+        rdh_release=$(fetch_release_index "$rdh_mirror/latest.json" 8) \
             || die 'could not find the latest release; retry or specify --version'
         rdh_tag=$(version_from_json "$rdh_release" tag)
         [ -n "$rdh_tag" ] || die 'the mirror did not return a supported version tag'
@@ -121,6 +122,10 @@ fetch() {
         https://*)
             have curl || die 'curl is required for HTTPS downloads'
             rdh_fetch_timeout=20
+            rdh_fetch_connect_timeout=8
+            if [ "$rdh_primary" = 1 ]; then
+                rdh_fetch_connect_timeout=$rdh_github_connect_timeout
+            fi
             rdh_fetch_limit=65536
             set --
             if [ "$rdh_fetch_name" = "$rdh_name" ]; then
@@ -136,7 +141,7 @@ fetch() {
                 rdh_progress=--silent
             fi
             curl --fail --show-error "$rdh_progress" --location --proto '=https' --proto-redir '=https' \
-                --connect-timeout 8 --max-time "$rdh_fetch_timeout" --max-filesize "$rdh_fetch_limit" "$@" \
+                --connect-timeout "$rdh_fetch_connect_timeout" --max-time "$rdh_fetch_timeout" --max-filesize "$rdh_fetch_limit" "$@" \
                 --output "$rdh_fetch_destination" "${rdh_base%/}/$rdh_fetch_name"
             ;;
         *://*) die '--base must use HTTPS or a local directory' ;;
