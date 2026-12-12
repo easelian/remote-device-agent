@@ -43,7 +43,7 @@ fn waiting_for_pairing_does_not_create_one_scheduler_thread_per_cpu() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let server = format!("http://{}", listener.local_addr().unwrap());
-    binding::seed(
+    let config = binding::seed(
         &fixture.0.join("config"),
         &server,
         serde_json::json!({"work":fixture.0.join("work")}),
@@ -105,6 +105,25 @@ fn waiting_for_pairing_does_not_create_one_scheduler_thread_per_cpu() {
         .unwrap();
     // Scheduler workers are capped at four; allow extra runtime helper threads.
     assert!(threads <= 8, "idle pairing spawned {threads} threads");
+    // Exercise the live worker's command loop, then ensure a restored
+    // command path still accepts the launcher's normal stop request.
+    let mut updates = config.into_os_string();
+    updates.push(".updates");
+    let command = fs::read_dir(updates)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.join("parent").is_file())
+        .unwrap()
+        .join("command");
+    rdh_agent::storage::write_private_replace(&command, b"{").unwrap();
+    std::thread::sleep(Duration::from_millis(650));
+    assert!(child.0.try_wait().unwrap().is_none());
+    fs::remove_file(&command).unwrap();
+    fs::create_dir(&command).unwrap();
+    std::thread::sleep(Duration::from_millis(650));
+    assert!(child.0.try_wait().unwrap().is_none());
+    fs::remove_dir(&command).unwrap();
     assert_eq!(unsafe { libc::kill(child.0.id() as i32, libc::SIGTERM) }, 0);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {

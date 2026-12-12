@@ -279,8 +279,32 @@ fn group_has_live_members(pid: u32) -> io::Result<bool> {
     }
     Ok(false)
 }
+// pidfd signals exit without reaping the group leader. Older kernels and
+// platforms without pidfd still observe exit with a bounded polling interval.
+fn exit_event(pid: u32) -> Option<std::os::fd::OwnedFd> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::FromRawFd;
+        // SAFETY: a successful pidfd_open returns a new descriptor we own.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32 };
+        if fd >= 0 {
+            return Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = pid;
+    None
+}
+
 pub(super) fn supervise(job: &Job, mut child: Child, timeout: Duration, hook: Option<&ExitHook>) {
     let pid = child.id();
+    let mut exit = exit_event(pid);
+    // Closing the writer wakes poll even if both output pipes are silent.
+    // A stop before registration is covered by the atomic check in the loop.
+    let wake = io::pipe().ok().map(|(reader, writer)| {
+        *lock(&job.stop_writer) = Some(writer);
+        reader
+    });
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let stdin = child.stdin.take();
@@ -320,6 +344,7 @@ pub(super) fn supervise(job: &Job, mut child: Child, timeout: Duration, hook: Op
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
     let mut stopping = output_failed;
+    let mut drain_deadline = None;
     loop {
         // Observe after draining: EOF may arrive as the leader exits. Checking
         // waitid first would then poll two closed pipes using stale exit state.
@@ -352,6 +377,7 @@ pub(super) fn supervise(job: &Job, mut child: Child, timeout: Duration, hook: Op
             }
         };
         if let Some((code, signal)) = observed {
+            exit = None; // A pidfd remains readable after exit.
             let mut state = lock(&job.state);
             state.exit_code = code.map(i64::from);
             state.signal = signal;
@@ -382,9 +408,21 @@ pub(super) fn supervise(job: &Job, mut child: Child, timeout: Duration, hook: Op
                 }
                 last_signal = Instant::now();
             }
-            if observed.is_some() && stdout.is_none() && stderr.is_none() {
+            // An unrelated session can inherit a pipe. Allow buffered data
+            // to drain, but never make EOF a prerequisite for group cleanup.
+            let until =
+                *drain_deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(100));
+            if observed.is_some()
+                && ((stdout.is_none() && stderr.is_none()) || Instant::now() >= until)
+            {
                 match group_has_live_members(pid) {
                     Ok(false) => {
+                        if stdout.is_some() || stderr.is_some() {
+                            lock(&job.state).output.truncated = true;
+                            stdout.take();
+                            stderr.take();
+                        }
+                        lock(&job.stop_writer).take();
                         // All live members are gone while the leader remains
                         // unreaped. No group signal is ever sent after wait.
                         match child.wait() {
@@ -412,7 +450,29 @@ pub(super) fn supervise(job: &Job, mut child: Child, timeout: Duration, hook: Op
                 }
             }
         }
+        let remaining = expires.saturating_duration_since(Instant::now());
+        let wait = if stopping {
+            TICK
+        } else if wake.is_none() || (exit.is_none() && observed.is_none()) {
+            remaining.min(Duration::from_millis(50))
+        } else {
+            remaining
+        };
         let mut fds = [
+            libc::pollfd {
+                fd: exit.as_ref().map(AsRawFd::as_raw_fd).unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if stopping {
+                    -1
+                } else {
+                    wake.as_ref().map(AsRawFd::as_raw_fd).unwrap_or(-1)
+                },
+                events: libc::POLLIN,
+                revents: 0,
+            },
             libc::pollfd {
                 fd: stdout.as_ref().map(AsRawFd::as_raw_fd).unwrap_or(-1),
                 events: libc::POLLIN,
@@ -425,7 +485,11 @@ pub(super) fn supervise(job: &Job, mut child: Child, timeout: Duration, hook: Op
             },
         ];
         unsafe {
-            libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, 5);
+            libc::poll(
+                fds.as_mut_ptr(),
+                fds.len() as libc::nfds_t,
+                wait.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32,
+            );
         }
     }
 }
@@ -508,6 +572,45 @@ mod tests {
             if self.processes.close(Duration::from_secs(5)) {
                 let _ = fs::remove_dir_all(&self.path);
             }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run alone to measure idle scheduling overhead"]
+    fn idle_supervisor_measurement() {
+        fn switches() -> u64 {
+            fs::read_dir("/proc/self/task")
+                .unwrap()
+                .flatten()
+                .filter_map(|e| fs::read_to_string(e.path().join("status")).ok())
+                .filter_map(|s| {
+                    s.lines()
+                        .find(|l| l.starts_with("voluntary_ctxt_switches:"))?
+                        .split_whitespace()
+                        .last()?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .sum()
+        }
+        let f = Fixture::new();
+        let jobs: Vec<_> = (0..4).map(|_| f.start("exec sleep 5", 0.0)).collect();
+        thread::sleep(Duration::from_millis(100));
+        let before = switches();
+        thread::sleep(Duration::from_secs(2));
+        eprintln!(
+            "voluntary switches over 2s: {}",
+            switches().saturating_sub(before)
+        );
+        for job in jobs {
+            let start = Instant::now();
+            let result = f
+                .call("terminate_process", json!({"job_id": job["job_id"]}))
+                .unwrap();
+            eprintln!("stop elapsed: {:?}", start.elapsed());
+            assert_eq!(result["status"], "terminated");
+            assert_eq!(result["cleanup_pending"], false);
         }
     }
 
@@ -789,6 +892,18 @@ mod tests {
             signal_group(pid).unwrap_err().raw_os_error(),
             Some(libc::ECHILD)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detached_pipe_holder_cannot_exhaust_process_slots() {
+        let fixture = Fixture::configured(|c| c.max_processes = 1, None, vec![]);
+        let job = fixture.call("start_process",json!({"root":"work","command":"setsid sleep 5 & echo started; wait","timeout_seconds":1,"wait_seconds":0})).unwrap();
+        let result = fixture.done(job["job_id"].as_str().unwrap());
+        assert_eq!(result["status"], "timed_out");
+        assert_eq!(result["output"], "started\n");
+        assert_eq!(result["output_truncated"], true);
+        assert_eq!(fixture.start("true", 2.0)["exit_code"], 0);
     }
 
     #[test]
