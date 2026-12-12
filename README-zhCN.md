@@ -73,6 +73,35 @@ rdh update
 
 更新器选择 GitHub 上最新发布的 Release，包括预发布版，验证候选程序后替换可执行文件。绑定和启动设置保持不变。更新成功后运行 `rdh` 重新连接。npm 安装的 Agent 停止后，用 `npm install -g @easelian/remote-device-agent` 升级。可以用 `rdh doctor` 核对当前命令、自启动路径，并查看 `PATH` 和已知安装目录里的其他入口。失败处理见[维护说明](docs/maintenance.md#update-the-agent)。
 
+## 接入 AI 客户端
+
+保持 `rdh` 运行，在[设备页](https://rdh.easelian.com/devices)确认设备在线。按下表配置客户端，然后用配对时的 RDH 账户在浏览器中授权。使用他人共享的设备时，先接受邀请，再用自己的 RDH 账户授权。
+
+| 客户端 | 接入方式 |
+| --- | --- |
+| ChatGPT | 从当前账户可用的 App 入口打开 **Remote Device Hub**，选择 **Connect** 并完成授权。已注册 App 的访问范围取决于 OpenAI 账户。[接入指南](https://rdh.easelian.com/docs/zh/connect-ai) |
+| Codex | 从有权访问的入口安装 **Remote Device Hub** 插件，在插件管理器中连接插件依赖的 App。OpenAI 账户需要有权访问该 App。连接后新建会话。[插件指南](https://github.com/easelian/remote-device-plugin-codex#installable-plugin) |
+| Claude 与 Cowork | 在 **Settings > Connectors** 添加自定义连接器，填入下方 MCP 地址。也可按[打包指南](https://github.com/easelian/remote-device-plugin-claude#validate-and-package)生成插件包，在 **Customize > Plugins > Add > Upload plugin** 上传 `remote-device-hub-plugin-<version>.zip`，再从插件的 **Connectors** 页签连接 RDH。 |
+| Claude Code | 用下方命令添加 RDH 插件市场并安装插件。重启 Claude Code 后，在 `/plugin` 确认插件启用，再在 `/mcp` 中为 RDH 授权。[插件指南](https://github.com/easelian/remote-device-plugin-claude#claude-code) |
+| VS Code 与 GitHub Copilot | 使用 VS Code 1.118 或更新版本，在扩展宿主上安装 [Remote Device Hub VSIX](https://github.com/easelian/remote-device-plugin-vscode/releases/latest)。使用 Remote SSH 时，在 SSH 主机上安装。按提示登录或运行 `Remote Device Hub: Sign In`，在 Copilot 聊天中选择支持工具调用的模型并启用 RDH 工具。 [扩展指南](https://github.com/easelian/remote-device-plugin-vscode#get-started) |
+| DeepSeek Harness | 在 **插件 / Plugins** 中从 Git 安装组合包，填写 `git+https://github.com/easelian/remote-device-plugin-dsh.git`。启用组合包，按提示批准加载，在浏览器中完成 RDH 授权。需要 DeepSeek Harness 0.2.0 或更新版本。[组合包指南](https://github.com/easelian/remote-device-plugin-dsh/blob/main/README.zh.md#安装) |
+| Google Antigravity | 运行 `agy plugin install https://github.com/easelian/remote-device-plugin-antigravity`。在 App 中打开 **Customizations > Installed > MCP Servers**，为 `remote-device-hub_rdh` 发起授权。在 CLI 中使用 `/mcp`。[插件指南](https://github.com/easelian/remote-device-plugin-antigravity#install) |
+
+在终端安装 Claude Code 插件。
+
+```sh
+claude plugin marketplace add https://github.com/easelian/remote-device-plugin-claude.git
+claude plugin install remote-device-hub@easelian-rdh --scope user
+```
+
+Claude 自定义连接器和其他支持 **Streamable HTTP MCP**、OAuth 授权与令牌刷新的客户端，可在客户端中添加以下地址。若客户端要求填写 OAuth scope，使用 `devices:control`。
+
+```text
+https://rdh.easelian.com/mcp
+```
+
+**验证连接。** 在对话中发送“用 Remote Device Hub 列出我已授权的设备”。确认 `list_devices` 返回目标设备且显示在线，再用 `device_info` 查看共享根目录和权限。找不到设备时，核对客户端授权的 RDH 账户。使用共享设备时，还需核对邀请状态和自己的付费订阅是否有效。工具不可用时，查看[授权排查](https://rdh.easelian.com/docs/zh/authorization-troubleshooting)。
+
 ## 权限、启动与网络
 
 文件根目录和路径策略约束文件工具。Shell 命令以 Agent 所属操作系统用户的权限运行；共享一个目录并不意味着 shell 只能访问该目录。批准设备时，应单独确认 shell 权限。响应超时不能证明操作没有产生效果；重试结果不确定的写入或进程操作前，先检查实际状态。

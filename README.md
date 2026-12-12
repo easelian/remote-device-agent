@@ -118,6 +118,46 @@ command you invoked with the executable configured for automatic startup. It
 also looks for other `rdh` commands on `PATH` and in known installer directories.
 See [Maintenance](docs/maintenance.md#update-the-agent) for failure handling.
 
+## Connect an AI client
+
+Keep `rdh` running and check that the device is online on the
+[Devices page](https://rdh.easelian.com/devices). Choose a setup below and
+authorize the client in your browser with the RDH account that paired the device.
+For a device shared with you, accept the invitation and authorize the client
+with your own RDH account.
+
+| Client | Setup |
+| --- | --- |
+| ChatGPT | Open Remote Device Hub from the App entry available to your account, choose **Connect**, and authorize RDH. Access to the registered App depends on your OpenAI account. [Setup guide](https://rdh.easelian.com/docs/en/connect-ai) |
+| Codex | Install the Remote Device Hub plugin from an entry you can access, open it in the plugin manager, and connect its required App. Your OpenAI account needs access to that App. Start a new chat after connecting. [Plugin guide](https://github.com/easelian/remote-device-plugin-codex#installable-plugin) |
+| Claude and Cowork | Add a custom connector in **Settings > Connectors** with the MCP URL below. Alternatively, [build the plugin ZIP](https://github.com/easelian/remote-device-plugin-claude#validate-and-package), upload `remote-device-hub-plugin-<version>.zip` under **Customize > Plugins > Add > Upload plugin**, then connect RDH on the plugin's **Connectors** tab. |
+| Claude Code | Add the RDH marketplace and install the plugin using the commands below. Restart Claude Code, check the plugin in `/plugin`, then authorize the RDH entry in `/mcp`. [Plugin guide](https://github.com/easelian/remote-device-plugin-claude#claude-code) |
+| VS Code and GitHub Copilot | In VS Code 1.118 or later, install the [Remote Device Hub VSIX](https://github.com/easelian/remote-device-plugin-vscode/releases/latest) on the extension host (the SSH host for Remote SSH). Accept the sign-in prompt or run `Remote Device Hub: Sign In`. Enable RDH tools in Copilot Chat with a model that supports tools. [Extension guide](https://github.com/easelian/remote-device-plugin-vscode#get-started) |
+| DeepSeek Harness | In **Plugins**, install the bundle from Git using `git+https://github.com/easelian/remote-device-plugin-dsh.git`. Enable it, approve loading if prompted, and authorize RDH when the browser opens. Requires DeepSeek Harness 0.2.0 or later. [Bundle guide](https://github.com/easelian/remote-device-plugin-dsh#install) |
+| Google Antigravity | Run `agy plugin install https://github.com/easelian/remote-device-plugin-antigravity`. In the App, open **Customizations > Installed > MCP Servers** and authenticate `remote-device-hub_rdh`. In the CLI, use `/mcp`. [Plugin guide](https://github.com/easelian/remote-device-plugin-antigravity#install) |
+
+Install the Claude Code plugin from a terminal.
+
+```sh
+claude plugin marketplace add https://github.com/easelian/remote-device-plugin-claude.git
+claude plugin install remote-device-hub@easelian-rdh --scope user
+```
+
+For Claude custom connectors and other clients that support **Streamable HTTP MCP**
+with OAuth authorization and token refresh, add this server URL in the client.
+If the client asks for an OAuth scope, use `devices:control`.
+
+```text
+https://rdh.easelian.com/mcp
+```
+
+**Verify the connection.** Ask the client “Use Remote Device Hub to list my
+authorized devices.” Check that `list_devices` returns the expected device and
+that it is online. Then use `device_info` to check its shared roots and
+permissions. If the device is missing, check which RDH account you authorized.
+For shared devices, also check the invitation and your paid subscription. If the tools are unavailable, see
+[Authorization troubleshooting](https://rdh.easelian.com/docs/en/authorization-troubleshooting).
+
 ## Permissions, startup and network
 
 File roots and path policies constrain file tools. Shell commands run with the
