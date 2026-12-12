@@ -90,6 +90,8 @@ boundary.
 
 ## Executable updates
 
+The device page can request an [online worker update](maintenance.md#online-updates) for supported standalone and npm installations. The following steps apply to local standalone replacement.
+
 `rdh update` first checks GitHub for a newer published release, including
 prereleases. It uses a five-second connection timeout and falls back to the
 Easelian mirror when GitHub version lookup or download fails. After selecting

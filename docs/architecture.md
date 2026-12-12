@@ -21,7 +21,7 @@ flowchart LR
 
 | Source | Responsibility |
 | --- | --- |
-| [main.rs](../src/main.rs), [cli.rs](../src/cli.rs) | Parse start, unbind and update; help and version do not create a runtime. |
+| [main.rs](../src/main.rs), [cli.rs](../src/cli.rs) | Start, unbind and update use the async runtime. Diagnostics, help and version run synchronously. |
 | [app.rs](../src/app.rs), [pairing.rs](../src/pairing.rs), [config.rs](../src/config.rs) | Validate local state, pair or reuse identity, coordinate launch and cleanup. |
 | [profile_lock](../src/profile_lock/mod.rs), [process_identity.rs](../src/process_identity.rs), [storage](../src/storage/mod.rs) | Enforce profile exclusion using PID and process start identity, with private platform storage. |
 | [session.rs](../src/session.rs), [transport.rs](../src/transport.rs), [rpc.rs](../src/rpc.rs) | Session state, request admission, bounded output, dispatch and deadlines. |
@@ -96,7 +96,7 @@ checks do not turn replacement into an in-place edit or preserve hard-link relat
 | Process jobs and captured output | Memory in the running Agent. Output is bounded; Agent restart does not recover jobs or captured output. |
 | Search tasks | Memory with concurrency, traversal, result-size, and expiration limits. Cancellation retains the concurrency slot until worker cleanup completes. |
 | Local audit | Redacted JSONL files on disk, retaining at most 1,000 records per device across restarts, subject to byte and rotation limits. |
-| Executable | One binary replaced by `rdh update` after validation; binding state remains separate. |
+| Executable | `rdh update` replaces the stopped standalone executable. [Online updates](maintenance.md#online-updates) select a worker image under the installed launcher. |
 
 An ordinary network disconnect retains managed processes and bounded output for up to five minutes. Successful reconnection cancels the offline cleanup timer. Authorization rejection, prolonged disconnection, or explicit shutdown stops managed work. Shutdown stops accepting requests and closes processes, searches, audit handles, and profile ownership; an unresolved cleanup can leave an operation's outcome unknown.
 
@@ -121,4 +121,4 @@ wire contract and policy; OS modules own filesystem handles, process cleanup,
 startup registration and private storage. Platform support is enabled by default
 in a normal build. The `experimental-*` Cargo features select platform backends in reduced builds.
 
-The updater requires the Agent to be stopped and holds the binding lock while replacing the executable. The installer writes the single binary to a stable command path. Binding credentials, policy, roots and startup registration are independent of the executable replacement.
+The standalone `rdh update` command requires the Agent to be stopped and holds the binding lock while replacing the executable. The installer writes the single binary to a stable command path. Binding credentials, policy, roots and startup registration are independent of the executable replacement.

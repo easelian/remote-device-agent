@@ -1,19 +1,10 @@
 # 面向 AI 的浏览器接口
 
-这份文档说明 AI 操作浏览器时使用的三个操作：`browser_do`、`browser_read` 和 `browser_see`。它们取代原来的十四个 `browser_*` 操作，目标是让 AI 用更少的调用、读更少的字节完成同样的任务，并且不会操作到错误的元素。
+`browser_do` 执行步骤，`browser_read` 读取页面和诊断，`browser_see` 截图，`browser_files` 列出下载和上传批准。启用条件见[浏览器指南](browser-zhCN.md)。工具参数以 Server 仓库的 `contracts/mcp/v1/tools-list.json` 为准。
 
-文档先给出接口，再说明目前已实现的范围和测量结果。
+同一次调用可按顺序打开页面、填写和提交。目标不唯一时，Agent 返回候选并停止。输入成功只表明浏览器处理了该步骤。确认付款、保存或提交结果时，还需核对目标记录或站点回执。
 
-## 设计取舍
-
-- **一次调用完成一件事。** 打开页面、填三个字段、提交，是一次 `browser_do`，不是五次往返。
-- **按名字定位。** 步骤可以直接写“`Order C1` 那一行的 `Approve`”，不需要先读页面取引用。
-- **不替调用方猜。** 描述对应多个元素时返回候选，一个都不点。
-- **每一步都说明后果。** 回复里写出这一步改变了页面的哪一部分，不需要再读一次来确认。
-- **回复是文本。** 一行一个元素，没有 JSON 外壳，也不重复请求里已有的内容。
-- **调用里没有会话状态。** 只有一个会话时不用写会话，任何调用都不带 `control_epoch`。
-
-站点策略、沙箱、人工接管和文件批准仍在下层生效，这三个操作只是它们之上的入口。
+以下示例只列出设备侧参数。通过 MCP 调用四个工具时均需指定 `device_id`。`browser_do` 还接受 `operation_id`。
 
 ## `browser_do`：执行一串步骤
 
@@ -146,11 +137,11 @@
 not run: 3–4
 ```
 
-结果不确定的步骤会注明“可能已生效，也可能没有”，这时应先读页面再决定下一步。会话不会因此停住。
+某一步的结果为 `unknown` 时，输入可能已经生效。先核对操作回执和页面状态。Agent 仅在控制权与输入状态允许时尝试恢复会话。用户接管、对话框未关闭或仍有待处理输入时可能保持暂停。
 
-密码等敏感输入框不能由 `fill` 填写，这一步以 `browser_sensitive_input` 失败，文本不会发到页面。这时用 `{"pause": true}` 把浏览器交给用户输入，Server 会在回复末尾给出用户接手的链接。
+`fill` 遇到密码等敏感输入框时返回 `browser_sensitive_input`，不会发送文本。用 `{"pause": true}` 请求用户接管。Core 配置接管地址时会在回复末尾附上链接。
 
-除 `text` 外，结果还有三个供程序使用的字段：`session_id`、`steps_done`，以及失败时的 `failed`（步骤序号、错误码、是否已发出）。步骤失败时调用本身仍然成功返回，失败写在 `text` 和 `failed` 里；只有参数不合法或指定的会话不存在时，调用才按失败返回。
+Agent 在内部结果中提供 `text`、`steps_done`、会话标识和失败详情。Core 向 MCP 客户端返回页面操作文本。步骤失败时检查文本中的 `✗` 和未执行步骤。使用原操作 ID 恢复时，Core 返回结构化回执，里面没有页面正文。
 
 ### 浏览器对话框
 
@@ -240,7 +231,7 @@ not run: 3–3
 
 | 参数 | 含义 |
 |---|---|
-| `what` | `page`（默认）、`tabs`、`sessions`、`console`、`network`、`styles` 或 `performance` |
+| `what` | `page`（默认）、`tabs`、`sessions`、`profiles`、`console`、`network`、`styles` 或 `performance` |
 | `find` | 只读包含这段文字的部分 |
 | `filter` | 读页面时：`interactive` 只列可操作的控件，`viewport` 只列视口内的内容，`text` 与 `find` 同用，除控件外还列出包含这段文字的最小元素并给出引用，`changes` 只返回相对该标签页上一次完整读取增删的行（保留新元素的引用，未变化时返回 `(unchanged since last read)`）。读控制台时：`errors`。读网络时：`failed` |
 | `more` | 上一次回复末尾 `more:` 后面的值，接着读下一页 |
@@ -321,24 +312,15 @@ long tasks: 2 totalling 380ms, the longest 210ms after 1.2s
 
 可选参数有 `session` 和 `tab`。返回当前标签页或 `tab` 指定的标签页的截图，用于画布和只能靠视觉判断的内容。
 
-## 已实现的范围
+## `browser_files` 与文件授权
 
-这三个操作在 Agent 中实现，并已加入设备策略可以允许的操作列表。Server 的 `tools/list` 向 MCP 客户端提供这三个工具和 `browser_files`；Server 一侧的行为见 Server 仓库的 `contracts/browser/front-zhCN.md`。Agent 从连接上只接受这三个操作、`browser_files`，以及登录用户页面使用的 `browser_human`（人工接管、文件读取和文件批准）。被取代的旧操作已经从 Agent 删除：按旧名称调用得到“未知操作”，本地策略的 `allowed_operations` 列出旧名称时策略文件无法加载。以下部分还没有完成：
+`browser_files` 列出可用下载和一次性上传批准。登录用户在文件页面读取或删除文件、取消下载。`upload` 步骤的 `grant` 参数填写用户批准的 `file_grant_id`，选择文件时站点就可能收到内容。详见[文件传输](browser-zhCN.md#保留登录与传输文件)。
 
-| 尚未完成 | 现状 |
-|---|---|
-| 诊断的缺口 | 没有交互延迟（INP）；诊断日志只跟随当前标签页，不保留请求体，也不保留成功请求的响应体。Firefox 会话没有诊断日志与 CSS 规则来源 |
-| 文件列表 | 仍通过 `browser_files`，它保留在工具列表中 |
-| 可用的平台 | 会话运行时只在带 `experimental-browser-bidi` 构建的 Linux x86_64 Agent 中编译。策略启用 `browser.enabled` 后三个操作即可用；`capability_v2` 默认开启，只有策略把它设为 `false` 时才关闭。其他平台和构建的 Agent 报告 `reason: "platform_or_build_unsupported"`，不通告任何浏览器操作，Server 以 `browser_unavailable` 拒绝。这些平台的进程监督和私有存储代码仍然编译，但没有调用方 |
-| 删除文件和取消下载 | 没有对应的步骤，只能由用户在文件页面上操作 |
-| 下载进行中的读取 | 点击触发下载后，默认的 `read: "changes"` 会等到下载结束。下载较慢时给这次调用加上 `read: "none"` |
-| 拒绝内网的站点策略 | 策略中 `private_networks` 为 `deny` 时，Agent 不提供浏览器会话（`reason: "browser_policy_unsupported"`）。这种策略要求核对浏览器实际连上的地址，这项核对原先只有已删除的 v1 运行时实现 |
+## 设备策略与回执
 
-实现位于 [front.rs](../src/browser/runtime/v2/front.rs)。每个步骤转换为 [v2.rs](../src/browser/runtime/v2.rs) 中的会话操作执行。这些会话操作沿用旧操作的名称（`browser_observe`、`browser_act`、`browser_wait` 等），但只在 Agent 内部按名称调用，不能从连接上到达。站点策略、人工接管和文件批准在会话操作及其下层生效。`browser_do` 需要回执，`browser_read` 和 `browser_see` 不需要。
+本地 `allowed_operations` 需要列出所用的工具名。`browser_do` 要求同时允许 `browser_read`。人工接管与文件批准使用内部的 `browser_human`。站点策略和控制权检查适用于每次调用。
 
-设备策略用 `allowed_operations` 限制操作时，允许 `browser_do` 必须同时允许 `browser_read`：步骤按页面内容定位，回复里也带页面内容，所以不允许读取的策略同样不允许操作。`browser_see` 只需要它自己。
-
-`upload` 步骤只做了参数检查，还没有在真实浏览器上验证。
+`browser_do` 使用操作回执。提交有外部影响的步骤前可用 `prepare_operation` 预留编号。响应丢失后用 `get_operation_status` 查询原编号，避免重复提交。
 
 ### 经代理上网的设备
 
@@ -355,118 +337,3 @@ long tasks: 2 totalling 380ms, the longest 210ms after 1.2s
 - 设置了代理时，本机解析不到的域名交给代理解析，不再报“域名解析不到地址”。本机能解析的域名仍然按解析出的地址检查。`bypass` 里的主机不交给代理，解析不到就报错。
 - 代理连不上时，`open` 的失败原因是 `net::ERR_PROXY_CONNECTION_FAILED`。
 - 目前只对 Chromium 生效。
-
-浏览器启动时自己发出的几类请求（校对时间、取安全浏览密钥、预连接搜索引擎、查询搜索功能是否可用）已经用启动参数关闭。品牌版 Chrome 启动时还会向 `accounts.google.com` 查询一次已登录的账号，目前没有找到能关闭它的开关。
-
-## 测量
-
-[场景测试](../tests/browser_scenarios.rs)中的 `front_pool` 在 24 个场景页面上各执行一个任务，每个任务是一次 `browser_do` 调用，再加一次关闭会话的调用。断言有三项：所有步骤都执行了，站点收到的写入与任务要求一致，回复中包含结果文字。第 25 个任务 `confirm` 用五次调用检查浏览器对话框的处理。同一文件中的 `front_diagnostics` 在一个会出错的页面上检查诊断日志和第二个会话。
-
-```bash
-RDH_BROWSER_EXECUTABLE=/opt/google/chrome/chrome cargo test --features experimental-browser-bidi --test browser_scenarios front_pool -- --ignored --nocapture
-```
-
-设置 `RDH_SCENARIO_ONLY=pager,wizard` 只运行列出的场景，设置 `RDH_SCENARIO_DUMP` 把每个任务的回复写入文件。
-
-2026-11-22 在调试构建下的结果如下。旧操作一行来自当时的 `scenario_pool` 测试，它用旧操作走同样 24 个场景，并额外检查过期引用，所以调用次数高于完成任务所需的最少次数。旧操作删除后，这个测试已一并删除，这一行不能再复现。
-
-| | 调用次数 | 回复字节 |
-|---|---|---|
-| 旧操作（已删除的 `scenario_pool`） | 124 | 57,172 |
-| 新接口（`front_pool`） | 48 | 10,304 |
-
-### 与 agent-browser 的对比
-
-2026-11-23 在同一台机器、同一个 Chrome 上，用 agent-browser 0.44.0 完成 `front_pool` 的同样 24 个任务。[对比脚本](../tests/fixtures/browser-scenarios/compare_agent_browser.py)按熟悉该工具的 AI 的做法调用它：先取一次 `snapshot -i`，把这次快照里能定位的步骤放进一个 `batch`，页面变了再取快照，最后取一次快照查看结果。本项目用发布构建。两边轮流各运行三次，各取合计耗时居中的一次。
-
-| | agent-browser | 本项目 |
-|---|---|---|
-| 完成的任务 | 24 / 24 | 24 / 24 |
-| 调用次数 | 123 | 24 |
-| 回复字节 | 688,330 | 10,362 |
-| 回复字节（不含 1500 行的 `big`） | 42,071 | 10,177 |
-| 工具耗时合计 | 17.5 秒 | 11.6 秒 |
-| 单个任务耗时中位数 | 344 毫秒 | 316 毫秒 |
-
-两列是 2026-11-24 把 agent-browser 从 0.43.0 更新到 0.44.0 之后一起重测的数字。三次运行中，agent-browser 的合计耗时在 17.5 到 18.1 秒之间，本项目都是 11.6 秒。0.43.0 在同一天测得的数字与此相同，新版本没有改变这 24 个任务的结果。当天上午本项目是 11.6 秒：之后加上的“等页面上的移动停下来再读变化”让每一步多一次查询，24 个任务合计多约 0.1 秒。当天的修改之前本项目是 14.9 秒、中位数 466 毫秒。本项目的回复字节在各次运行之间相差几十字节，取决于页面的变化落在哪一步。同一台机器在不同时刻测出的耗时会相差 0.3 秒左右：当天上午的提交上午测得 14.5 秒，晚上重测是 14.8 秒。所以比较两个版本或两个工具时，要把它们放在一起轮流运行，不能拿相隔几小时的数字相减。
-
-读这张表要注意三点：
-
-- **耗时只算工具本身。** AI 每次调用还要付出一次模型往返，通常以秒计，所以实际完成任务的时间主要取决于调用次数。
-- **agent-browser 的合计耗时里有 5 秒是脚本造成的**：`xframe` 任务里对跨站点 iframe 中的文字执行 `wait --text` 会等到超时。去掉这个任务，合计是 12.1 秒对 11.3 秒。
-- **本项目每个任务都新开一个会话**，会话的第一步要启动浏览器，约 0.15 秒；Agent 进程启动后的第一个会话约 0.8 秒，表中 `recycle` 的 1.0 秒就是这种情况。
-
-### 真实站点上的对比
-
-2026-11-24 用两个工具各做一遍 12 个真实站点上的任务，站点是 Bootstrap 文档、MUI 文档、TodoMVC、the-internet、维基百科、DataTables、一个演示网店和 books.toscrape。任务和两边的做法在[对比脚本](../tests/fixtures/browser-scenarios/compare_real_sites.py)里：agent-browser 每一步先取 `snapshot -i`，按名称（不区分大小写）找到引用再操作，同名元素取第一个，最后取一次快照看结果；本项目把一个任务的步骤放进一次 `browser_do`，同名元素被判为歧义时，再调用一次并写上 `nth`。
-
-| | agent-browser | 本项目 |
-|---|---|---|
-| 完成的任务 | 11 或 12 / 12 | 12 / 12 |
-| 调用次数 | 73 到 78 | 17 |
-| 回复字节 | 356,662 到 387,493 | 35,040 到 48,921 |
-
-- 表里是同一天多次运行的范围。agent-browser 有时完成全部 12 个，有时没完成网店结账：脚本点了“加入购物车”后取快照、再点“购物车”，请求还没返回时购物车页是空的。本项目在点击之后等请求的应答，除一次因时间预算超时外都完成，那次的原因已经修掉，见下一节表里“统计请求”一行。
-- 本项目字节数的上限来自 MUI 对话框页那一次加载超过 8 秒，回复因此附上了整页内容。
-- 此前的版本里 agent-browser 另有两个任务记为没完成，那是对比脚本的问题，不是工具的问题，已经改掉：
-  - MUI 的按钮在它的快照里是大写的 “OPEN SIMPLE DIALOG”（页面用样式把文字转成了大写），脚本原来按大小写精确匹配。现在不区分大小写。
-  - 网店里同意条款的勾选框在它的快照里没有名称，只有提示 `name:termsofservice`。脚本现在对这一个控件按提示去找，这是读快照的 AI 会做的事。
-- 本项目有 5 个任务多用了一次调用，都是因为页面上有同名元素：Bootstrap 的折叠面板、MUI 的下拉框和自动完成、the-internet 的两个 Delete 按钮、网店里三本书各自的“加入购物车”。
-- 本项目的字节里有 22,300 是维基百科和图书站两个任务最后附上的整页内容。
-- 耗时没有列出：两边都由站点的响应时间决定，每个任务 3 到 10 秒，差别在运行间的波动之内。
-- 这组数字依赖外部站点，站点改版后会变。可离线重复的是下一节的用例。
-
-### 真实站点上遇到的问题与离线用例
-
-在真实站点上遇到的问题都按页面结构重建成本机提供的测试页面，由 `tests/browser_scenarios.rs` 里的 `front_real` 和 `front_plain` 断言，不需要网络：
-
-```bash
-RDH_BROWSER_EXECUTABLE=/opt/google/chrome/chrome cargo test --locked --features experimental-browser-bidi --test browser_scenarios front_real -- --ignored
-```
-
-| 问题 | 遇到的站点 | 测试页面 | 断言 |
-|---|---|---|---|
-| 打开对话框后，回复是整页导航，对话框被截掉 | Bootstrap、MUI | `real-dialog.html`、`layer.html` | 回复含对话框的按钮，不含导航链接 |
-| 对话框在遮罩淡入之后才出现，读变化时还没有它 | Bootstrap | `real-dialog.html` | 打开对话框的那一步就列出其中的按钮 |
-| 抽屉滑入途中被读成在视口之外 | MUI | `real-dialog.html` | 抽屉里的按钮不带 `offscreen` |
-| `body` 的类被样式规则用来显示菜单时，菜单仍要列出 | 移动端导航的常见写法 | `layer.html` | 回复含菜单里的链接 |
-| 正文区域带 `tabindex=-1`，里面的文字全被当成它的名称 | MUI | `real-docs.html` | 整页内容里有正文的文字 |
-| 一句话被脚本拆成几个文本节点，按文字查找找不到 | MUI（React） | `real-docs.html` | `find` 整句能找到，变化里也是整句 |
-| 几万个代码高亮节点之后的控件，按角色找不到 | MUI | `real-docs.html` | 按 `role` 加 `nth` 点到下拉框 |
-| 同名控件的候选完全相同，无法选择 | Bootstrap、MUI | `real-docs.html`、`layer.html` | 候选注明序号和所在标题 |
-| 标题本身就是那个按钮时，标题取成了它自己 | Bootstrap 折叠面板 | `real-docs.html` | 取前一个标题 |
-| 候选列表后面附了整页内容 | Bootstrap、MUI | `real-docs.html` | 回复不含 `--- page` |
-| 点 `Close` 点到了一段含 “closed” 的说明 | the-internet | `real-docs.html` | 报 `browser_target_not_found` |
-| 点击后跳到的文档还没到达，被读成空页面 | 维基百科 | `real-docs.html` 加 `/drip/` | 回复里有新页面的内容 |
-| 等不到的文字有时报成截止错误 | the-internet | `real-docs.html` | 报 `browser_condition_timeout` |
-| `nth` 按搜索的每一页分别计数，靠后的序号找不到 | 本机的 `big` 页面 | `big.html` | 按 `role` 加 `nth` 点到第 990 个按钮 |
-| 输入框被裁掉、藏在滑块里的滑条，`fill` 报不可操作 | MUI | `real-docs.html` | `fill` 之后页面显示新的值 |
-| 树的条目被当成一个名称包含全部子项的可点击元素，且没有引用 | w3.org 的 ARIA 示例 | `real-widgets.html` | 条目的角色是 `treeitem`，名称只有自己的文字，点击后展开 |
-| 被禁用的翻页链接报成“找不到” | datatables.net | `real-widgets.html` | 报 `browser_not_actionable`，并写明它被禁用 |
-| 单选框都自称 “Radio button”，真正的标签写在旁边，按标签找不到 | formy-project.herokuapp.com | `real-widgets.html` | 按旁边的文字勾选到对应的单选框 |
-| 只靠鼠标事件拖动的元素不能作为 `drag` 的两端 | jqueryui.com | `real-widgets.html` | `drag` 之后页面显示 “Dropped!” |
-| 整个表单放在一个列表项里，里面的字段拿不到引用，无法操作 | demowebshop.tricentis.com 的结账页 | `real-widgets.html` | 按名称填写列表项里的字段成功，300 个选项的下拉框有引用 |
-| 点击触发的请求还没返回就执行了下一步，加入购物车后看到的购物车是空的 | demowebshop.tricentis.com | `real-widgets.html` 加 `/slow/` | 点击那一步的变化里有请求返回后才写上的文字 |
-| 第一个匹配项太大、放不进一次读取时，整次查找返回空 | demowebshop.tricentis.com、MUI | `real-widgets.html` | 同上一行的填写：查找越过表单所在的大列表项 |
-| 面板被隐藏而不是被移除时，报成没有可见变化 | jqueryui.com 的对话框 | `real-widgets.html` | 报有内容被移除 |
-| 输入框被隐藏、由标签画成按钮的单选框不能勾选 | jqueryui.com 的 checkboxradio | `real-widgets.html` | `check` 之后页面显示 “City: rome” |
-| 页面一直加载不完，打开它的调用超过期限后失败，会话也没了 | ant.design、mui.com | `real-slowload.html` 加 `/slow/` | 打开在 8 秒后返回，回复注明没加载完并附上页面，会话可以继续用 |
-| `select` 在组件库自己搭的下拉上失败 | MUI、Angular Material | `real-widgets.html` | 按选项名称选中；选项不存在时报 `browser_value_rejected` 并写明缺哪个选项 |
-| 由另一个元素命名（`aria-labelledby`）的控件，在长页面上拿不到引用 | radix-ui.com 的 Select | `real-docs.html` | 排在 3 万个元素之后的选项按名称点到 |
-| 按下鼠标就打开、盖在按钮上、抬起鼠标才选中的下拉 | radix-ui.com 的 Select | `real-widgets.html` | `select` 按选项名称选中 |
-| 只渲染可见行的列表，滚动框没有名称也没有角色，无法滚动 | material.angular.dev 的虚拟滚动、react-virtualized | `real-virtual.html` | 对列表里的一行执行 `scroll`，列表滚到第 400 行 |
-| 用普通 `div` 做行的列表里，每行的同名按钮无法用 `in` 区分 | 同上 | `real-virtual.html` | 按行里的文字点到第 402 行的按钮 |
-| 点击同时向别的站点发了统计请求，请求被代理拦住，每一步白等 2 秒 | the-internet（Optimizely） | `real-widgets.html` 加 `/slow/` | 向另一个站点发 3 秒才返回的请求时，这一步在 1.5 秒内返回 |
-| 长页面上找一行要读三遍，每遍都很慢 | 本机的 `big` 任务 | `big.html` | `front_pool` 的 `big` 任务（只验结果，不验耗时） |
-
-“等不到的文字”和“读三遍”两项是条件竞争和耗时，离线用例只能确认行为正确，不能保证每次都重现原来的失败。
-
-一次点击、填写或选择的 60 毫秒里有两段等待。操作之前隔 20 毫秒取两次元素的位置，位置不变才操作。操作之后等 20 毫秒再读页面的变化；页面在这 20 毫秒里又变了，就再等 20 毫秒。
-
-在长页面上按名称找一个元素，页面脚本每次最多看 5000 个节点，没找到就接着往下看。`big` 任务的页面有 2000 行、约 16000 个节点，第 1500 行要到第三次才看到，整个任务约 490 毫秒；加快查找之前是约 670 毫秒。
-
-页面脚本每次调用都整段发给浏览器重新解析，所以它的大小直接影响每一步的耗时：一个任务有五十多次这样的调用。构建时由 `build.rs` 去掉脚本里的整行注释、空行和缩进（约 8.2 万字节减到 6.2 万），源文件不变。带注释时，脚本从 8.1 万字节涨到 8.2 万字节，每次调用就从 1.17 毫秒变成 1.43 毫秒。
-
-各类调用在发布构建下的耗时：打开会话约 150 毫秒，在已有会话里打开地址约 10 毫秒，读页面约 8 毫秒，点击并返回页面变化约 60 毫秒，截图约 60 毫秒。
-
-会话打开原来要约 0.8 秒，其中 0.6 秒是 Chromium 在新的主目录里重建字体缓存。现在 Agent 把本进程第一个浏览器生成的字体缓存保存在内存里，写入之后每个会话的主目录，见 [process.rs](../src/browser/process.rs) 中的 `fonts` 模块。

@@ -1,5 +1,4 @@
-//! Browser sessions as a peer reaches them: three operations for the AI, the
-//! list of files, and the page of a signed-in person who takes over.
+//! Route page operations, browser file listings and authenticated human control.
 use super::{
     Failure, Principal, Result, Settings, Shell, address,
     control::Control,
