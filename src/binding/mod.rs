@@ -187,6 +187,24 @@ pub(crate) fn acquire(paths: &[PathBuf]) -> Result<ProfileLocks> {
     }
 }
 
+// A crashed launcher releases its lock before the worker observes parent death.
+// Only the new launcher waits. A real second launcher still reports the owner.
+pub(crate) async fn await_worker_exit(config: &Path) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    while let Some((pid, started)) = local::instance_process(config)? {
+        if !crate::process_identity::running(pid, &started)? {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Error::message(
+                "Previous Agent worker still running; retry startup",
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
 pub(crate) fn report_existing(config: &Path) -> Result<bool> {
     local::report_existing(config)
 }
