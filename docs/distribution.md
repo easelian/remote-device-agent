@@ -112,7 +112,7 @@ checksums and licenses. It includes raw binaries, archives, bootstrap scripts,
 nine npm tarballs and `SHA256SUMS`. Additional generated metadata is not the source
 used by `rdh update`.
 
-Install the stable npm release with `npm install -g @easelian/remote-device-agent`.
+Install the default npm release (the `latest` tag) with `npm install -g @easelian/remote-device-agent`.
 Use `npm install -g @easelian/remote-device-agent@next` for prereleases. The main
 package contains a Node launcher. npm installs the optional native build for
 the current operating system and CPU, with separate glibc and musl builds on
@@ -134,6 +134,13 @@ all nine tarballs against the release checksums and GitHub attestations. It
 publishes the eight platform versions first and verifies their registry
 integrities before publishing the launcher to `latest` or `next`. A retry
 reuses published versions with matching integrity.
+
+After publication, a read-only job installs both the unqualified package and
+`@next` into temporary directories and runs `rdh --version` for each. A stable
+release must match the default install. A prerelease must match `@next`.
+Publishing a prerelease does not move `latest`. After promoting a prerelease
+to both channels, run `bash packaging/npm/verify-install.sh both VERSION` on
+Linux or macOS, replacing `VERSION` with the version without the leading `v`.
 
 All nine versions share the npm package name `@easelian/remote-device-agent`.
 Platform versions add a suffix such as `-linux-x64-gnu`; the launcher pins
