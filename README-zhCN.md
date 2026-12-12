@@ -71,7 +71,7 @@ rdh
 rdh update
 ```
 
-更新器选择 GitHub 上最新发布的 Release，包括预发布版，验证候选程序后替换可执行文件。绑定和启动设置保持不变。更新成功后运行 `rdh` 重新连接。npm 安装的 Agent 停止后，用 `npm install -g @easelian/remote-device-agent` 升级。可以用 `rdh doctor` 核对当前命令、自启动路径，并查看 `PATH` 和已知安装目录里的其他入口。失败处理见[维护说明](docs/maintenance.md#update-the-agent)。
+更新器选择 GitHub 上最新发布的 Release，包括预发布版，验证候选程序后替换可执行文件。绑定和启动设置保持不变。更新成功后运行 `rdh` 重新连接。通过 npm 安装时，先用 `rdh --version` 和 `npm view @easelian/remote-device-agent dist-tags` 比较当前版本和发布版本。确认所选渠道有更新后，停止 Agent。默认渠道（`latest`）执行 `npm install -g @easelian/remote-device-agent`，预发布渠道（`next`）执行 `npm install -g @easelian/remote-device-agent@next`。升级后重新启动 `rdh`。可以用 `rdh doctor` 核对当前命令、自启动路径，并查看 `PATH` 和已知安装目录里的其他入口。失败处理见[维护说明](docs/maintenance.md#update-the-agent)。
 
 ## 接入 AI 客户端
 

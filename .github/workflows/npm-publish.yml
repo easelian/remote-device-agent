@@ -66,3 +66,26 @@ jobs:
         env:
           NPM_CONFIG_LOGLEVEL: verbose
         run: node packaging/npm/publish.cjs publish "$RDH_VERSION" "$RUNNER_TEMP/rdh-npm"
+
+  verify-install:
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Check the default npm install and the prerelease channel
+        env:
+          RDH_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          version=${RDH_TAG#v}
+          channel=latest
+          if [[ $version == *-* ]]; then channel=next; fi
+          bash packaging/npm/verify-install.sh "$channel" "$version"
