@@ -3,14 +3,14 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::{sync::watch, time::Instant};
 use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
 
 use crate::config::DeviceConfig;
 use crate::error::{Error, Result};
-use crate::network::{AssignmentError, Network, WebSocketError};
+use crate::network::{AssignmentError, Network, WebSocket, WebSocketError};
 use crate::rpc::Runtime;
 use crate::{random, transport};
 
@@ -33,8 +33,8 @@ enum End {
     Authorization(String),
 }
 
-const RECOVERY_BUDGET: Duration = Duration::from_secs(10);
-const FAST_ACTIVATION_BUDGET: Duration = Duration::from_secs(2);
+const RECOVERY_BUDGET: Duration = Duration::from_secs(12);
+const FAST_ACTIVATION_BUDGET: Duration = Duration::from_secs(3);
 
 fn bounded_activation_deadline(
     original: Instant,
@@ -114,6 +114,9 @@ impl SessionState {
     }
 
     fn report(&self, event: &str, extra: Value) {
+        if !crate::cli::verbose() {
+            return;
+        }
         eprintln!(
             "Connection lifecycle: {}",
             json!({
@@ -122,6 +125,117 @@ impl SessionState {
             })
         );
     }
+}
+
+fn publish_ready(state: &SessionState, config: &DeviceConfig, runtime: &Runtime, clustered: bool) {
+    if let Some(running) = &state.running
+        && let Err(error) = running.status(json!({
+            "state":"active","device_id":config.device_id,
+            "version":env!("CARGO_PKG_VERSION"),"instance_id":runtime.receipts.instance_id,
+            "connection":runtime.last_cluster_identity()
+        }))
+    {
+        eprintln!("Could not publish local Agent readiness: {error}");
+    }
+    if clustered {
+        let _ = crate::online_update::report("active");
+    }
+}
+
+type Transport = (
+    futures_util::stream::SplitStream<WebSocket>,
+    transport::Sender,
+    watch::Receiver<bool>,
+    tokio::task::JoinHandle<std::result::Result<(), ()>>,
+);
+
+fn start_transport(socket: WebSocket) -> Transport {
+    let (mut sink, stream) = socket.split();
+    let (sender, mut rx, send_failed) = transport::channel();
+    let writer = tokio::spawn(async move {
+        while let Some(frame) = rx.recv().await {
+            if tokio::time::timeout(Duration::from_secs(5), frame.write_to(&mut sink))
+                .await
+                .map_err(|_| ())?
+                .is_err()
+            {
+                return Err(());
+            }
+        }
+        Ok::<(), ()>(())
+    });
+    (stream, sender, send_failed, writer)
+}
+
+type Candidate = (WebSocket, crate::cluster::Identity);
+
+async fn candidate(
+    network: &Network,
+    config: &DeviceConfig,
+    source: crate::cluster::Identity,
+    offer: Value,
+    info: Value,
+    feedback: &mut Option<String>,
+) -> Option<Candidate> {
+    let discovery = config.discovery_url.as_deref()?;
+    let attempt = random::hex_token::<16>().ok()?;
+    // Never send previous_connection here: it authorizes Gate to retire a detached socket.
+    let previous_failure = feedback.take();
+    let request = crate::cluster::AssignmentRequest {
+        device_id: &config.device_id,
+        instance_id: &source.instance_id,
+        attempt_id: &attempt,
+        failed_assignment_id: previous_failure.as_deref(),
+        previous_connection: None,
+    };
+    let assignment = network
+        .assign(discovery, &config.token, &request)
+        .await
+        .ok()?;
+    if assignment.node_id == source.node_id {
+        return None;
+    }
+    // Avoid getting stuck on an unreachable target. A busy or cancelled
+    // transfer after handoff_ready is not an endpoint failure.
+    *feedback = Some(assignment.assignment_id.clone());
+    let target = assignment.target(discovery).ok()?;
+    let mut socket = network
+        .websocket_at(
+            &target,
+            assignment.connect_ip,
+            &config.device_id,
+            &assignment.access_ticket,
+        )
+        .await
+        .ok()?;
+    let hello = json!({"type":"handoff_hello","version":1,"offer":offer,"info":info,
+        "cluster":{"version":1,"assignment_id":assignment.assignment_id,"node_id":assignment.node_id,"boot_id":assignment.boot_id}});
+    socket
+        .send(Message::Text(hello.to_string().into()))
+        .await
+        .ok()?;
+    let Message::Text(frame) = socket.next().await?.ok()? else {
+        return None;
+    };
+    let ready: Value = serde_json::from_str(&frame).ok()?;
+    let next: crate::cluster::Identity = serde_json::from_value(ready["cluster"].clone()).ok()?;
+    if ready["type"] != "handoff_ready"
+        || !assignment.matches(&next, &config.device_id, &source.instance_id)
+        || next.generation != source.generation.checked_add(1)?
+    {
+        return None;
+    }
+    *feedback = None;
+    let ack = json!({"type":"handoff_ack","cluster":next});
+    socket
+        .send(Message::Text(ack.to_string().into()))
+        .await
+        .ok()?;
+    let Message::Text(frame) = socket.next().await?.ok()? else {
+        return None;
+    };
+    let active: Value = serde_json::from_str(&frame).ok()?;
+    (active == json!({"type":"active","cluster":next})).then_some((socket, next))
 }
 
 async fn session(
@@ -149,7 +263,7 @@ async fn session(
         let deadline = state
             .fast_deadline()
             .map_or(Instant::now() + Duration::from_secs(20), |deadline| {
-                deadline.min(Instant::now() + Duration::from_secs(2))
+                deadline.min(Instant::now() + Duration::from_secs(3))
             });
         let assigned = tokio::select! {
             value=tokio::time::timeout_at(deadline, network.assign(discovery,&config.token,&request))=>value.unwrap_or(Err(AssignmentError::Unavailable("Cluster discovery timed out"))),
@@ -199,12 +313,10 @@ async fn session(
             assignment.access_ticket.as_str()
         });
     state.core_attempted = true;
-    let core_deadline = state.fast_deadline().map(|deadline| {
+    let recovery_deadline = state.fast_deadline();
+    let connect_deadline = recovery_deadline.map(|deadline| {
         state.fast_core_attempts = state.fast_core_attempts.saturating_add(1);
-        // The original Core gets one short attempt. Reserve the rest of the
-        // same recovery budget for rediscovery and the successor's full handshake.
-        let seconds = if state.fast_core_attempts == 1 { 2 } else { 4 };
-        deadline.min(Instant::now() + Duration::from_secs(seconds))
+        deadline.min(Instant::now() + Duration::from_secs(3))
     });
     let connect = async {
         let connect = network.websocket_at(
@@ -213,7 +325,7 @@ async fn session(
             &config.device_id,
             credential,
         );
-        match core_deadline {
+        match connect_deadline {
             Some(deadline) => tokio::time::timeout_at(deadline, connect)
                 .await
                 .unwrap_or_else(|_| {
@@ -235,22 +347,14 @@ async fn session(
         },
         _ = interrupted(shutdown) => return End::Stop,
     };
-    let (mut sink, mut stream) = socket.split();
-    let (sender, mut rx, mut send_failed) = transport::channel();
-    let generation = runtime.next_generation();
+    let (mut stream, mut sender, mut send_failed, mut writer) = start_transport(socket);
+    let mut generation = runtime.next_generation();
     let active_ids = Arc::new(Mutex::new(HashSet::new()));
-    let mut writer = tokio::spawn(async move {
-        while let Some(frame) = rx.recv().await {
-            if tokio::time::timeout(Duration::from_secs(5), frame.write_to(&mut sink))
-                .await
-                .map_err(|_| ())?
-                .is_err()
-            {
-                return Err(());
-            }
-        }
-        Ok::<(), ()>(())
-    });
+    type Attempt<'a> = futures_util::future::BoxFuture<'a, (Option<Candidate>, Option<String>)>;
+    let mut pending: Option<Attempt<'_>> = None;
+    let mut failed_target = None;
+    let mut retry_at = Instant::now();
+    let mut source_closed = false;
     let information = runtime.info();
     if serde_json::to_vec(&information).map_or(true, |bytes| bytes.len() > 16 * 1024) {
         writer.abort();
@@ -267,6 +371,7 @@ async fn session(
             reason: "Gateway send failed".into(),
         };
     }
+    let core_deadline = recovery_deadline.map(|d| d.min(Instant::now() + Duration::from_secs(3)));
     let ready_deadline = tokio::time::sleep_until(
         core_deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(10)),
     );
@@ -293,7 +398,37 @@ async fn session(
     let outcome = loop {
         tokio::select! {
             _ = interrupted(shutdown) => break End::Stop,
-            _=update_tick.tick(),if ready && crate::online_update::managed()=>{
+            result=async{pending.as_mut().unwrap().await}, if pending.is_some()=>{
+                pending=None;
+                let (result,feedback)=result;
+                failed_target=feedback;
+                let Some((socket,id))=result else{
+                    state.report("handoff_failed",json!({"source_closed":source_closed}));
+                    if source_closed {break End::Retry{was_ready:true,reason:"Gateway disconnected".into()};}
+                    retry_at=Instant::now()+Duration::from_secs(2);
+                    continue;
+                };
+                let (new_stream,new_sender,new_failure,new_writer)=start_transport(socket);
+                let next=runtime.next_generation();
+                if !runtime.switch_cluster(generation,next,id.clone(),new_sender.clone()){
+                    new_writer.abort();
+                    break End::Retry{was_ready:true,reason:"Cluster rejected handoff".into()};
+                }
+                writer.abort();
+                (stream,sender,send_failed,writer)=(new_stream,new_sender,new_failure,new_writer);
+                generation=next;
+                accepted=Some(id.clone());
+                state.previous_connection=Some(id);
+                pending_receipts=runtime.receipts.pending().into();
+                source_closed=false;
+                alive=true;
+                idle_pongs_enabled=false;
+                fallback_armed=false;
+                heartbeat.reset();
+                publish_ready(state,config,runtime,true);
+                state.report("handoff_complete",json!({}));
+            }
+            _=update_tick.tick(),if ready && pending.is_none() && crate::online_update::managed()=>{
                 if crate::online_update::pause_requested().unwrap_or(false) && runtime.ready_for_update() &&
                     crate::online_update::report("drained").is_ok() {
                     // Serialize freezing admission with the WebSocket reader.
@@ -320,20 +455,20 @@ async fn session(
             _ = send_failed.changed() => break End::Retry { was_ready: ready, reason: "Gateway send budget exceeded".into() },
             replay = async {
                 runtime.resend_receipt(&sender, pending_receipts.front().expect("pending receipt")).await
-            }, if !pending_receipts.is_empty() => {
+            }, if !pending_receipts.is_empty() && !source_closed => {
                 if replay.is_err() {
                     break End::Retry { was_ready: ready, reason: "Gateway receipt replay failed".into() };
                 }
                 pending_receipts.pop_front();
             },
-            _ = idle_pong.tick(), if idle_pongs_enabled => sender.send_idle_pong(),
-            _ = &mut fallback_ping, if fallback_armed => {
+            _ = idle_pong.tick(), if idle_pongs_enabled && !source_closed => sender.send_idle_pong(),
+            _ = &mut fallback_ping, if fallback_armed && !source_closed => {
                 fallback_armed = false;
                 if sender.send(Message::Ping(Default::default())).is_err() {
                     break End::Retry { was_ready: true, reason: "Gateway send budget exceeded".into() };
                 }
             }
-            _ = heartbeat.tick(), if ready => {
+            _ = heartbeat.tick(), if ready && !source_closed => {
                 if !alive { break End::Retry { was_ready: true, reason: "Gateway heartbeat timed out".into() }; }
                 alive = false;
                 if idle_pongs_enabled {
@@ -345,7 +480,13 @@ async fn session(
                     break End::Retry { was_ready: true, reason: "Gateway send budget exceeded".into() };
                 }
             }
-            message = stream.next() => {
+            message = stream.next(), if !source_closed => {
+                // The old Core can observe the commit before the new active frame arrives.
+                if pending.is_some() && matches!(&message,None|Some(Err(_))|Some(Ok(Message::Close(None)))
+                    |Some(Ok(Message::Close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame{code:CloseCode::Away,..}))))){
+                    source_closed=true;
+                    continue;
+                }
                 let raw = match message {
                     Some(Ok(Message::Text(value))) => value.as_bytes().to_vec(),
                     Some(Ok(Message::Binary(value))) => value.to_vec(),
@@ -414,8 +555,7 @@ async fn session(
                             if !runtime.bind_cluster(generation,identity.clone(),sender.clone()) {
                                 break End::Retry{was_ready:false,reason:"Cluster control generation was rejected".into()};
                             }
-                            // Extend once for authenticated Core activation. Never shorten
-                            // the attempt's existing 4-second window or pass the absolute budget.
+                            // Each stage has its own allowance within the same recovery budget.
                             if let (Some(original), Some(absolute)) = (core_deadline, state.fast_deadline())
                                 && let Some(deadline) = bounded_activation_deadline(original, absolute, Instant::now())
                             {
@@ -432,15 +572,7 @@ async fn session(
                         break End::Fatal("Agent could not bind the ready connection".into());
                     }
                     }
-                    if let Some(running) = &state.running
-                        && let Err(error) = running.status(json!({
-                            "state":"active","device_id":config.device_id,
-                            "version":env!("CARGO_PKG_VERSION"),"instance_id":runtime.receipts.instance_id,
-                            "connection":runtime.last_cluster_identity()
-                        })) {
-                            eprintln!("Could not publish local Agent readiness: {error}");
-                        }
-                    if accepted.is_some(){let _=crate::online_update::report("active");}
+                    publish_ready(state,config,runtime,accepted.is_some());
                     ready = true;
                     pending_receipts = runtime.receipts.pending().into();
                     state.failed_assignment=None;
@@ -452,6 +584,21 @@ async fn session(
                     continue;
                 }
                 match value.get("type").and_then(Value::as_str) {
+                    Some("handoff")=>{
+                        let offer=&value["offer"];
+                        if let Some(source)=accepted.clone() && pending.is_none() && Instant::now()>=retry_at
+                            && offer["source"]==json!(source) && offer["drain_id"].as_str().is_some_and(crate::cluster::identifier) {
+                            let mut feedback=failed_target.take();
+                            let info=runtime.info();
+                            let offer=offer.clone();
+                            pending=Some(Box::pin(async move{
+                                let attempt=candidate(network,config,source,offer,info,&mut feedback);
+                                let result=tokio::time::timeout(RECOVERY_BUDGET,attempt).await.ok().flatten();
+                                (result,feedback)
+                            }));
+                            state.report("handoff_started",json!({}));
+                        }
+                    }
                     Some("heartbeat") => {
                         if idle_pongs_enabled {
                             alive = true;
