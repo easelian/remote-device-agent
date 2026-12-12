@@ -398,6 +398,39 @@ impl Runtime {
         true
     }
 
+    pub(crate) fn switch_cluster(
+        &self,
+        old_generation: u64,
+        generation: u64,
+        identity: crate::cluster::Identity,
+        sender: Sender,
+    ) -> bool {
+        let Ok(mut fence) = self.control_fence.lock() else {
+            return false;
+        };
+        let Ok(mut connection) = self.connection.lock() else {
+            return false;
+        };
+        if !connection
+            .as_ref()
+            .is_some_and(|old| old.online && old.generation == old_generation)
+            || !fence.accepts(&identity)
+            || identity.device_id != self.config.device_id
+            || identity.instance_id != self.receipts.instance_id
+        {
+            return false;
+        }
+        // The candidate already received active. No offline grace timer is needed.
+        *connection = Some(Connection {
+            generation,
+            sender,
+            online: true,
+        });
+        fence.highest = Some(identity.clone());
+        fence.current = Some((generation, identity));
+        true
+    }
+
     // The session has verified the active frame's identity. A stale session
     // cannot restore online work after its local generation was replaced.
     pub(crate) fn activate_cluster(&self, generation: u64) -> bool {
@@ -614,7 +647,7 @@ impl Runtime {
             "shell":self.config.shell, "file_limit_bytes":1024 * 1024,
             "process_output_limit_chars":256 * 1024,
             "shell_authority":"Agent OS user; file roots do not sandbox shell commands",
-            "capabilities":{"agent_update":if crate::online_update::managed(){json!({"protocol":1,"version":env!("CARGO_PKG_VERSION")})}else{Value::Null},"operation_receipts":{"version":1,"instance_id":self.receipts.instance_id,
+            "capabilities":{"handoff":1,"agent_update":if crate::online_update::managed(){json!({"protocol":1,"version":env!("CARGO_PKG_VERSION")})}else{Value::Null},"operation_receipts":{"version":1,"instance_id":self.receipts.instance_id,
                 "max_records":self.receipts.max_records,"ttl_seconds":self.receipts.ttl.as_secs(),"response_ack":1},
                 "request_budget":1,"chunk_encoding":1,"browser":browser,"process_tree_termination":Processes::TREE_TERMINATION,
                 "operations":operations},

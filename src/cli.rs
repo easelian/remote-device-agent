@@ -11,6 +11,11 @@ pub enum Action {
     Doctor,
 }
 
+pub fn verbose() -> bool {
+    std::env::var_os("RDH_VERBOSE").is_some_and(|v| v == "1")
+        || std::env::args_os().nth(1).is_some_and(|v| v == "--verbose")
+}
+
 pub fn parse(argv: &[String]) -> Result<Action> {
     match argv
         .iter()
@@ -18,7 +23,7 @@ pub fn parse(argv: &[String]) -> Result<Action> {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        [] => Ok(Action::Launch),
+        [] | ["--verbose"] => Ok(Action::Launch),
         ["unbind"] => Ok(Action::Unbind),
         ["update"] => Ok(Action::Update),
         ["doctor"] => Ok(Action::Doctor),
@@ -30,7 +35,7 @@ pub fn parse(argv: &[String]) -> Result<Action> {
 
 pub fn help() -> String {
     format!(
-        "Remote Device Agent {}\n\n  rdh          Start; open the browser and wait for approval when unbound\n  rdh unbind   Revoke access, disable automatic startup, and stop the Agent\n  rdh update   Update a native installation\n  rdh doctor   Show installation and automatic startup paths\n  rdh --help   Show this help\n  rdh --version  Show the version\n",
+        "Remote Device Agent {}\n\n  rdh          Start; open the browser and wait for approval when unbound\n  rdh --verbose  Start with connection diagnostics\n  rdh unbind   Revoke access, disable automatic startup, and stop the Agent\n  rdh update   Update a native installation\n  rdh doctor   Show installation and automatic startup paths\n  rdh --help   Show this help\n  rdh --version  Show the version\n",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -45,6 +50,7 @@ mod tests {
     fn only_the_small_public_interface_is_accepted() {
         for (argv, expected) in [
             (vec![], Action::Launch),
+            (vec!["--verbose"], Action::Launch),
             (vec!["unbind"], Action::Unbind),
             (vec!["update"], Action::Update),
             (vec!["doctor"], Action::Doctor),
