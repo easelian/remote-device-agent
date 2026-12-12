@@ -112,8 +112,11 @@ rdh update
 The updater selects the newest published GitHub release, including prereleases,
 and verifies the candidate before replacing the executable. Binding and startup
 settings are preserved. Run `rdh` after a successful update to reconnect.
-For an npm installation, stop the Agent and run
-`npm install -g @easelian/remote-device-agent`. Run `rdh doctor` to compare the
+For an npm installation, check `rdh --version` and
+`npm view @easelian/remote-device-agent dist-tags` before stopping the Agent.
+Choose a newer version on your channel. Use `npm install -g @easelian/remote-device-agent`
+for `latest` or `npm install -g @easelian/remote-device-agent@next` for `next`.
+Restart `rdh` after the upgrade. Run `rdh doctor` to compare the
 command you invoked with the executable configured for automatic startup. It
 also looks for other `rdh` commands on `PATH` and in known installer directories.
 See [Maintenance](docs/maintenance.md#update-the-agent) for failure handling.
