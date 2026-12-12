@@ -608,7 +608,7 @@ impl Runtime {
             "protected_paths_truncated":limited.len() != protected.len(), "sandbox":sandbox,
             "inherit_env":inherit_env, "local_audit":audit_health, "policy_revision":revision});
         json!({"os":system.os, "release":system.release, "machine":system.machine, "hostname":system.hostname,
-            "hardening":hardening, "roots":self.config.roots,
+            "agent_version":env!("CARGO_PKG_VERSION"), "hardening":hardening, "roots":self.config.roots,
             "allow_shell":self.config.allow_shell && !PROCESS_OPERATIONS.is_empty(), "allow_write":self.config.allow_write,
             "max_processes":self.config.max_processes, "max_process_seconds":self.config.max_process_seconds,
             "shell":self.config.shell, "file_limit_bytes":1024 * 1024,

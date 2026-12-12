@@ -389,6 +389,10 @@ async fn native_binary_pairs_connects_reuses_identity_and_stops_cleanly_without_
     );
     assert_eq!(messages[0]["type"], "hello");
     assert_eq!(messages[0]["version"], 1);
+    assert_eq!(
+        messages[0]["info"]["agent_version"],
+        env!("CARGO_PKG_VERSION")
+    );
     let operations = messages[0]["info"]["capabilities"]["operations"]
         .as_array()
         .unwrap();
@@ -420,6 +424,10 @@ async fn native_binary_pairs_connects_reuses_identity_and_stops_cleanly_without_
         .map(|result| (result["id"].as_str().unwrap().to_owned(), result))
         .collect();
     assert!(results["info"]["result"]["hostname"].is_string());
+    assert_eq!(
+        results["info"]["result"]["agent_version"],
+        env!("CARGO_PKG_VERSION")
+    );
     assert_eq!(results["invalid"]["error_code"], "operation_timeout");
     assert_eq!(results["invalid"]["execution_state"], "not_sent");
     assert_eq!(results["unknown"]["error_code"], "agent_error");
