@@ -83,6 +83,7 @@ The public commands are:
 | `rdh` | Start the Agent; request browser approval when unbound. |
 | `rdh unbind` | Stop the Agent and managed work, revoke the binding, and cancel recorded automatic startup. |
 | `rdh update` | Update a native installation after the Agent has stopped. |
+| `rdh --verbose` | Start with detailed connection events. Set RDH_VERBOSE=1 for the same diagnostics. |
 | `rdh doctor` | Show the command entry, installation source, other installations, and recorded startup executable. |
 | `rdh --help` | Show command help. |
 | `rdh --version` | Show the executable version. |

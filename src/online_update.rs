@@ -124,6 +124,7 @@ impl Worker {
             &json!({"pid":std::process::id(),"birth":crate::process_identity::current()?,"trial":trial,"launcher":std::env::current_exe()?.canonicalize()?}),
         )?;
         let child = Command::new(image)
+            .env("RDH_VERBOSE", if crate::cli::verbose() { "1" } else { "0" })
             .env(SLOT, id)
             .kill_on_drop(true)
             .spawn()?;

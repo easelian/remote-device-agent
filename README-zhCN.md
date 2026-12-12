@@ -51,6 +51,7 @@ rdh
 | `rdh` | 启动 Agent；未绑定时请求浏览器批准。 |
 | `rdh unbind` | 停止 Agent 和受管工作，撤销绑定，并取消已记录的自动启动。 |
 | `rdh update` | 在 Agent 停止后更新原生安装。 |
+| `rdh --verbose` | 启动时显示详细连接事件。也可以设置环境变量 RDH_VERBOSE=1 开启相同的诊断日志。 |
 | `rdh doctor` | 查看命令入口、安装来源、其他安装和自启动程序路径。 |
 | `rdh --help` | 查看命令帮助。 |
 | `rdh --version` | 查看程序版本。 |
