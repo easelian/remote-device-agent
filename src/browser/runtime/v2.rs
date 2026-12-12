@@ -1,4 +1,4 @@
-//! Browser sessions and the operations on one that the three calls of the AI are built from.
+//! Session primitives used by the page operations in `front`.
 use super::*;
 use crate::browser::{
     selection::{Backend, Selection},

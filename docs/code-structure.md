@@ -12,9 +12,10 @@ user action being changed, then follow its state and platform implementation.
 2. [binding/mod.rs](../src/binding/mod.rs) resolves the default binding and `settings.json`, prompts for the shared directory, and coordinates instance locks.
 3. [app.rs](../src/app.rs) assembles pairing, permissions, audit, startup and the connected runtime.
 4. [binding/unbind.rs](../src/binding/unbind.rs) persists revocation intent and finishes local and Hub cleanup. [binding/local.rs](../src/binding/local.rs) coordinates with the running instance.
-5. [self_update.rs](../src/self_update.rs) obtains and verifies a release, then replaces the standalone executable. Its caller must ensure the Agent is stopped and hold the instance locks.
+5. [self_update.rs](../src/self_update.rs) obtains and verifies a release, then replaces the standalone executable. Local replacement requires the instance locks and a stopped Agent.
+6. [online_update.rs](../src/online_update.rs) supervises the serving worker, verifies Core handover and records the selected image.
 
-The CLI accepts start, unbind, update, help and version. Runtime options are
+Run `rdh` to start. The CLI also accepts `unbind`, `update`, `doctor`, `--help` and `--version`. Runtime options are
 resolved locally. `system::open_browser` handles platform browser invocation;
 pairing prints the verification link even when a browser cannot be opened.
 

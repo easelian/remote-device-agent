@@ -63,7 +63,9 @@ rdh
 
 ### 更新
 
-原生安装的 Agent 需要先结束受管工作并停止，再执行更新。
+支持在线升级且通过 Core 连接的独立版和 npm 版 Agent，可由所有者在设备页发起升级。启动器确认新版进程接管 Core 连接后才停止原进程。详见[在线升级](docs/native-lifecycle-zhCN.md#在线升级)。
+
+在本机更新独立版时，先结束受管工作并停止 Agent，再执行以下命令。
 
 ```sh
 rdh update
@@ -83,7 +85,7 @@ rdh update
 
 ## 浏览器任务
 
-浏览器会话目前支持以 `experimental-browser-bidi` 特性构建的 Linux x86_64 Agent。在账户和本地策略中启用浏览器后，通过 `device_info.capabilities.browser.available` 核对可用性。配置步骤和支持的操作见[使用指南](docs/browser-zhCN.md)。
+远程浏览器仅供有效 Pro 期内的设备所有者使用。设备须运行启用 `experimental-browser-bidi` 的 Linux x86_64 Agent。在设备页和本地策略中开启浏览器后，用 `device_info.capabilities.browser.available` 检查设备能力。详见[浏览器指南](docs/browser-zhCN.md)。
 
 ## 开发与文档
 
@@ -94,7 +96,7 @@ rdh update
 - [架构](docs/architecture.md)：连接、请求和工作生命周期。
 - [分发说明](docs/distribution.md)：产物、安装器和发布准备。
 - [浏览器实现与维护](docs/browser-implementation-zhCN.md)说明后端选择、页面操作、诊断、人工接管与回退。
-- [面向 AI 的浏览器架构与实现路线](docs/browser-design-zhCN.md)说明动作结果验证、DevTools 取证和验收顺序。
+- [浏览器工具](docs/browser-ai-interface-zhCN.md)说明页面步骤、文件批准和返回结果。
 
 ## 许可证
 

@@ -1,4 +1,4 @@
-//! The interface an AI works with: three operations that reply in text.
+//! Page operations for MCP clients. Screenshots carry JPEG data.
 //!
 //! `browser_do` carries out a list of steps and says what each one led to,
 //! `browser_read` reads the page, `browser_see` takes a picture of it. A call
@@ -1063,9 +1063,8 @@ impl Call<'_> {
         }
         result
     }
-    /// A step whose outcome is unknown is reported as such; the session is not
-    /// left paused for it. Every reference is gone by then, so the next step
-    /// has to look at the page as it now is.
+    /// Try to resume after an uncertain step once pending input has settled.
+    /// Preserve pauses held by a person or by session shutdown.
     async fn take_back(&self, id: &str) {
         let Ok(slot) = self.slot(id) else { return };
         let (epoch, paused) = slot.control.snapshot();

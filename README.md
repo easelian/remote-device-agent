@@ -101,7 +101,9 @@ for a later pairing.
 
 ### Update
 
-Finish managed work and stop the Agent. For a native installation, run the updater.
+For a supported standalone or npm Agent connected through Core, the device owner can start an online update from the device page. The launcher checks the new worker's Core connection before stopping the old worker. See [online updates](docs/maintenance.md#online-updates).
+
+For a local update, finish managed work and stop the Agent. For a standalone installation, run the updater.
 
 ```sh
 rdh update
@@ -141,7 +143,7 @@ See [Network configuration](docs/network.md) and [Hardening](docs/hardening.md).
 
 ## Browser tasks
 
-Browser sessions are available on Linux x86_64 with an Agent built with the `experimental-browser-bidi` feature. Enable browser access in the account and local policy, then check `device_info.capabilities.browser.available`. See the [browser guide](docs/browser.md) for supported actions and setup.
+Browser sessions require an active Pro period and a Linux x86_64 Agent built with `experimental-browser-bidi`. Only the device owner can use the browser. Enable it on the device page and in the local policy, then check `device_info.capabilities.browser.available`. See the [browser guide](docs/browser.md).
 
 ## Development and documentation
 
@@ -154,7 +156,7 @@ not establish native runtime behavior or power-loss durability.
 - [Lifecycle](docs/native-lifecycle.md) ([简体中文](docs/native-lifecycle-zhCN.md)): startup, unbinding and executable replacement.
 - [Architecture](docs/architecture.md): connections, requests and work lifetimes.
 - [Browser implementation and maintenance](docs/browser-implementation-zhCN.md) covers backend selection, page actions, diagnostics, human control and rollback.
-- [Browser architecture and roadmap](docs/browser-design-zhCN.md) describes how AI clients can verify outcomes and diagnose failures, with acceptance criteria for each step.
+- [Browser tool reference](docs/browser-ai-interface-zhCN.md) covers page actions, file approvals and results.
 - [Distribution](docs/distribution.md): artifacts, installers and release preparation.
 
 ## License
