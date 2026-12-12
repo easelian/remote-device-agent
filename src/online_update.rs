@@ -8,6 +8,7 @@ use crate::{
     storage,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -77,7 +78,12 @@ pub(crate) fn update_status(id: Option<&str>) -> Result<Value> {
     let dir =
         slot()?.ok_or_else(|| Error::message("Online updates require the managed launcher"))?;
     let root = dir.parent().unwrap();
-    let status = read(&root.join("status"))?.unwrap_or_else(|| json!({"state":"idle"}));
+    let failure = read(&dir.join("failed"))?;
+    let status = if let Some(last) = failure {
+        last
+    } else {
+        read(&root.join("status"))?.unwrap_or_else(|| json!({"state":"idle"}))
+    };
     if let Some(id) = id {
         if !crate::cluster::identifier(id) {
             return Err(Error::message("Invalid update ID"));
@@ -92,6 +98,7 @@ pub(crate) fn update_status(id: Option<&str>) -> Result<Value> {
             return Ok(status);
         }
         let file = dir.join("request");
+        binding::remove_private(&dir.join("failed"))?;
         match storage::write_private_new(&file, &serde_json::to_vec(&json!(id))?) {
             Ok(()) => {}
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -288,6 +295,14 @@ pub(crate) fn report(state: &str) -> Result<()> {
     Ok(())
 }
 
+fn image_digest(path: &Path) -> Result<String> {
+    storage::private_metadata(path, false)?;
+    let mut file = fs::File::open(path)?;
+    let mut digest = Sha256::new();
+    std::io::copy(&mut file, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
 fn selected(root: &Path) -> Result<(PathBuf, String)> {
     let base = std::env::current_exe()?.canonicalize()?;
     let original = env!("CARGO_PKG_VERSION");
@@ -306,7 +321,11 @@ fn selected(root: &Path) -> Result<(PathBuf, String)> {
         return Err(Error::message("Invalid installed image name"));
     }
     let image = root.join(name);
-    storage::private_metadata(&image, false)?;
+    let digest = image_digest(&image)?;
+    // Releases before rc.14 did not persist a digest.
+    if record.get("sha256").is_some_and(|value| value != &digest) {
+        return Err(Error::message("Installed Agent image checksum mismatch"));
+    }
     Ok((image, version.into()))
 }
 
@@ -317,6 +336,7 @@ async fn switch(
     version: &str,
     id: &str,
 ) -> Result<Worker> {
+    let digest = image_digest(image)?;
     let mut next = Worker::spawn(root, image, true)?;
     let mut pausing = false;
     let attempt = async {
@@ -352,7 +372,7 @@ async fn switch(
         }
         put(
             &root.join("selected"),
-            &json!({"file":image.file_name(),"version":version}),
+            &json!({"file":image.file_name(),"version":version,"sha256":digest}),
         )?;
         Ok::<_, Error>(())
     }
@@ -401,24 +421,43 @@ pub async fn launch(mut shutdown: watch::Receiver<bool>) -> Result<()> {
             return Err(e);
         }
     };
-    let (image, mut version) = selected(&root)?;
-    if let Some(previous) = read(&root.join("status"))?
-        && matches!(
-            previous["state"].as_str(),
-            Some("downloading" | "checking" | "switching")
-        )
+    binding::await_worker_exit(&config).await?;
+    let base = std::env::current_exe()?.canonicalize()?;
+    let original = env!("CARGO_PKG_VERSION").to_owned();
+    let mut fallback = false;
+    let (image, mut version) = selected(&root).unwrap_or_else(|e| {
+        eprintln!("Cannot load installed Agent update ({e}); using bundled Agent");
+        fallback = true;
+        (base.clone(), original.clone())
+    });
+    let mut active = match Worker::spawn(&root, &image, false) {
+        Ok(worker) => worker,
+        Err(e) if image != base => {
+            eprintln!("Cannot start installed Agent update ({e}); using bundled Agent");
+            fallback = true;
+            version = original;
+            Worker::spawn(&root, &base, false)?
+        }
+        Err(e) => return Err(e),
+    };
+    if let Ok(Some(previous)) = read(&root.join("status"))
+        && (fallback
+            || matches!(
+                previous["state"].as_str(),
+                Some("downloading" | "checking" | "switching")
+            ))
     {
-        let state = if previous["version"] == version {
+        let state = if !fallback && previous["version"] == version {
             "updated"
         } else {
             "interrupted"
         };
-        put(
+        let _ = put(
             &root.join("status"),
             &json!({"state":state,"id":previous["id"],"version":version}),
-        )?;
+        );
     }
-    let mut active = Worker::spawn(&root, &image, false)?;
+    let mut last_failure = None;
     loop {
         tokio::select! {
             _=shutdown.changed()=>{active.stop().await?;return Ok(());}
@@ -426,19 +465,34 @@ pub async fn launch(mut shutdown: watch::Receiver<bool>) -> Result<()> {
             _=sleep(TICK)=>{}
         }
         let request = active.dir.join("request");
-        let Some(wanted) = read(&request)? else {
+        // Update I/O must never unwind the supervisor and drop a serving worker.
+        let wanted = match read(&request) {
+            Ok(Some(value)) => value,
+            Ok(None) => {
+                last_failure = None;
+                continue;
+            }
+            Err(e) => {
+                if last_failure.is_none() {
+                    eprintln!("Cannot read update request: {e}");
+                    last_failure = Some(String::new());
+                }
+                continue;
+            }
+        };
+        let Some(id) = wanted.as_str().filter(|s| crate::cluster::identifier(s)) else {
+            let _ = binding::remove_private(&request);
             continue;
         };
-        let id = wanted
-            .as_str()
-            .filter(|s| crate::cluster::identifier(s))
-            .ok_or_else(|| Error::message("Invalid update request"))?;
-        put(
-            &root.join("status"),
-            &json!({"state":"downloading","id":id}),
-        )?;
-        binding::remove_private(&request)?;
+        if last_failure.as_deref() == Some(id) {
+            continue;
+        }
         let operation = async {
+            binding::remove_private(&request)?;
+            put(
+                &root.join("status"),
+                &json!({"state":"downloading","id":id}),
+            )?;
             let Some((target, image)) = crate::self_update::prepare_online(&root, &version).await?
             else {
                 return Ok("current");
@@ -467,6 +521,13 @@ pub async fn launch(mut shutdown: watch::Receiver<bool>) -> Result<()> {
                 json!({"id":id,"state":"failed","version":version})
             }
         };
-        put(&root.join("status"), &status)?;
+        if let Err(e) = put(&root.join("status"), &status) {
+            eprintln!("Cannot persist Agent update status: {e}");
+            let _ = put(
+                &active.dir.join("failed"),
+                &json!({"id":id,"state":"failed","version":version}),
+            );
+        }
+        last_failure = Some(id.to_owned());
     }
 }
