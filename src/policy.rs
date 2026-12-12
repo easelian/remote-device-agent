@@ -8,10 +8,7 @@ use crate::config::DeviceConfig;
 use crate::error::{Error, Result};
 use crate::storage;
 
-/// Browser operations that no longer exist. A policy written for an earlier
-/// Agent may still list them: it loads, and they allow nothing. None of them
-/// stands for one of the operations there are now, which a policy has to name
-/// itself.
+/// Accepted for policy compatibility only. These names grant no operations.
 const RETIRED_OPERATIONS: &[&str] = &[
     "browser_open",
     "browser_sessions",

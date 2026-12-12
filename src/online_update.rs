@@ -322,7 +322,7 @@ fn selected(root: &Path) -> Result<(PathBuf, String)> {
     }
     let image = root.join(name);
     let digest = image_digest(&image)?;
-    // Releases before rc.14 did not persist a digest.
+    // Legacy selection records can omit sha256. Verify it whenever present.
     if record.get("sha256").is_some_and(|value| value != &digest) {
         return Err(Error::message("Installed Agent image checksum mismatch"));
     }

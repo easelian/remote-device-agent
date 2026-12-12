@@ -77,9 +77,17 @@ checks.
 
 ## Browser maintenance
 
-Update the [implementation guide](browser-implementation-zhCN.md) when capabilities, ownership, resource limits or rollback procedures change. Use the [architecture and roadmap](browser-design-zhCN.md) for proposed work and repeatable acceptance criteria. User-facing changes also belong in the browser guides. Keep one-off test outputs with the build artifacts.
+Update the [implementation guide](browser-implementation-zhCN.md) when capabilities, ownership, resource limits or rollback procedures change. User-facing changes also belong in the browser guides. Keep one-off test outputs with the build artifacts.
 
 ## Update the Agent
+
+### Online updates
+
+The device owner can request an update from the device page for a managed Core connection. Both standalone and npm installations need a launcher that supports handover. Install one locally if the device page asks for it. Direct Gateway connections use local updates.
+
+The [launcher](../src/online_update.rs) probes the candidate's connection before pausing the serving worker. It checks the active worker's PID, process start time, version and Core connection identity before saving the selection and stopping the old worker. If the switch fails after pausing, it requests that the old worker resume. Check the connected version and run a read on the device to confirm recovery. The online update selects a worker image and leaves the installed launcher and npm package in place.
+
+### Local updates
 
 Run `rdh doctor` to see which executable you invoked and the startup executable
 for the selected profile. It also lists other commands found on `PATH` and in

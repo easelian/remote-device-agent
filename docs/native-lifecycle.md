@@ -2,9 +2,7 @@
 
 English | [简体中文](native-lifecycle-zhCN.md)
 
-The Agent has one local binding and three actions: start with `rdh`, remove the
-binding with `rdh unbind`, and replace the executable with `rdh update`. The
-executable and private device state have separate lifetimes.
+Start the Agent with `rdh` and remove its binding with `rdh unbind`. Local executable replacement and [online worker updates](maintenance.md#online-updates) preserve the binding.
 
 ## Start and bind
 
