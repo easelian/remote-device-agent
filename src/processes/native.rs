@@ -28,6 +28,8 @@ struct Output {
     chars: VecDeque<char>,
     base: u64,
     bytes: usize,
+    #[cfg(unix)]
+    truncated: bool,
 }
 impl Output {
     fn append(&mut self, text: &str) {
@@ -101,6 +103,8 @@ struct Job {
     state: Mutex<State>,
     changed: Condvar,
     stop: AtomicBool,
+    #[cfg(unix)]
+    stop_writer: Mutex<Option<io::PipeWriter>>,
     stdin: Mutex<Option<platform::Input>>,
     stdin_serial: Mutex<()>,
 }
@@ -126,6 +130,8 @@ impl Job {
             }),
             changed: Condvar::new(),
             stop: AtomicBool::new(false),
+            #[cfg(unix)]
+            stop_writer: Mutex::new(None),
             stdin: Mutex::new(None),
             stdin_serial: Mutex::new(()),
         }
@@ -154,6 +160,10 @@ impl Job {
             result["offset"] = json!(start);
             result["next_offset"] = json!(start + content.chars().count() as u64);
             result["output_dropped"] = json!(offset < base);
+            #[cfg(unix)]
+            if state.output.truncated {
+                result["output_truncated"] = json!(true);
+            }
             result["output"] = json!(content);
         }
         result
@@ -165,6 +175,8 @@ impl Job {
                 state.status = "terminated";
             }
             self.stop.store(true, Ordering::Release);
+            #[cfg(unix)]
+            lock(&self.stop_writer).take();
             self.changed.notify_all();
         }
     }

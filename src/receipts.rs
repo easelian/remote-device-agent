@@ -460,7 +460,8 @@ impl Receipts {
     /// Stop only after accepted operations have settled and their results have
     /// been acknowledged. Contention or poisoned state is not evidence of idle.
     pub fn quiescent(&self) -> bool {
-        self.state.try_lock().is_ok_and(|state| {
+        self.state.try_lock().is_ok_and(|mut state| {
+            Self::prune(&mut state);
             state
                 .records
                 .values()
@@ -522,6 +523,33 @@ mod tests {
                 assert_eq!(result_summary(&json!({"selection":bad})), json!({}));
             }
         }
+    }
+
+    #[test]
+    fn update_idle_check_expires_only_completed_receipts() {
+        let receipts = Receipts::new("test").unwrap();
+        let instance = json!(receipts.instance_id);
+        let id = json!("123456789abcdef0123456789abcdef0");
+        receipts
+            .begin(&id, &instance, "write_file", &json!({}))
+            .unwrap();
+        let expire = || {
+            receipts
+                .state
+                .lock()
+                .unwrap()
+                .records
+                .get_mut(id.as_str().unwrap())
+                .unwrap()
+                .expires = Instant::now();
+        };
+        expire();
+        assert!(!receipts.quiescent());
+        receipts.complete(id.as_str().unwrap(), "succeeded", &json!({}), None);
+        assert!(!receipts.quiescent());
+        expire();
+        assert!(receipts.quiescent());
+        assert!(receipts.pending().is_empty());
     }
 
     #[test]
