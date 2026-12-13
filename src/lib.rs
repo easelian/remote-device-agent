@@ -28,5 +28,6 @@ pub mod session;
 pub mod startup;
 pub mod storage;
 pub mod system;
+mod trace;
 pub mod transport;
 pub mod update;

@@ -1,12 +1,14 @@
-//! Best-effort terminal display. Only bounded, already redacted summaries
+//! Best-effort terminal display. Only bounded, single-line summaries
 //! cross the channel. Audit persistence and transport never wait for this sink.
+mod preview;
+mod render;
 use super::{
     BROWSER_OPERATIONS, FILE_OPERATIONS, PROCESS_OPERATIONS, SEARCH_OPERATIONS, STARTUP_OPERATIONS,
 };
 use crate::cli::Level;
 use serde_json::Value;
 use std::{
-    fmt::{self, Write as _},
+    fmt,
     hash::{BuildHasher, RandomState},
     io::Write,
     sync::{
@@ -25,10 +27,10 @@ const POLLS: [&str; 4] = [
     "get_agent_update",
 ];
 
-// No owned strings, JSON values or payload slices in an event. The writer
-// alone renders the row. An unknown field cannot become printable by accident.
-#[derive(Default)]
+// Only a bounded, escaped terminal preview and typed metadata cross the queue.
+#[derive(Clone, Default)]
 struct Summary {
+    preview: Option<String>,
     label: &'static str,
     fields: [(&'static str, u64); 10],
     len: usize,
@@ -60,20 +62,11 @@ impl Summary {
             }
         }
     }
-}
-impl fmt::Display for Summary {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if !self.label.is_empty() {
-            write!(f, " {}", self.label)?;
-        }
-        for &(key, n) in &self.fields[..self.len] {
-            if let Some(k) = key.strip_suffix("_ref") {
-                write!(f, " {k}=@{n:08x}")?;
-            } else {
-                write!(f, " {key}={n}")?;
-            }
-        }
-        Ok(())
+    fn number(&self, key: &str) -> Option<u64> {
+        self.fields[..self.len]
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, n)| *n)
     }
 }
 
@@ -81,7 +74,7 @@ enum Phase {
     Received,
     Ok(Duration),
     Error(Duration),
-    Poll,
+    Exit(Duration),
 }
 struct Line {
     at: SystemTime,
@@ -93,12 +86,12 @@ struct Line {
 
 pub(super) struct Console {
     level: Level,
+    previews: bool,
     tx: SyncSender<Line>,
     pending: Arc<AtomicUsize>,
     dropped: Arc<AtomicUsize>,
     sequence: AtomicUsize,
     salt: RandomState,
-    polls: Arc<[AtomicUsize; POLLS.len()]>,
 }
 
 fn operation(name: &str) -> &'static str {
@@ -122,20 +115,6 @@ fn operation(name: &str) -> &'static str {
     .unwrap_or("unknown")
 }
 
-fn timestamp(at: SystemTime) -> impl fmt::Display {
-    let ms = at
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let (hour, min, sec, frac) = (
-        ms / 3600000 % 24,
-        ms / 60000 % 60,
-        ms / 1000 % 60,
-        ms % 1000,
-    );
-    fmt::from_fn(move |f| write!(f, "{:02}:{:02}:{:02}.{:03}Z", hour, min, sec, frac))
-}
-
 impl Console {
     #[cfg(test)]
     pub(super) fn dropped(&self) -> usize {
@@ -155,55 +134,43 @@ impl Console {
         };
         #[cfg(not(unix))]
         let out = std::io::stderr();
-        Self::with_writer(level, out)
+        use std::io::IsTerminal;
+        let tty = std::io::stderr().is_terminal();
+        let color = tty
+            && std::env::var_os("NO_COLOR").is_none()
+            && std::env::var_os("TERM").is_none_or(|t| t != "dumb");
+        Self::writer(
+            level,
+            out,
+            tty,
+            color,
+            std::env::var_os("RDH_ACTIVITY_PREVIEWS").is_some_and(|v| v == "1"),
+        )
     }
 
-    pub(super) fn with_writer(
+    #[cfg(test)]
+    pub(super) fn with_writer(level: Level, out: impl Write + Send + 'static) -> Option<Arc<Self>> {
+        Self::writer(level, out, true, false, true)
+    }
+    fn writer(
         level: Level,
         mut out: impl Write + Send + 'static,
+        tty: bool,
+        color: bool,
+        previews: bool,
     ) -> Option<Arc<Self>> {
         let (tx, rx) = mpsc::sync_channel::<Line>(CAPACITY);
         let pending = Arc::new(AtomicUsize::new(0));
         let queued = pending.clone();
         let dropped = Arc::new(AtomicUsize::new(0));
         let lost = dropped.clone();
-        let polls = Arc::new([const { AtomicUsize::new(0) }; POLLS.len()]);
-        let counts = polls.clone();
         std::thread::Builder::new()
             .name("rdh-activity".into())
             .spawn(move || {
+                let mut jobs = render::Jobs::default();
                 let mut row = String::with_capacity(384);
 
-                let mut flush = None::<Instant>;
-                loop {
-                    if flush.is_some_and(|at| Instant::now() >= at) {
-                        for (op, counter) in POLLS.iter().zip(counts.iter()) {
-                            let count = counter.swap(0, Ordering::Relaxed);
-                            if count != 0
-                                && writeln!(
-                                    out,
-                                    "[{}] {op} ok ×{}",
-                                    timestamp(SystemTime::now()),
-                                    count
-                                )
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                        flush = None;
-                    }
-                    let line = if let Some(at) = flush {
-                        match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
-                            Ok(line) => line,
-                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                            Err(_) => break,
-                        }
-                    } else if let Ok(line) = rx.recv() {
-                        line
-                    } else {
-                        break;
-                    };
+                while let Ok(line) = rx.recv() {
                     queued.fetch_sub(1, Ordering::Relaxed);
                     let missed = lost.swap(0, Ordering::Relaxed);
                     if missed > 0
@@ -211,25 +178,11 @@ impl Console {
                     {
                         break;
                     }
-                    // A full queue can absorb a wakeup. Its next drained entry
-                    // also arms the timer if a poll count is pending.
-                    if flush.is_none() && counts.iter().any(|n| n.load(Ordering::Relaxed) != 0) {
-                        flush = Some(Instant::now() + Duration::from_secs(1));
-                    }
-                    row.clear();
-                    let _ = write!(row, "[{}] #{:04} {} ", timestamp(line.at), line.id, line.op);
-                    match line.phase {
-                        Phase::Received => row.push_str("→ received"),
-                        Phase::Ok(d) => {
-                            let _ = write!(row, "← ok {:.2}ms", d.as_secs_f64() * 1000.0);
-                        }
-                        Phase::Error(d) => {
-                            let _ = write!(row, "← error {:.2}ms", d.as_secs_f64() * 1000.0);
-                        }
-                        Phase::Poll => continue,
-                    }
-                    let _ = writeln!(row, "{}", line.summary);
-                    if out.write_all(row.as_bytes()).is_err() {
+                    let mut write_line = |line: &Line, task: Option<&render::Task>| {
+                        render::render(&mut row, line, task, tty, color, level);
+                        out.write_all(row.as_bytes())
+                    };
+                    if jobs.observe(line, &mut write_line).is_err() {
                         break;
                     }
                 }
@@ -237,28 +190,53 @@ impl Console {
             .ok()?;
         Some(Arc::new(Self {
             level,
+            previews,
             tx,
             pending,
-            polls,
             dropped,
             sequence: AtomicUsize::new(1),
             salt: RandomState::new(),
         }))
     }
 
-    pub(super) fn begin(self: &Arc<Self>, name: &str, p: &Value, message: &Value) -> Call {
-        let op = operation(name);
+    pub(super) fn process_exit(self: &Arc<Self>, v: &Value, elapsed: Duration) {
         let call = Call {
             console: self.clone(),
-            id: self.sequence.fetch_add(1, Ordering::Relaxed),
+            id: 0,
+            op: "process_exit",
+            start: Instant::now(),
+            input: Summary::default(),
+        };
+        if call.available() {
+            let mut out = Summary::default();
+            call.result(&mut out, v, 0.0);
+            call.emit(Phase::Exit(elapsed), out);
+        }
+    }
+
+    pub(super) fn begin(self: &Arc<Self>, name: &str, p: &Value, message: &Value) -> Call {
+        let op = operation(name);
+        let mut call = Call {
+            console: self.clone(),
+            id: if self.level == Level::Normal {
+                0
+            } else {
+                self.sequence.fetch_add(1, Ordering::Relaxed)
+            },
             op,
             start: Instant::now(),
-            poll: POLLS
-                .iter()
-                .position(|&s| s == op)
-                .filter(|_| self.level == Level::Normal),
+            input: Summary::default(),
         };
-        if call.poll.is_none() && call.available() {
+        if self.level == Level::Normal && POLLS.contains(&op) {
+            // Successful polls never enqueue a line. Keep only the task key for errors.
+            match op {
+                "read_process" => self.reference(&mut call.input, p, "job_id", "job_id_ref"),
+                "get_search_results" => {
+                    self.reference(&mut call.input, p, "search_id", "search_id_ref")
+                }
+                _ => {}
+            }
+        } else if call.available() {
             let mut summary = Summary::default();
             self.input(&mut summary, op, p);
             if self.level == Level::Debug {
@@ -266,27 +244,39 @@ impl Console {
                 summary.add("receipt", message.get("operation_receipt").is_some() as u64);
                 summary.add("cluster", message.get("cluster").is_some() as u64);
             }
-            call.emit(Phase::Received, summary);
+            if self.level == Level::Normal {
+                call.input = summary;
+            } else {
+                if matches!(op, "start_process" | "start_search") {
+                    call.input.preview = summary.preview.clone();
+                }
+                for key in ["job_id_ref", "search_id_ref"] {
+                    if let Some(n) = summary.number(key) {
+                        call.input.add(key, n);
+                    }
+                }
+                call.emit(Phase::Received, summary);
+            }
         }
         call
     }
 
     fn reference(&self, out: &mut Summary, v: &Value, key: &str, label: &'static str) {
         if let Some(s) = v[key].as_str().filter(|s| s.len() <= 4096) {
-            out.add(label, self.salt.hash_one(s) & 0xffff_ffff);
+            out.add(label, self.salt.hash_one(s));
         }
     }
 
     fn input(&self, out: &mut Summary, op: &str, p: &Value) {
-        if FILE_OPERATIONS.contains(&op) || op == "start_search" || op == "start_process" {
-            self.reference(out, p, "root", "root_ref");
-            self.reference(out, p, "path", "path_ref");
+        if self.previews
+            && (FILE_OPERATIONS.contains(&op)
+                || BROWSER_OPERATIONS.contains(&op)
+                || op == "start_search"
+                || op == "start_process")
+        {
+            out.preview = preview::describe(op, p);
         }
         match op {
-            "move_file" => {
-                self.reference(out, p, "source", "source_ref");
-                self.reference(out, p, "destination", "destination_ref");
-            }
             "write_file" => out.bytes(p, "content", "content_bytes"),
             "edit_file" => {
                 out.bytes(p, "old_text", "old_bytes");
@@ -303,33 +293,8 @@ impl Console {
             }
             "read_multiple_files" => out.counts(p, &["paths", "files"]),
             "browser_do" => out.counts(p, &["steps"]),
-            "start_process" => {
-                self.reference(out, p, "cwd", "cwd_ref");
-                let Some(command) = p["command"].as_str() else {
-                    return;
-                };
-                let mut words = command.as_bytes()[..command.len().min(96)]
-                    .split(|b| b.is_ascii_whitespace())
-                    .filter(|s| !s.is_empty());
-                let program = match words.next().unwrap_or_default() {
-                    b"git" => match words.next() {
-                        Some(b"status") => "git status",
-                        Some(b"diff") => "git diff",
-                        Some(b"log") => "git log",
-                        _ => "git",
-                    },
-                    b"ls" => "ls",
-                    b"cat" => "cat",
-                    b"pwd" => "pwd",
-                    b"cargo" => "cargo",
-                    b"cmake" => "cmake",
-                    b"make" => "make",
-                    b"python3" => "python3",
-                    b"curl" => "curl",
-                    _ => "[hidden]",
-                };
-                out.label = program;
-                out.add("command_bytes", command.len() as u64);
+            "start_process" if self.level != Level::Normal => {
+                out.bytes(p, "command", "command_bytes")
             }
             _ => {}
         }
@@ -345,7 +310,7 @@ pub(super) struct Call {
     id: usize,
     op: &'static str,
     start: Instant,
-    poll: Option<usize>,
+    input: Summary,
 }
 
 impl Call {
@@ -377,11 +342,31 @@ impl Call {
         }
     }
 
+    pub(super) fn failed(&self, error: &super::Failure) {
+        let message = &error.message;
+        if error.code == "agent_error"
+            && FILE_OPERATIONS.contains(&self.op)
+            && message.starts_with("File operation failed: ")
+            && let Some(n) = message
+                .rsplit_once("(os error ")
+                .and_then(|(_, tail)| tail.strip_suffix(')'))
+                .and_then(|v| v.parse::<i32>().ok())
+        {
+            match std::io::Error::from_raw_os_error(n).kind() {
+                std::io::ErrorKind::NotFound => return self.failure("file_not_found"),
+                std::io::ErrorKind::PermissionDenied => return self.failure("permission_denied"),
+                _ => {}
+            }
+        }
+        self.failure(&error.code);
+    }
     pub(super) fn failure(&self, code: &str) {
         if !self.available() {
             return;
         }
         let label = [
+            "file_not_found",
+            "permission_denied",
             "policy_denied",
             "policy_root_readonly",
             "policy_operation_denied",
@@ -411,23 +396,23 @@ impl Call {
             Phase::Error(self.start.elapsed()),
             Summary {
                 label,
-                ..Summary::default()
+                ..self.input.clone()
             },
         );
     }
 
-    pub(super) fn success(&self, v: &Value, execution_ms: f64) {
+    pub(super) fn success(mut self, v: &Value, execution_ms: f64) {
+        if self.console.level == Level::Normal && POLLS.contains(&self.op) {
+            return;
+        }
         if !self.available() {
             return;
         }
-        let mut out = Summary::default();
-        if let Some(i) = self.poll {
-            // Only the first success per operation wakes the writer.
-            if self.console.polls[i].fetch_add(1, Ordering::Relaxed) == 0 {
-                self.emit(Phase::Poll, out);
-            }
-            return;
-        }
+        let mut out = std::mem::take(&mut self.input);
+        self.result(&mut out, v, execution_ms);
+        self.emit(Phase::Ok(self.start.elapsed()), out);
+    }
+    fn result(&self, out: &mut Summary, v: &Value, execution_ms: f64) {
         let state = v["status"]
             .as_str()
             .or_else(|| v["state"].as_str())
@@ -453,39 +438,84 @@ impl Call {
         .into_iter()
         .find(|&x| Some(x) == state)
         .unwrap_or("");
-        out.numbers(
-            v,
-            &[
-                "size_bytes",
-                "exit_code",
-                "total",
-                "sent",
-                "width",
-                "height",
-            ],
-        );
-        out.counts(
-            v,
-            &["entries", "files", "results", "jobs", "searches", "matches"],
-        );
-        self.console.reference(&mut out, v, "job_id", "job_id_ref");
-        self.console
-            .reference(&mut out, v, "search_id", "search_id_ref");
-        out.bytes(v, "output", "output_bytes");
-        out.bytes(v, "content", "content_bytes");
+        // Browser steps may fail inside a successful RPC envelope.
+        if self.op == "browser_do" && v["failed"].is_object() {
+            out.label = "failed";
+            out.numbers(&v["failed"], &["step"]);
+            if let Some(code) = v["failed"]["code"].as_str().filter(|code| {
+                code.len() <= 80
+                    && code.starts_with("browser_")
+                    && code.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            }) {
+                let preview = out.preview.get_or_insert_with(String::new);
+                if !preview.is_empty() {
+                    preview.push_str("  ");
+                }
+                preview.push_str(code);
+            }
+        }
+        if self.op == "device_info" {
+            let os = match std::env::consts::OS {
+                "linux" => "Linux",
+                "macos" => "macOS",
+                "windows" => "Windows",
+                other => other,
+            };
+            out.preview = Some(format!("{os} {}", std::env::consts::ARCH));
+        }
+        if self.console.level == Level::Normal {
+            match self.op {
+                "list_directory" => out.counts(v, &["entries"]),
+                "list_processes" => out.counts(v, &["jobs"]),
+                "list_searches" => out.counts(v, &["searches"]),
+                "search_files" => out.counts(v, &["matches"]),
+                _ => {}
+            }
+            if matches!(self.op, "process_exit" | "start_process") {
+                self.console.reference(out, v, "job_id", "job_id_ref");
+                out.numbers(v, &["exit_code"]);
+            } else if self.op == "start_search" {
+                self.console.reference(out, v, "search_id", "search_id_ref");
+            }
+        } else {
+            out.numbers(
+                v,
+                &[
+                    "size_bytes",
+                    "exit_code",
+                    "total",
+                    "sent",
+                    "width",
+                    "height",
+                ],
+            );
+            out.counts(
+                v,
+                &["entries", "files", "results", "jobs", "searches", "matches"],
+            );
+            if out.number("job_id_ref").is_none() {
+                self.console.reference(out, v, "job_id", "job_id_ref");
+            }
+            if out.number("search_id_ref").is_none() {
+                self.console.reference(out, v, "search_id", "search_id_ref");
+            }
+            out.bytes(v, "output", "output_bytes");
+            out.bytes(v, "content", "content_bytes");
+        }
         for key in ["truncated", "output_truncated", "cleanup_pending", "failed"] {
             if v[key] == true {
                 out.add(key, 1);
             }
         }
         if self.console.level != Level::Normal {
-            out.numbers(v, &["offset", "next_offset", "visited", "skipped"]);
+            out.numbers(v, &["pid", "offset", "next_offset", "visited", "skipped"]);
         }
         if self.console.level == Level::Debug {
-            out.add("execution_us", (execution_ms * 1000.0) as u64);
+            if self.op != "process_exit" {
+                out.add("execution_us", (execution_ms * 1000.0) as u64);
+            }
             out.add("fields", v.as_object().map_or(0, |m| m.len()) as u64);
         }
-        self.emit(Phase::Ok(self.start.elapsed()), out);
     }
 }
 
@@ -518,10 +548,147 @@ mod tests {
             }
         }
     }
+    #[cfg(target_os = "linux")]
     #[test]
-    fn no_untrusted_text_reaches_any_level() {
+    fn terminal_previews_and_background_completion() {
+        for tty in [true, false] {
+            let capture = Capture::default();
+            let c = Console::writer(Level::Normal, capture.clone(), tty, tty, true).unwrap();
+            let p = json!({"root":"work","command":"sleep 0.6 && cat demo.txt"});
+            let job = json!({"job_id":"opaque-id","status":"exited","exit_code":0});
+            c.begin("start_process", &p, &Value::Null)
+                .success(&json!({"job_id":"opaque-id","status":"running"}), 0.5);
+            c.process_exit(&job, Duration::from_millis(640));
+            c.process_exit(&job, Duration::from_millis(640));
+            c.begin("start_process", &p, &Value::Null)
+                .success(&job, 1.0);
+            c.begin(
+                "read_file",
+                &json!({"root":"work","path":"文档说明.md"}),
+                &Value::Null,
+            )
+            .failure("operation_timeout");
+            let text = capture.until("operation_timeout");
+            assert!(text.contains("work:/文档说明.md"));
+            assert!(text.contains("sleep 0.6 && cat demo.txt"));
+            assert_eq!(text.contains("\x1b["), tty);
+            assert_eq!(text.matches("640.00ms").count(), 1);
+            assert_eq!(text.matches("(exit 0)").count(), 1);
+            assert!(!text.contains("opaque-id"));
+        }
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn concurrent_jobs_and_early_completion() {
+        let capture = Capture::default();
+        let c = Console::with_writer(Level::Normal, capture.clone()).unwrap();
+        let start = |key, cmd| {
+            c.begin(
+                "start_process",
+                &json!({"root":"work","command":cmd}),
+                &Value::Null,
+            )
+            .success(&json!({"job_id":key,"status":"running"}), 0.1)
+        };
+        let finish = |key| {
+            c.process_exit(
+                &json!({"job_id":key,"status":"exited","exit_code":0}),
+                Duration::from_secs(2),
+            )
+        };
+        start("a", "sleep 2");
+        finish("b");
+        start("b", "curl private-marker");
+        finish("a");
+        let text = capture.until("[1] sleep 2  (exit 0)");
+        assert_eq!(text.lines().count(), 4);
+        assert_eq!(text.matches("[2] curl private-marker").count(), 2);
+        assert_eq!(text.matches("2.00s").count(), 2);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn summaries_and_task_ids_survive_out_of_order_replies() {
+        for level in [Level::Normal, Level::Verbose, Level::Debug] {
+            let cap = Capture::default();
+            let c = Console::with_writer(level, cap.clone()).unwrap();
+            let call = |name, p: Value, v: Value| c.begin(name, &p, &Value::Null).success(&v, 0.5);
+            let job = json!({"job_id":"j"});
+            let search = json!({"search_id":"s"});
+            call(
+                "start_process",
+                json!({"command":"cat"}),
+                json!({"job_id":"j","status":"running"}),
+            );
+            call("write_process_stdin", job.clone(), json!({"sent":3}));
+            c.process_exit(
+                &json!({"job_id":"j","status":"terminated"}),
+                Duration::from_secs(2),
+            );
+            call("terminate_process", job, json!({"status":"terminated"}));
+            call(
+                "start_search",
+                json!({"root":"work","query":"中文\n词"}),
+                search.clone(),
+            );
+            call("stop_search", search, json!({}));
+            call("list_processes", json!({}), json!({"jobs":[{},{}]}));
+            call(
+                "list_directory",
+                json!({"root":"work"}),
+                json!({"entries":[{}]}),
+            );
+            call("list_searches", json!({}), json!({"searches":[]}));
+            let text = cap.until("(0 searches)");
+            for pattern in [
+                "process  stdin      [1] cat",
+                "process  exit       [1] cat",
+                "process  terminate  [1] cat",
+                "search  stop       [1] work:/ \"中文\\n词\"",
+                "(2 processes)",
+                "(1 entry)",
+            ] {
+                assert!(text.contains(pattern), "{text}");
+            }
+            assert_eq!(text.contains("#0001 exit"), level != Level::Normal);
+        }
+    }
+
+    #[test]
+    fn browser_step_error_in_success_envelope() {
+        let cap = Capture::default();
+        let c = Console::with_writer(Level::Normal, cap.clone()).unwrap();
+        c.begin(
+            "browser_do",
+            &json!({"steps":[{"click":"r1"}]}),
+            &Value::Null,
+        )
+        .success(
+            &json!({"failed":{"step":1,"code":"browser_stale_reference"},"text":"page-body"}),
+            0.5,
+        );
+        let row = cap.until("(failed)");
+        assert!(row.contains("click \"r1\"  browser_stale_reference  step=1"));
+        assert!(!row.contains("page-body"));
+    }
+
+    #[test]
+    fn private_previews_are_opt_in_even_in_debug() {
+        for level in [Level::Normal, Level::Verbose, Level::Debug] {
+            let cap = Capture::default();
+            let c = Console::writer(level, cap.clone(), true, false, false).unwrap();
+            let p = json!({"path":"private-marker","root":"private-marker","command":"echo private-marker","steps":[{"open":"https://private-marker"}],"query":"private-marker"});
+            for op in ["read_file", "start_process", "start_search", "browser_do"] {
+                c.begin(op, &p, &Value::Null).success(&json!({}), 1.);
+            }
+            c.begin("device_info", &Value::Null, &Value::Null)
+                .failure("operation_timeout");
+            assert!(!cap.until("operation_timeout").contains("private-marker"));
+        }
+    }
+    #[test]
+    fn tty_escapes_controls_and_omits_payloads_at_every_level() {
         let secret = "private-marker\x1b[2J\r\n";
-        let params = json!({"path":secret,"root":secret,"cwd":secret,"command":format!("git status {secret}"),"text":secret,"content":secret,"job_id":secret,"steps":[{"type":secret}],"query":secret,"url":secret,"execution_budget_ms":secret});
+        let params = json!({"path":"private.txt\n","root":"work","cwd":"dir","command":"cat .env\x1b[2J\r\n","text":secret,"content":secret,"job_id":secret,"steps":[{"type":secret}],"query":secret,"url":secret,"execution_budget_ms":secret});
         let result = json!({"output":secret,"content":secret,"status":secret,"error":secret,"job_id":secret,"state":secret,"size_bytes":secret});
         for level in [Level::Normal, Level::Verbose, Level::Debug] {
             let cap = Capture::default();
@@ -539,14 +706,17 @@ mod tests {
             c.begin("device_info", &params, &params).failure(secret);
             let text = cap.until("operation_failed");
             assert!(!text.contains("private-marker") && !text.contains(['\x1b', '\r']));
-            assert_eq!(text.lines().count(), 14);
-            assert!(text.contains("#0006 unknown") && text.contains("output_bytes="));
+            assert_eq!(
+                text.lines().count(),
+                if level == Level::Normal { 7 } else { 14 }
+            );
+            assert!(text.contains("unknown"));
             assert_eq!(text.contains("execution_us="), level == Level::Debug);
         }
     }
     #[cfg(target_os = "linux")]
     #[test]
-    fn poll_success_is_coalesced_and_errors_remain_visible() {
+    fn poll_success_is_silent_and_errors_remain_visible() {
         let cap = Capture::default();
         let c = Console::with_writer(Level::Normal, cap.clone()).unwrap();
         for _ in 0..8 {
@@ -555,9 +725,9 @@ mod tests {
         }
         c.begin("read_process", &Value::Null, &Value::Null)
             .failure("operation_busy");
-        let lines = cap.until("read_process ok ×8");
+        let lines = cap.until("operation_busy");
         assert!(lines.contains("operation_busy"));
-        assert_eq!(lines.lines().count(), 2);
+        assert_eq!(lines.lines().count(), 1);
     }
 
     #[test]

@@ -230,9 +230,23 @@ impl Runtime {
         crate::private_roots::check(&config.roots, config_path)?;
         let searches = Searches::new(Arc::clone(&files));
         let sandbox = Arc::new(Sandbox::prepare(&config, &policy, config_path)?);
-        let exit_hook: Option<ExitHook> = audit.as_ref().map(|audit| {
-            let audit = Arc::clone(audit);
-            Arc::new(move |id: String, result: Value| {
+        let activity = activity::Console::open();
+        let exit_hook: Option<ExitHook> = (audit.is_some() || activity.is_some()).then(|| {
+            let console = activity.clone();
+            let audit = audit.clone();
+            Arc::new(move |id: String, mut result: Value| {
+                let elapsed = result
+                    .as_object_mut()
+                    .and_then(|m| m.remove("elapsed_us"))
+                    .and_then(|v| v.as_u64())
+                    .map(Duration::from_micros)
+                    .unwrap_or_default();
+                if let Some(console) = &console {
+                    console.process_exit(&result, elapsed);
+                }
+                let Some(audit) = &audit else {
+                    return;
+                };
                 let started_ms = result
                     .get("started_at")
                     .and_then(Value::as_f64)
@@ -298,7 +312,7 @@ impl Runtime {
         ));
         let receipts = Receipts::new(&config.token)?;
         Ok(Arc::new(Self {
-            activity: activity::Console::open(),
+            activity,
             config,
             policy,
             files,
@@ -1234,14 +1248,14 @@ impl Runtime {
             if let Some(call) = &activity {
                 match &reply {
                     Ok(Ok((Outcome::Success(_), _, _))) => {}
-                    Ok(Ok((Outcome::Failure(error), _, _))) => call.failure(&error.code),
+                    Ok(Ok((Outcome::Failure(error), _, _))) => call.failed(error),
                     Ok(Err(_)) => call.failure("agent_error"),
                     Err(_) => call.failure("operation_timeout"),
                 }
             }
             match reply {
                 Ok(Ok((Outcome::Success(value), elapsed, receipt))) => {
-                    send_success(&response_sender, &response_id, value, elapsed, receipt.as_deref(),activity.as_ref()).await
+                    send_success(&response_sender, &response_id, value, elapsed, receipt.as_deref(),activity).await
                 }
                 Ok(Ok((Outcome::Failure(error), elapsed, _))) => {
                     send_failure_wait(&response_sender, &response_id, &error, Some(elapsed)).await
@@ -1332,7 +1346,7 @@ async fn send_success(
     result: Value,
     elapsed: f64,
     receipt: Option<&str>,
-    activity: Option<&activity::Call>,
+    activity: Option<activity::Call>,
 ) {
     let encoded = {
         let mut value = json!({"type":"result", "id":id, "execution_ms":elapsed});

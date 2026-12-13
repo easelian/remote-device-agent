@@ -98,6 +98,7 @@ struct State {
     closed: bool,
 }
 struct Job {
+    created: Instant,
     id: String,
     request_id: String,
     state: Mutex<State>,
@@ -112,6 +113,7 @@ impl Job {
     fn new(id: String, request_id: &str) -> Self {
         Self {
             id,
+            created: Instant::now(),
             request_id: request_id.into(),
             state: Mutex::new(State {
                 pid: None,
@@ -745,6 +747,8 @@ fn finish(job: &Job, hook: Option<&ExitHook>) {
     if let Some(hook) = hook {
         let mut summary = job.read(0, 0, false);
         summary["cleanup_pending"] = json!(false);
+        // Hook-only metadata. Never included in a process RPC response.
+        summary["elapsed_us"] = json!(job.created.elapsed().as_micros() as u64);
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             hook(job.request_id.clone(), summary)
         }))
