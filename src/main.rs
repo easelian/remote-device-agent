@@ -42,13 +42,22 @@ fn main() {
     match parse(&args) {
         Ok(Action::Help) => print!("{}", rdh_agent::cli::help()),
         Ok(Action::Version) => println!("{}", env!("CARGO_PKG_VERSION")),
-        Ok(Action::Launch) => run_async(async {
+        Ok(action @ (Action::Launch | Action::Trace(_))) => run_async(async move {
             let (stop, shutdown) = tokio::sync::watch::channel(false);
             let signal = tokio::spawn(async move {
                 wait_for_shutdown().await;
                 let _ = stop.send(true);
             });
-            let result = rdh_agent::online_update::launch(shutdown).await;
+            let result = match action {
+                Action::Trace(path) => {
+                    rdh_agent::online_update::launch_with_trace(
+                        shutdown,
+                        Some(std::path::Path::new(&path)),
+                    )
+                    .await
+                }
+                _ => rdh_agent::online_update::launch(shutdown).await,
+            };
             signal.abort();
             result
         }),

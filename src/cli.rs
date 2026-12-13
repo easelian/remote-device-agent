@@ -6,6 +6,7 @@ pub enum Action {
     Help,
     Version,
     Launch,
+    Trace(String),
     Unbind,
     Update,
     Doctor,
@@ -49,11 +50,15 @@ impl Level {
 
 pub(crate) fn level() -> Level {
     use std::io::IsTerminal;
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    let flag = if first.as_deref() == Some(std::ffi::OsStr::new("--trace")) {
+        args.nth(1)
+    } else {
+        first
+    };
     Level::resolve(
-        std::env::args_os()
-            .nth(1)
-            .as_deref()
-            .and_then(|v| v.to_str()),
+        flag.as_deref().and_then(|v| v.to_str()),
         std::env::var("RDH_LOG_LEVEL").ok().as_deref(),
         std::env::var_os("RDH_VERBOSE").is_some_and(|v| v == "1"),
         std::io::stderr().is_terminal(),
@@ -72,6 +77,16 @@ pub fn parse(argv: &[String]) -> Result<Action> {
         .as_slice()
     {
         [] | ["--quiet" | "--verbose" | "--debug"] => Ok(Action::Launch),
+        ["--trace", path]
+        | ["--trace", path, "--quiet" | "--verbose" | "--debug"]
+        | ["--quiet" | "--verbose" | "--debug", "--trace", path]
+            if !path.is_empty() && !path.starts_with('-') =>
+        {
+            Ok(Action::Trace((*path).to_owned()))
+        }
+        ["--trace", ..] | [_, "--trace", ..] => Err(Error::message(
+            "Use rdh [--quiet|--verbose|--debug] --trace <new-file.jsonl>",
+        )),
         ["unbind"] => Ok(Action::Unbind),
         ["update"] => Ok(Action::Update),
         ["doctor"] => Ok(Action::Doctor),
@@ -83,7 +98,7 @@ pub fn parse(argv: &[String]) -> Result<Action> {
 
 pub fn help() -> String {
     format!(
-        "Remote Device Agent {}\n\n  rdh          Start; open the browser and wait for approval when unbound\n  rdh --quiet    Hide live activity (default for redirected stderr)\n  rdh --verbose  Show detailed activity and connection events\n  rdh --debug    Also show RPC timing and request metadata\n  RDH_LOG_LEVEL=quiet|normal|verbose|debug (normal on a terminal)\n  rdh unbind   Revoke access, disable automatic startup, and stop the Agent\n  rdh update   Update a native installation\n  rdh doctor   Show installation and automatic startup paths\n  rdh --help   Show this help\n  rdh --version  Show the version\n",
+        "Remote Device Agent {}\n\n  rdh          Start; open the browser and wait for approval when unbound\n  rdh --quiet    Hide live activity (default for redirected stderr)\n  rdh --verbose  Show detailed activity and connection events\n  rdh --debug    Also show RPC timing and request metadata\n  rdh --trace FILE  Record complete RPC payloads to a new private JSONL file (may contain secrets)\n  RDH_LOG_LEVEL=quiet|normal|verbose|debug (normal on a terminal)\n  rdh unbind   Revoke access, disable automatic startup, and stop the Agent\n  rdh update   Update a native installation\n  rdh doctor   Show installation and automatic startup paths\n  rdh --help   Show this help\n  rdh --version  Show the version\n",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -113,6 +128,12 @@ mod tests {
         for (argv, expected) in [
             (vec![], Action::Launch),
             (vec!["--quiet"], Action::Launch),
+            (
+                vec!["--trace", "log.jsonl"],
+                Action::Trace("log.jsonl".into()),
+            ),
+            (vec!["--quiet", "--trace", "a"], Action::Trace("a".into())),
+            (vec!["--trace", "a", "--debug"], Action::Trace("a".into())),
             (vec!["--debug"], Action::Launch),
             (vec!["--verbose"], Action::Launch),
             (vec!["unbind"], Action::Unbind),
@@ -124,6 +145,7 @@ mod tests {
             assert_eq!(parse(&args(&argv)).unwrap(), expected);
         }
         for removed in [
+            "--trace",
             "--server",
             "--config",
             "--profile",
