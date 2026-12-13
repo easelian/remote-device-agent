@@ -466,6 +466,11 @@ pub async fn launch(mut shutdown: watch::Receiver<bool>) -> Result<()> {
             _ = shutdown.changed() => { let _ = stop.send(true); task.await }
         };
     }
+    // The supervisor owns the interactive terminal. A second launch may
+    // have a pending startup decision even while the worker holds its lock.
+    if !binding::pending_unbind(&config)? {
+        crate::startup::confirm_pending(&config)?;
+    }
     let root = root()?;
     directory(&root)?;
     let supervisor = binding::sidecar(&config, ".launcher");
