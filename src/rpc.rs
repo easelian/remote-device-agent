@@ -83,12 +83,12 @@ struct Flight {
     runtime: Arc<Runtime>,
     id: String,
     active_ids: ActiveIds,
-    _permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 struct DiagnosticFlight {
     runtime: Arc<Runtime>,
-    _permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 struct ResponseFlight(Arc<Runtime>);
@@ -138,6 +138,8 @@ impl CompletionGate {
 
 impl Drop for DiagnosticFlight {
     fn drop(&mut self) {
+        // Shutdown observes active == 0 as completion. Return capacity first.
+        drop(self.permit.take());
         self.runtime.active.fetch_sub(1, Ordering::AcqRel);
         self.runtime.finished.notify_one();
     }
@@ -148,6 +150,8 @@ impl Drop for Flight {
         if let Ok(mut ids) = self.active_ids.lock() {
             ids.remove(&self.id);
         }
+        // Shutdown observes active == 0 as completion. Return capacity first.
+        drop(self.permit.take());
         self.runtime.active.fetch_sub(1, Ordering::AcqRel);
         self.runtime.finished.notify_one();
     }
@@ -711,7 +715,7 @@ impl Runtime {
         self.active.fetch_add(1, Ordering::AcqRel);
         let flight = DiagnosticFlight {
             runtime: Arc::clone(self),
-            _permit: permit,
+            permit: Some(permit),
         };
         let audit = Arc::clone(audit);
         tokio::task::spawn_blocking(move || {
@@ -1158,7 +1162,7 @@ impl Runtime {
             runtime: Arc::clone(self),
             id: id.to_owned(),
             active_ids: Arc::clone(ids),
-            _permit: permit,
+            permit: Some(permit),
         });
         let request = Request {
             id: id.to_owned(),

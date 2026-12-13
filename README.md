@@ -88,6 +88,8 @@ The public commands are:
 | `rdh --help` | Show command help. |
 | `rdh --version` | Show the executable version. |
 
+The Agent automatically selects a Core and reconnects after a network interruption. Brief recoveries are silent by default. If an interruption lasts more than five seconds, the Agent reports it once and confirms when service returns. Leave the Agent running during recovery.
+
 ### Unbind or remove the Agent
 
 Run `rdh unbind` before removing the executable. If the Hub cannot be reached,
