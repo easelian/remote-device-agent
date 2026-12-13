@@ -671,30 +671,12 @@ struct Step<'a> {
     verb: &'static str,
     map: &'a serde_json::Map<String, Value>,
 }
-const VERBS: [&str; 18] = [
-    "open",
-    "click",
-    "hover",
-    "fill",
-    "paste",
-    "select",
-    "check",
-    "press",
-    "scroll",
-    "drag",
-    "upload",
-    "wait",
-    "dialog",
-    "tab",
-    "close",
-    "resume",
-    "pause",
-    "delete_profile",
-];
 impl<'a> Step<'a> {
     fn parse(value: &'a Value) -> Result<Self> {
         let map = value.as_object().ok_or_else(invalid)?;
-        let mut verbs = VERBS.iter().filter(|verb| map.contains_key(**verb));
+        let mut verbs = crate::browser::STEP_VERBS
+            .iter()
+            .filter(|verb| map.contains_key(**verb));
         let verb = verbs.next().ok_or_else(invalid)?;
         if verbs.next().is_some() {
             return Err(invalid());

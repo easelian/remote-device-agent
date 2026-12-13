@@ -35,6 +35,27 @@ pub const OPERATIONS: &[&str] = &[
     "browser_see",
 ];
 
+pub(crate) const STEP_VERBS: [&str; 18] = [
+    "open",
+    "click",
+    "hover",
+    "fill",
+    "paste",
+    "select",
+    "check",
+    "press",
+    "scroll",
+    "drag",
+    "upload",
+    "wait",
+    "dialog",
+    "tab",
+    "close",
+    "resume",
+    "pause",
+    "delete_profile",
+];
+
 /// Internal process entry, recognized before public CLI arguments are parsed.
 #[doc(hidden)]
 pub fn run_internal_supervisor() -> Option<crate::error::Result<()>> {

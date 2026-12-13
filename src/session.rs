@@ -82,6 +82,7 @@ impl RetryDelays {
 }
 
 struct SessionState {
+    trace: Option<crate::trace::Trace>,
     running: Option<Arc<crate::binding::Running>>,
     failed_assignment: Option<String>,
     discovery_attempt: Option<String>,
@@ -102,6 +103,7 @@ impl SessionState {
     fn new() -> Self {
         Self {
             running: None,
+            trace: None,
             failed_assignment: None,
             discovery_attempt: None,
             previous_connection: None,
@@ -192,17 +194,25 @@ type Transport = (
     tokio::task::JoinHandle<std::result::Result<(), ()>>,
 );
 
-fn start_transport(socket: WebSocket) -> Transport {
+fn start_transport(socket: WebSocket, trace: Option<crate::trace::Trace>) -> Transport {
     let (mut sink, stream) = socket.split();
     let (sender, mut rx, send_failed) = transport::channel();
     let writer = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
+            let pending = if let Some(trace) = trace.as_ref().filter(|_| frame.rpc) {
+                trace.reserve("out", "text", frame.message.clone().into_data())
+            } else {
+                None
+            };
             if tokio::time::timeout(Duration::from_secs(5), frame.write_to(&mut sink))
                 .await
                 .map_err(|_| ())?
                 .is_err()
             {
                 return Err(());
+            }
+            if let Some(pending) = pending {
+                pending.commit();
             }
         }
         Ok::<(), ()>(())
@@ -399,7 +409,8 @@ async fn session(
         },
         _ = interrupted(shutdown) => return End::Stop,
     };
-    let (mut stream, mut sender, mut send_failed, mut writer) = start_transport(socket);
+    let (mut stream, mut sender, mut send_failed, mut writer) =
+        start_transport(socket, state.trace.clone());
     let mut generation = runtime.next_generation();
     let active_ids = Arc::new(Mutex::new(HashSet::new()));
     type Attempt<'a> = futures_util::future::BoxFuture<'a, (Option<Candidate>, Option<String>)>;
@@ -463,7 +474,7 @@ async fn session(
                     retry_at=Instant::now()+Duration::from_secs(2);
                     continue;
                 };
-                let (new_stream,new_sender,new_failure,new_writer)=start_transport(socket);
+                let (new_stream,new_sender,new_failure,new_writer)=start_transport(socket,state.trace.clone());
                 let next=runtime.next_generation();
                 if !runtime.switch_cluster(generation,next,id.clone(),new_sender.clone()){
                     new_writer.abort();
@@ -557,9 +568,9 @@ async fn session(
                     source_closed=true;
                     continue;
                 }
-                let raw = match message {
-                    Some(Ok(Message::Text(value))) => value.as_bytes().to_vec(),
-                    Some(Ok(Message::Binary(value))) => value.to_vec(),
+                let (raw,frame_kind) = match message {
+                    Some(Ok(Message::Text(value))) => (value.into(), "text"),
+                    Some(Ok(Message::Binary(value))) => (value, "binary"),
                     // Tungstenite queues the matching Pong on read and flushes it
                     // on the next socket poll, even when the application is idle.
                     Some(Ok(Message::Ping(_))) => {
@@ -614,6 +625,11 @@ async fn session(
                     Ok(Value::Object(value)) => Value::Object(value),
                     _ => break End::Retry { was_ready: ready, reason: "Invalid Gateway message".into() },
                 };
+                if ready && let Some(trace)=&state.trace
+                    && matches!(value["type"].as_str(),Some("request"|"operation_ack"))
+                    && let Some(pending)=trace.reserve("in",frame_kind,raw) {
+                    pending.commit();
+                }
                 if !ready {
                     if let Some(assignment)=&assignment {
                         let expected_type = if accepted.is_some() { "active" } else { "ready" };
@@ -774,7 +790,7 @@ pub async fn run(
     runtime: &Arc<Runtime>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    run_with_status(network, config, runtime, shutdown, None).await
+    run_with_status(network, config, runtime, shutdown, None, None).await
 }
 
 pub(crate) async fn run_with_status(
@@ -783,10 +799,12 @@ pub(crate) async fn run_with_status(
     runtime: &Arc<Runtime>,
     mut shutdown: watch::Receiver<bool>,
     running: Option<Arc<crate::binding::Running>>,
+    trace: Option<crate::trace::Trace>,
 ) -> Result<()> {
     let mut delays = RetryDelays::new();
     let mut state = SessionState::new();
     state.running = running;
+    state.trace = trace;
     state.start_notice();
     loop {
         let outcome = session(network, config, runtime, &mut shutdown, &mut state).await;
@@ -1055,15 +1073,32 @@ mod admission_tests {
         });
         let network = Network::new(None, None, "", None).unwrap();
         let (_stop, shutdown) = watch::channel(false);
+        let trace_path = root.0.join("reconnect.jsonl");
         let outcome = tokio::time::timeout(
             Duration::from_secs(9),
-            run(&network, &config, &runtime, shutdown),
+            crate::trace::capture(Some(&trace_path), |trace| {
+                run_with_status(&network, &config, &runtime, shutdown, None, trace)
+            }),
         )
         .await
         .expect("Agent should reconnect without restarting");
         assert!(matches!(outcome, Err(Error::AuthorizationRejected(_))));
         core_task.await.unwrap();
         let requests = requests.lock().unwrap().clone();
+        let mut counts = [0; 4];
+        for line in std::fs::read_to_string(trace_path).unwrap().lines() {
+            let event: Value = serde_json::from_str(line).unwrap();
+            let raw: Value = serde_json::from_str(event["raw"].as_str().unwrap()).unwrap();
+            let index = match (event["direction"].as_str(), raw["type"].as_str()) {
+                (Some("in"), Some("request")) => 0,
+                (Some("out"), Some("result")) => 1,
+                (Some("out"), Some("operation_result")) => 2,
+                (Some("in"), Some("operation_ack")) => 3,
+                _ => panic!("unexpected trace event: {line}"),
+            };
+            counts[index] += 1;
+        }
+        assert_eq!(counts, [COUNT, COUNT, COUNT * 2, COUNT]);
         assert_eq!(requests.len(), 6);
         assert!(requests[0].get("previous_connection").is_none());
         assert_ne!(requests[0]["attempt_id"], requests[1]["attempt_id"]);

@@ -281,7 +281,7 @@ async fn live_activity_uses_terminal_defaults_and_never_echoes_payloads() {
     let _fixture = Fixture(base.clone());
     let root = base.join("work");
     std::fs::create_dir(&root).unwrap();
-    std::fs::write(root.join("private-marker.txt"), "private-marker\x1b[2J").unwrap();
+    std::fs::write(root.join("private-marker.txt"), "content-marker\x1b[2J").unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = ProfilePaths::resolve(&base.join("config"), DEFAULT_SERVER, "default", None)
         .unwrap()
@@ -292,19 +292,28 @@ async fn live_activity_uses_terminal_defaults_and_never_echoes_payloads() {
         "token":"isolated-activity-test-token-123456789","roots":{"work":root},
         "allow_write":false,"allow_shell":false
     })).unwrap().write_new(&config).unwrap();
-    for (tty, flag, visible) in [
-        (true, None, true),
-        (true, Some("--quiet"), false),
-        (false, None, false),
-        (false, Some("--debug"), true),
+    for (tty, flag, visible, previews) in [
+        (true, None, true, false),
+        (true, None, true, true),
+        (true, Some("--quiet"), false, false),
+        (false, None, false, false),
+        (false, Some("--debug"), true, false),
     ] {
         let mut cmd = command(&base);
-        cmd.env_remove("RDH_LOG_LEVEL")
+        cmd.env("NO_COLOR", "1")
+            .env("RDH_ACTIVITY_PREVIEWS", if previews { "1" } else { "0" })
+            .env_remove("RDH_LOG_LEVEL")
             .env_remove("RDH_VERBOSE")
             .stdout(Stdio::null());
         if let Some(flag) = flag {
             cmd.arg(flag);
         }
+        let trace = base.join("raw.jsonl");
+        let tracing = flag == Some("--quiet");
+        if tracing {
+            cmd.arg("--trace").arg(&trace);
+        }
+        let mut expected = Vec::new();
         let mut master = None;
         if tty {
             let (mut a, mut b) = (-1, -1);
@@ -336,12 +345,16 @@ async fn live_activity_uses_terminal_defaults_and_never_echoes_payloads() {
             for (suffix,budget) in [("one",5000),("two",0)] {
                 let req=json!({"type":"request","id":format!("private-marker-{suffix}"),"operation":"read_file","execution_budget_ms":budget,
                     "params":{"root":"work","path":"private-marker.txt"}});
-                ws.send(Message::Text(req.to_string().into())).await.unwrap();
+                let raw=format!(" {}\n",serde_json::to_string_pretty(&req).unwrap());
+                expected.push(("in",if budget==0 {"binary"} else {"text"},raw.clone()));
+                let frame=if budget==0 {Message::Binary(raw.into_bytes().into())}else{Message::Text(raw.into())};
+                ws.send(frame).await.unwrap();
                 let reply=ws.next().await.unwrap().unwrap();
+                expected.push(("out","text",reply.to_text().unwrap().to_owned()));
                 let value:Value=serde_json::from_str(reply.to_text().unwrap()).unwrap();
                 assert_eq!(value["id"],req["id"]);
                 if budget==0 {assert_eq!(value["error_code"],"operation_timeout");}
-                else {assert_eq!(value["result"]["content"],"private-marker\x1b[2J");}
+                else {assert_eq!(value["result"]["content"],"content-marker\x1b[2J");}
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
             // SAFETY: the spawned child is still owned and unreaped.
@@ -351,6 +364,34 @@ async fn live_activity_uses_terminal_defaults_and_never_echoes_payloads() {
             .await
             .unwrap()
             .unwrap();
+        if tracing {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&trace).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            let original = std::fs::read_to_string(&trace).unwrap();
+            let events = original
+                .lines()
+                .map(|l| serde_json::from_str::<Value>(l).unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(events.len(), expected.len());
+            for (event, (direction, frame, raw)) in events.iter().zip(expected) {
+                assert_eq!(event["direction"], direction);
+                assert_eq!(event["frame"], frame);
+                assert_eq!(event["raw"], raw);
+                assert!(event["ts_us"].is_u64());
+            }
+            let again = tokio::time::timeout(
+                Duration::from_secs(5),
+                command(&base).arg("--trace").arg(&trace).output(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(!again.status.success());
+            assert_eq!(std::fs::read_to_string(&trace).unwrap(), original);
+        }
         let mut bytes = output.stderr;
         if let Some(mut master) = master {
             // The Linux PTY master returns EIO when the last slave closes.
@@ -360,13 +401,19 @@ async fn live_activity_uses_terminal_defaults_and_never_echoes_payloads() {
         }
         let text = String::from_utf8(bytes).unwrap();
         assert!(output.status.success(), "{text}");
-        assert!(!text.contains("private-marker") && !text.contains('\x1b'));
+        assert!(!text.contains("content-marker") && !text.contains('\x1b'));
+        assert!(!text.contains("private-marker-one") && !text.contains("private-marker-two"));
+        assert_eq!(text.contains("private-marker.txt"), previews);
         assert_eq!(
-            text.contains("#0001 read_file → received"),
-            visible,
+            text.contains("     file  read       work:/private-marker.txt"),
+            previews,
             "{text}"
         );
-        assert_eq!(text.contains("#0001 read_file ← ok"), visible, "{text}");
+        assert_eq!(
+            text.contains("#0001 response"),
+            flag == Some("--debug"),
+            "{text}"
+        );
         assert_eq!(text.contains("operation_timeout"), visible, "{text}");
         assert_eq!(text.contains("execution_us="), flag == Some("--debug"));
         if visible {

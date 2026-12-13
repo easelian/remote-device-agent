@@ -86,15 +86,22 @@ The public commands are:
 | `rdh --quiet` | Hide live activity. Startup and connection notices remain visible. |
 | `rdh --verbose` | Show each poll, extra activity fields and connection diagnostics. |
 | `rdh --debug` | Also show request budgets, receipt and cluster flags, and execution time. |
+| `rdh --trace ./rpc.jsonl` | Write complete RPC payloads to a new, private JSONL file. Can be combined with any activity level. |
 | `rdh doctor` | Show the command entry, installation source, other installations, and recorded startup executable. |
 | `rdh --help` | Show command help. |
 | `rdh --version` | Show the executable version. |
 
-When stderr is a terminal, the Agent shows live calls by default. Each pair of lines shares a local number. Times are UTC. The elapsed time ends when the Agent prepares its response, before network delivery. A timeout can leave the outcome unknown. Normal mode groups successful process, search, receipt and update polls by operation over one second.
+Terminal activity defaults to five columns showing local time, duration, category, action and a summary. Ordinary calls appear once when the Agent prepares its response, before network delivery. Background processes show a local task number and a dash on start. The exit line repeats the number and command preview with total job duration and exit status. Normal mode hides successful process, search, receipt and update polls. Processes and searches have independent local numbers. List operations show returned counts. Verbose and debug modes keep the same columns and append the call number, phase and diagnostics. Redirected logs use UTC. Set `NO_COLOR=1` to disable colors. A timeout can leave the outcome unknown.
 
 Set `RDH_LOG_LEVEL` to `quiet`, `normal`, `verbose` or `debug`. An explicit flag takes precedence, followed by this variable, then the legacy `RDH_VERBOSE=1`. Redirected stderr defaults to quiet. Use `RDH_LOG_LEVEL=normal rdh` to include activity in redirected output.
 
-Activity lines use temporary references for paths and job IDs. They show selected command names, counts and statuses. Even debug activity omits command arguments, file contents, stdin, process output, browser input, URLs and raw error messages. A slow terminal can drop activity lines. The local audit log is independent.
+Activity hides paths, commands, queries and browser targets by default at every level. Only set `RDH_ACTIVITY_PREVIEWS=1` in a private terminal. With previews enabled, activity logs display paths, shell commands, search queries and up to four browser actions including URLs and control names without redaction. Inline credentials are visible. Control characters are escaped and long previews are truncated (up to 512 bytes of command text). Use `rdh --quiet` when sharing or recording a terminal. Activity never includes file contents, stdin, raw process output, form values or raw error messages. A slow terminal can drop activity lines. Local audit logging remains independent.
+
+Use `rdh --quiet --trace ./rpc.jsonl` to diagnose a single run without printing activity. The file must not exist. Choose a directory outside shared roots. Each line includes `ts_us` (Unix microseconds), `direction` (`in` or `out`), `frame` (`text` or `binary`) and `raw`. Decoding the JSON string `raw` yields the original UTF-8 WebSocket message payload, including whitespace. Inspect a message with `jq '.raw | fromjson' rpc.jsonl`.
+
+Trace records incoming `request` and `operation_ack` messages and successfully sent `result` and `operation_result` messages, including replays. It excludes handshake and heartbeat traffic. The Agent sees the Hub's device RPC protocol. Original MCP client messages are only available upstream. Tool response limits still apply. Local audit summaries and rotation remain independent.
+
+Trace files contain unredacted data including commands, file contents and outputs. They grow without rotation. Stop the Agent normally to drain the queue. If the queue fills (128 messages or 8 MiB), recording stops with an incomplete trace warning so RPCs can continue. A write error reports incomplete capture and stops tracing. Reconnects continue in the same file. An online update starts a separate file with a worker-specific suffix.
 
 The Agent automatically selects a Core and reconnects after a network interruption. Brief recoveries are silent by default. If an interruption lasts more than five seconds, the Agent reports it once and confirms when service returns. Leave the Agent running during recovery.
 
@@ -113,6 +120,8 @@ for a later pairing.
 ### Update
 
 For a supported standalone or npm Agent connected through Core, the device owner can start an online update from the device page. The launcher checks the new worker's Core connection before stopping the old worker. See [online updates](docs/maintenance.md#online-updates).
+
+An online update keeps the installed launcher. If running `rdh` only says the Agent is already running when a startup decision is pending, stop the Agent and update the launcher once to rc.18 or later using the installation method below. Restart it and check the prompt. Keep the existing binding.
 
 For a local update, finish managed work and stop the Agent. For a standalone installation, run the updater.
 

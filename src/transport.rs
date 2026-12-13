@@ -14,6 +14,7 @@ pub const MAX_QUEUED_MESSAGES: usize = 16;
 
 pub struct Frame {
     pub message: Message,
+    pub(crate) rpc: bool,
     flush: bool,
     // Held until the actual socket send finishes or the queued frame is dropped.
     _bytes: OwnedSemaphorePermit,
@@ -76,6 +77,9 @@ impl Sender {
     }
 
     fn try_enqueue(&self, message: Message, flush: bool) -> Result<()> {
+        self.try_enqueue_kind(message, flush, false)
+    }
+    fn try_enqueue_kind(&self, message: Message, flush: bool, rpc: bool) -> Result<()> {
         let bytes = match &message {
             Message::Text(value) => value.len(),
             Message::Binary(value) | Message::Ping(value) | Message::Pong(value) => value.len(),
@@ -91,6 +95,7 @@ impl Sender {
             .try_send(Frame {
                 message,
                 flush,
+                rpc,
                 _bytes: permit,
             })
             .map_err(|_| Error::message("Connection send budget exceeded"))
@@ -118,20 +123,33 @@ impl Sender {
     }
 
     pub fn json(&self, value: &Value) -> Result<()> {
-        self.send(Message::Text(serde_json::to_string(value)?.into()))
+        let rpc = matches!(value["type"].as_str(), Some("result" | "operation_result"));
+        self.try_enqueue_kind(
+            Message::Text(serde_json::to_string(value)?.into()),
+            true,
+            rpc,
+        )
+        .inspect_err(|_| self.fail())
     }
 
     /// Replay already completed work through the same bounded writer. Waiting
     /// for capacity is cancellation safe: no frame is accepted until send wins.
     pub(crate) async fn json_wait(&self, value: &Value) -> Result<()> {
-        self.send_wait(Message::Text(serde_json::to_string(value)?.into()))
-            .await
+        self.enqueue_wait(
+            Message::Text(serde_json::to_string(value)?.into()),
+            matches!(value["type"].as_str(), Some("result" | "operation_result")),
+        )
+        .await
     }
 
     /// A canceled wait accepts no frame and releases any reserved bytes.
     /// Closing the receiver also wakes byte waiters, including when a frame
     /// outside the queue still holds the entire byte budget.
     pub(crate) async fn send_wait(&self, message: Message) -> Result<()> {
+        // Already encoded RPC result, including failures and oversized-result fallbacks.
+        self.enqueue_wait(message, true).await
+    }
+    async fn enqueue_wait(&self, message: Message, rpc: bool) -> Result<()> {
         let bytes = match &message {
             Message::Text(value) => value.len(),
             Message::Binary(value) | Message::Ping(value) | Message::Pong(value) => value.len(),
@@ -147,7 +165,7 @@ impl Sender {
                     .acquire_many_owned(bytes as u32)
                     .await
                     .map_err(|_| Error::message("Connection writer closed"))?;
-                self.tx.send(Frame { message, flush: true, _bytes: permit })
+                self.tx.send(Frame { message, rpc, flush: true, _bytes: permit })
                     .await
                     .map_err(|_| Error::message("Connection writer closed"))
             } => result,

@@ -22,6 +22,15 @@ pub async fn launch(
     shutdown: watch::Receiver<bool>,
     stop: watch::Sender<bool>,
 ) -> Result<()> {
+    launch_with_trace(options, shutdown, stop, None).await
+}
+
+pub(crate) async fn launch_with_trace(
+    options: Options,
+    shutdown: watch::Receiver<bool>,
+    stop: watch::Sender<bool>,
+    trace: Option<crate::trace::Trace>,
+) -> Result<()> {
     let path = &options.config;
     let targets = std::slice::from_ref(path);
     if binding::pending_unbind(path)? {
@@ -166,9 +175,15 @@ pub async fn launch(
     }
     running.status(json!({"state":"bound","device_id":config.device_id}))?;
     println!("Connecting to the Hub. Keep this terminal open; press Ctrl+C to stop.");
-    let outcome =
-        session::run_with_status(&network, &config, &runtime, shutdown, Some(running.clone()))
-            .await;
+    let outcome = session::run_with_status(
+        &network,
+        &config,
+        &runtime,
+        shutdown,
+        Some(running.clone()),
+        trace,
+    )
+    .await;
     if !runtime.shutdown().await {
         locks.retain_on_drop();
         return Err(Error::message(

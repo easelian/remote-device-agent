@@ -65,6 +65,13 @@ fn unsupported() -> Error {
     not(unix),
     not(all(windows, feature = "experimental-windows-private-storage"))
 ))]
+pub fn create_private_file(_: &Path) -> Result<std::fs::File> {
+    Err(unsupported())
+}
+#[cfg(all(
+    not(unix),
+    not(all(windows, feature = "experimental-windows-private-storage"))
+))]
 pub fn create_private_dir(_: &Path) -> Result<std::fs::Metadata> {
     Err(unsupported())
 }

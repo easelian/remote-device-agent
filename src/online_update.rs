@@ -115,7 +115,7 @@ struct Worker {
     dir: PathBuf,
 }
 impl Worker {
-    fn spawn(root: &Path, image: &Path, trial: bool) -> Result<Self> {
+    fn spawn(root: &Path, image: &Path, trial: bool, trace: Option<&Path>) -> Result<Self> {
         let id = crate::random::hex_token::<16>()?;
         let dir = root.join(&id);
         directory(&dir)?;
@@ -123,7 +123,16 @@ impl Worker {
             &dir.join("parent"),
             &json!({"pid":std::process::id(),"birth":crate::process_identity::current()?,"trial":trial,"launcher":std::env::current_exe()?.canonicalize()?}),
         )?;
-        let child = Command::new(image)
+        let mut command = Command::new(image);
+        if let Some(path) = trace {
+            // During takeover two workers can coexist. Never share a file.
+            let mut name = path.as_os_str().to_owned();
+            if trial {
+                name.push(format!(".{id}.jsonl"));
+            }
+            command.arg("--trace").arg(name);
+        }
+        let child = command
             .env("RDH_LOG_LEVEL", crate::cli::level().name())
             .env("RDH_VERBOSE", if crate::cli::verbose() { "1" } else { "0" })
             .env(SLOT, id)
@@ -215,7 +224,11 @@ async fn probe() -> Result<()> {
     drop(socket);
     Ok(())
 }
-async fn worker(dir: &Path, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+async fn worker(
+    dir: &Path,
+    mut shutdown: watch::Receiver<bool>,
+    trace: Option<crate::trace::Trace>,
+) -> Result<()> {
     let parent =
         read(&dir.join("parent"))?.ok_or_else(|| Error::message("Missing launcher identity"))?;
     let pid = parent["pid"]
@@ -266,7 +279,7 @@ async fn worker(dir: &Path, mut shutdown: watch::Receiver<bool>) -> Result<()> {
     loop {
         let opts = binding::prepare_options(true)?;
         let (stop, rx) = watch::channel(false);
-        let launch = crate::app::launch(opts, rx, stop.clone());
+        let launch = crate::app::launch_with_trace(opts, rx, stop.clone(), trace.clone());
         tokio::pin!(launch);
         let mut suspend = false;
         loop {
@@ -390,9 +403,10 @@ async fn switch(
     image: &Path,
     version: &str,
     id: &str,
+    trace: Option<&Path>,
 ) -> Result<Worker> {
     let digest = image_digest(image)?;
-    let mut next = Worker::spawn(root, image, true)?;
+    let mut next = Worker::spawn(root, image, true, trace)?;
     let mut pausing = false;
     let attempt = async {
         next.state("prepared", Duration::from_secs(30)).await?;
@@ -450,21 +464,35 @@ async fn switch(
     Ok(next)
 }
 
-pub async fn launch(mut shutdown: watch::Receiver<bool>) -> Result<()> {
+pub async fn launch(shutdown: watch::Receiver<bool>) -> Result<()> {
+    launch_with_trace(shutdown, None).await
+}
+pub async fn launch_with_trace(
+    mut shutdown: watch::Receiver<bool>,
+    path: Option<&Path>,
+) -> Result<()> {
     if let Some(dir) = slot()? {
-        return worker(&dir, shutdown).await;
+        return crate::trace::capture(path, |trace| worker(&dir, shutdown, trace)).await;
     }
     let config = binding::prepare_options(false)?.config;
     // Direct Gateway bindings have no Core takeover acknowledgement. Preserve
     // their foreground process and existing local update lifecycle.
     if DeviceConfig::read(&config).is_ok_and(|cfg| cfg.discovery_url.is_none()) {
-        let (stop, rx) = watch::channel(false);
-        let task = crate::app::launch(binding::prepare_options(true)?, rx, stop.clone());
-        tokio::pin!(task);
-        return tokio::select! {
-            result = &mut task => result,
-            _ = shutdown.changed() => { let _ = stop.send(true); task.await }
-        };
+        return crate::trace::capture(path, |trace| async move {
+            let (stop, rx) = watch::channel(false);
+            let task = crate::app::launch_with_trace(
+                binding::prepare_options(true)?,
+                rx,
+                stop.clone(),
+                trace,
+            );
+            tokio::pin!(task);
+            tokio::select! {
+                result = &mut task => result,
+                _ = shutdown.changed() => { let _ = stop.send(true); task.await }
+            }
+        })
+        .await;
     }
     // The supervisor owns the interactive terminal. A second launch may
     // have a pending startup decision even while the worker holds its lock.
@@ -492,13 +520,13 @@ pub async fn launch(mut shutdown: watch::Receiver<bool>) -> Result<()> {
         fallback = true;
         (base.clone(), original.clone())
     });
-    let mut active = match Worker::spawn(&root, &image, false) {
+    let mut active = match Worker::spawn(&root, &image, false, path) {
         Ok(worker) => worker,
         Err(e) if image != base => {
             eprintln!("Cannot start installed Agent update ({e}); using bundled Agent");
             fallback = true;
             version = original;
-            Worker::spawn(&root, &base, false)?
+            Worker::spawn(&root, &base, false, path)?
         }
         Err(e) => return Err(e),
     };
@@ -563,7 +591,7 @@ pub async fn launch(mut shutdown: watch::Receiver<bool>) -> Result<()> {
                 &root.join("status"),
                 &json!({"state":"checking","id":id,"version":target}),
             )?;
-            match switch(&root, &mut active, &image, &target, id).await {
+            match switch(&root, &mut active, &image, &target, id, path).await {
                 Ok(next) => {
                     active = next;
                     version = target;
