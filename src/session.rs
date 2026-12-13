@@ -1,4 +1,5 @@
 //! Agent connection lifecycle, request admission and control recovery.
+mod link;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -90,6 +91,11 @@ struct SessionState {
     core_attempted: bool,
     fast_core_attempts: u8,
     retried_activation: bool,
+    reconnects: u64,
+    handoffs: u64,
+    last_interruption: Option<String>,
+    last_recovery_ms: Option<u64>,
+    notice: Option<tokio::sync::oneshot::Sender<Duration>>,
 }
 
 impl SessionState {
@@ -104,13 +110,51 @@ impl SessionState {
             core_attempted: false,
             fast_core_attempts: 0,
             retried_activation: false,
+            reconnects: 0,
+            handoffs: 0,
+            last_interruption: None,
+            last_recovery_ms: None,
+            notice: None,
         }
+    }
+
+    fn start_notice(&mut self) {
+        if crate::cli::verbose() || self.notice.is_some() {
+            return;
+        }
+        let (send, mut receive) = tokio::sync::oneshot::channel::<Duration>();
+        self.notice = Some(send);
+        let recovering = self.recovery_started.is_some();
+        tokio::spawn(async move {
+            if tokio::time::timeout(Duration::from_secs(5), &mut receive)
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            if recovering {
+                eprintln!("Connection interrupted. Reconnecting automatically...");
+            } else {
+                eprintln!("Still connecting to the Hub. Retrying automatically...");
+            }
+            if let Ok(elapsed) = receive.await
+                && recovering
+            {
+                println!("Connection restored after {:.1}s", elapsed.as_secs_f64());
+            }
+        });
     }
 
     fn fast_deadline(&self) -> Option<Instant> {
         self.recovery_started
             .map(|started| started + RECOVERY_BUDGET)
             .filter(|deadline| *deadline > Instant::now())
+    }
+
+    fn local_status(&self, config: &DeviceConfig, phase: &str) -> Value {
+        json!({"state":phase,"device_id":config.device_id,"version":env!("CARGO_PKG_VERSION"),
+            "reconnects":self.reconnects,"handoffs":self.handoffs,"last_interruption":self.last_interruption,
+            "last_recovery_ms":self.last_recovery_ms})
     }
 
     fn report(&self, event: &str, extra: Value) {
@@ -128,12 +172,11 @@ impl SessionState {
 }
 
 fn publish_ready(state: &SessionState, config: &DeviceConfig, runtime: &Runtime, clustered: bool) {
+    let mut value = state.local_status(config, "active");
+    value["instance_id"] = json!(runtime.receipts.instance_id);
+    value["connection"] = json!(runtime.last_cluster_identity());
     if let Some(running) = &state.running
-        && let Err(error) = running.status(json!({
-            "state":"active","device_id":config.device_id,
-            "version":env!("CARGO_PKG_VERSION"),"instance_id":runtime.receipts.instance_id,
-            "connection":runtime.last_cluster_identity()
-        }))
+        && let Err(error) = running.status(value)
     {
         eprintln!("Could not publish local Agent readiness: {error}");
     }
@@ -189,7 +232,12 @@ async fn candidate(
         previous_connection: None,
     };
     let assignment = network
-        .assign(discovery, &config.token, &request)
+        .assign_routed(
+            discovery,
+            &config.token,
+            &request,
+            previous_failure.is_none(),
+        )
         .await
         .ok()?;
     if assignment.node_id == source.node_id {
@@ -246,6 +294,10 @@ async fn session(
     state: &mut SessionState,
 ) -> End {
     state.core_attempted = false;
+    let cold_start = state.previous_connection.is_none()
+        && state.discovery_attempt.is_none()
+        && state.recovery_started.is_none()
+        && state.failed_assignment.is_none();
     let assignment = if let Some(discovery) = &config.discovery_url {
         if state.discovery_attempt.is_none() {
             match random::hex_token::<16>() {
@@ -266,7 +318,7 @@ async fn session(
                 deadline.min(Instant::now() + Duration::from_secs(3))
             });
         let assigned = tokio::select! {
-            value=tokio::time::timeout_at(deadline, network.assign(discovery,&config.token,&request))=>value.unwrap_or(Err(AssignmentError::Unavailable("Cluster discovery timed out"))),
+            value=tokio::time::timeout_at(deadline, network.assign_routed(discovery,&config.token,&request,cold_start))=>value.unwrap_or(Err(AssignmentError::Unavailable("Cluster discovery timed out"))),
             _=interrupted(shutdown)=>return End::Stop,
         };
         match assigned {
@@ -391,7 +443,10 @@ async fn session(
     let mut ready = false;
     let mut accepted: Option<crate::cluster::Identity> = None;
     let mut transport_interrupted = false;
-    let mut alive = true;
+    let mut link = link::Link::new();
+    let mut check = tokio::time::interval(Duration::from_secs(2));
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut awaiting: Option<Instant> = None;
     let mut writer_finished = false;
     let mut pending_receipts = std::collections::VecDeque::<String>::new();
     let mut update_tick = tokio::time::interval(Duration::from_millis(200));
@@ -421,10 +476,11 @@ async fn session(
                 state.previous_connection=Some(id);
                 pending_receipts=runtime.receipts.pending().into();
                 source_closed=false;
-                alive=true;
+                awaiting=None;
                 idle_pongs_enabled=false;
                 fallback_armed=false;
                 heartbeat.reset();
+                state.handoffs+=1;
                 publish_ready(state,config,runtime,true);
                 state.report("handoff_complete",json!({}));
             }
@@ -468,12 +524,26 @@ async fn session(
                     break End::Retry { was_ready: true, reason: "Gateway send budget exceeded".into() };
                 }
             }
+            _ = check.tick(), if ready && !source_closed => {
+                if link.changed(){
+                    state.report("link_check",json!({}));
+                    if sender.send(Message::Ping(Default::default())).is_err(){
+                        break End::Retry{was_ready:true,reason:"Gateway send budget exceeded".into()};
+                    }
+                    // Repeated interface notifications must not postpone a dead link forever.
+                    awaiting.get_or_insert_with(Instant::now);
+                    fallback_armed=true;
+                    fallback_ping.as_mut().reset(Instant::now()+Duration::from_secs(2));
+                }
+                if awaiting.is_some_and(|t|t.elapsed()>=Duration::from_secs(10)){
+                    break End::Retry{was_ready:true,reason:"Gateway heartbeat timed out".into()};
+                }
+            }
             _ = heartbeat.tick(), if ready && !source_closed => {
-                if !alive { break End::Retry { was_ready: true, reason: "Gateway heartbeat timed out".into() }; }
-                alive = false;
+                awaiting.get_or_insert_with(Instant::now);
                 if idle_pongs_enabled {
                     idle_pong.reset();
-                    fallback_ping.as_mut().reset(Instant::now() + Duration::from_secs(8));
+                    fallback_ping.as_mut().reset(Instant::now() + Duration::from_secs(4));
                     fallback_armed = true;
                 }
                 if sender.heartbeat(accepted.is_some(), !idle_pongs_enabled).is_err() {
@@ -497,7 +567,7 @@ async fn session(
                         continue;
                     }
                     Some(Ok(Message::Pong(_))) => {
-                        alive = true;
+                        awaiting = None;
                         fallback_armed = false;
                         continue;
                     }
@@ -525,12 +595,19 @@ async fn session(
                         transport_interrupted = frame.as_ref().is_none_or(|frame| {
                             matches!(frame.code, CloseCode::Normal | CloseCode::Away | CloseCode::Status | CloseCode::Abnormal)
                         });
-                        break End::Retry { was_ready: ready, reason: "Gateway disconnected".into() };
+                        let reason=frame.map_or_else(||"WebSocket closed without a code".to_string(),|f|format!("WebSocket closed (code {})",u16::from(f.code)));
+                        break End::Retry {was_ready:ready,reason};
                     }
                     Some(Ok(_)) => continue,
-                    _ => {
+                    other => {
                         transport_interrupted = true;
-                        break End::Retry { was_ready: ready, reason: "Gateway disconnected".into() };
+                        let reason=match other{
+                            Some(Err(tokio_tungstenite::tungstenite::Error::Io(e)))=>format!("Socket error ({:?})",e.kind()),
+                            Some(Err(tokio_tungstenite::tungstenite::Error::Protocol(_)))=>"WebSocket protocol interrupted".into(),
+                            Some(Err(_))=>"WebSocket read failed".into(),
+                            _=>"WebSocket stream ended".into()
+                        };
+                        break End::Retry { was_ready: ready, reason };
                     }
                 };
                 let value = match serde_json::from_slice::<Value>(&raw) {
@@ -572,14 +649,23 @@ async fn session(
                         break End::Fatal("Agent could not bind the ready connection".into());
                     }
                     }
+                    if let Some(start)=state.recovery_started {
+                        state.reconnects+=1;
+                        state.last_recovery_ms=Some(start.elapsed().as_millis() as u64);
+                    }
                     publish_ready(state,config,runtime,accepted.is_some());
                     ready = true;
                     pending_receipts = runtime.receipts.pending().into();
                     state.failed_assignment=None;
                     state.previous_connection=runtime.last_cluster_identity();
                     state.report("ready", json!({"recovery_elapsed_ms":state.recovery_started.map(|started|started.elapsed().as_millis())}));
+                    if state.recovery_started.is_none() || crate::cli::verbose(){
+                        println!("Device {} connected", config.device_id);
+                    }
+                    if let Some(notice)=state.notice.take(){
+                        let _=notice.send(state.recovery_started.unwrap_or(state.process_started).elapsed());
+                    }
                     state.recovery_started=None;
-                    println!("Device {} connected", config.device_id);
                     heartbeat.reset();
                     continue;
                 }
@@ -600,10 +686,8 @@ async fn session(
                         }
                     }
                     Some("heartbeat") => {
-                        if idle_pongs_enabled {
-                            alive = true;
-                            fallback_armed = false;
-                        }
+                        awaiting=None;
+                        fallback_armed=false;
                         let enabled = accepted.is_some() && value.get("idle_pong_ms").and_then(Value::as_u64) == Some(4000);
                         if enabled && !idle_pongs_enabled { idle_pong.reset(); }
                         idle_pongs_enabled = enabled;
@@ -657,22 +741,21 @@ async fn session(
         state.failed_assignment = None;
         state.retried_activation = true;
     }
-    if matches!(
-        outcome,
-        End::Retry {
-            was_ready: true,
-            ..
-        }
-    ) {
+    if let End::Retry {
+        was_ready: true,
+        reason,
+    } = &outcome
+    {
+        state.last_interruption = Some(reason.clone());
         state.recovery_started = Some(Instant::now());
+        state.start_notice();
         state.fast_core_attempts = 0;
         state.retried_activation = false;
         let _ = crate::online_update::report("disconnected");
-        state.report("disconnected", json!({}));
+        state.report("disconnected", json!({"reason":reason}));
     }
     if let Some(running) = &state.running
-        && let Err(error) =
-            running.status(json!({"state":"disconnected","device_id":config.device_id}))
+        && let Err(error) = running.status(state.local_status(config, "disconnected"))
     {
         eprintln!("Could not update local Agent readiness: {error}");
     }
@@ -704,6 +787,7 @@ pub(crate) async fn run_with_status(
     let mut delays = RetryDelays::new();
     let mut state = SessionState::new();
     state.running = running;
+    state.start_notice();
     loop {
         let outcome = session(network, config, runtime, &mut shutdown, &mut state).await;
         match outcome {
@@ -728,12 +812,26 @@ pub(crate) async fn run_with_status(
                             && state.failed_assignment.is_some()
                             && state.fast_core_attempts < 2);
                 let wait = delays.next(state.core_attempted, was_ready, immediate);
-                eprintln!("{reason}; retrying in {:.1}s", wait as f64 / 1000.0);
+                state.report("retry",json!({"reason":reason,"stage":if state.core_attempted {"core"}else{"discovery"},"backoff_ms":wait}));
+                if crate::cli::verbose() {
+                    eprintln!("{reason}; retrying in {:.1}s", wait as f64 / 1000.0);
+                }
                 let jitter = u64::from(u16::from_ne_bytes(random::bytes::<2>()?))
                     % if immediate { 200 } else { 1000 };
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(wait + jitter)) => {},
-                    _ = interrupted(&mut shutdown) => return Ok(()),
+                let wait_for = Duration::from_millis(wait + jitter);
+                let mut link = link::Link::new();
+                let until = Instant::now() + wait_for;
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(until) => break,
+                        _ = interrupted(&mut shutdown) => return Ok(()),
+                        _ = tokio::time::sleep(Duration::from_secs(2)), if wait_for>Duration::from_secs(2) =>{
+                            if link.changed(){
+                                delays=RetryDelays::new();
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }

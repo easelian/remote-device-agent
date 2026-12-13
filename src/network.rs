@@ -1,4 +1,5 @@
 //! One local connection policy for pairing HTTP and the Agent WebSocket.
+mod routes;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -263,18 +264,49 @@ impl Network {
         token: &str,
         request: &crate::cluster::AssignmentRequest<'_>,
     ) -> std::result::Result<crate::cluster::Assignment, AssignmentError> {
+        self.assign_routed(origin, token, request, false).await
+    }
+
+    pub(crate) async fn assign_routed(
+        &self,
+        origin: &str,
+        token: &str,
+        request: &crate::cluster::AssignmentRequest<'_>,
+        probe: bool,
+    ) -> std::result::Result<crate::cluster::Assignment, AssignmentError> {
+        let mut body = serde_json::to_value(request)
+            .map_err(|_| AssignmentError::Unavailable("Invalid assignment request"))?;
+        if probe {
+            let routes = self
+                .routes(origin, token, request)
+                .await
+                .unwrap_or_default();
+            if !routes.is_empty() {
+                if crate::cli::verbose() {
+                    eprintln!("Core connection samples: {}", serde_json::json!(routes));
+                }
+                body["route_samples"] = serde_json::json!(routes);
+            }
+        }
         let url = url::Url::parse(origin)
             .and_then(|url| url.join("/agent/assign"))
             .map_err(|_| AssignmentError::Unavailable("Invalid discovery URL"))?;
-        let response = self
-            .client
-            .post(url)
-            .header("x-rdh-agent-transport", "direct-ip-v2")
-            .bearer_auth(token)
-            .json(request)
-            .send()
-            .await
-            .map_err(|_| AssignmentError::Unavailable("Cluster discovery unavailable"))?;
+        let send = |payload: &serde_json::Value| {
+            self.client
+                .post(url.clone())
+                .header("x-rdh-agent-transport", "direct-ip-v2")
+                .bearer_auth(token)
+                .json(payload)
+                .send()
+        };
+        let unavailable =
+            |_: reqwest::Error| AssignmentError::Unavailable("Cluster discovery unavailable");
+        let mut response = send(&body).await.map_err(unavailable)?;
+        // Discovery can reach an older Gate during a rolling upgrade.
+        if response.status().as_u16() == 400 && body.get("route_samples").is_some() {
+            body.as_object_mut().unwrap().remove("route_samples");
+            response = send(&body).await.map_err(unavailable)?;
+        }
         let status = response.status().as_u16();
         if matches!(status, 401 | 403) {
             return Err(AssignmentError::Unauthorized(status));
@@ -464,6 +496,49 @@ impl Network {
         self.websocket_at(origin, None, device_id, token).await
     }
 
+    async fn dial(
+        &self,
+        target: &Url,
+        connect_ip: Option<std::net::IpAddr>,
+    ) -> std::result::Result<Box<dyn Socket>, WebSocketError> {
+        let proxy = self
+            .policy
+            .intercept(target)
+            .map_err(|_| WebSocketError::Network("Invalid network destination".into()))?;
+        let stream = if let Some(proxy) = proxy {
+            let mut dial_target = target.clone();
+            if let Some(ip) = connect_ip {
+                dial_target
+                    .set_ip_host(ip)
+                    .map_err(|_| WebSocketError::Network("Invalid direct Core address".into()))?;
+            }
+            self.proxy_tunnel(&dial_target, &proxy).await?
+        } else {
+            let host = target
+                .host_str()
+                .ok_or_else(|| WebSocketError::Network("Invalid Hub host".into()))?;
+            let port = target
+                .port_or_known_default()
+                .ok_or_else(|| WebSocketError::Network("Invalid Hub port".into()))?;
+            let host = host.trim_start_matches('[').trim_end_matches(']');
+            let connected = match connect_ip {
+                Some(ip) => TcpStream::connect(std::net::SocketAddr::new(ip, port)).await,
+                None => {
+                    let addresses = tokio::net::lookup_host((host, port))
+                        .await
+                        .map_err(|_| WebSocketError::Network("Gateway DNS lookup failed".into()))?
+                        .collect::<Vec<_>>();
+                    TcpStream::connect(addresses.as_slice()).await
+                }
+            };
+            let stream = connected
+                .map_err(|_| WebSocketError::Network("Gateway connection failed".into()))?;
+            enable_websocket_nodelay(&stream);
+            Box::new(stream) as Box<dyn Socket>
+        };
+        Ok(stream)
+    }
+
     pub async fn websocket_at(
         &self,
         origin: &str,
@@ -506,35 +581,7 @@ impl Network {
             .max_frame_size(Some(2 * 1024 * 1024))
             .max_write_buffer_size(4 * 1024 * 1024);
         let result = tokio::time::timeout(Duration::from_secs(15), async {
-            let proxy = self
-                .policy
-                .intercept(&target)
-                .map_err(|_| WebSocketError::Network("Invalid network destination".into()))?;
-            let stream = if let Some(proxy) = proxy {
-                let mut dial_target = target.clone();
-                if let Some(ip) = connect_ip {
-                    dial_target.set_ip_host(ip).map_err(|_| {
-                        WebSocketError::Network("Invalid direct Core address".into())
-                    })?;
-                }
-                self.proxy_tunnel(&dial_target, &proxy).await?
-            } else {
-                let host = target
-                    .host_str()
-                    .ok_or_else(|| WebSocketError::Network("Invalid Hub host".into()))?;
-                let port = target
-                    .port_or_known_default()
-                    .ok_or_else(|| WebSocketError::Network("Invalid Hub port".into()))?;
-                let host = host.trim_start_matches('[').trim_end_matches(']');
-                let connected = match connect_ip {
-                    Some(ip) => TcpStream::connect(std::net::SocketAddr::new(ip, port)).await,
-                    None => TcpStream::connect((host, port)).await,
-                };
-                let stream = connected
-                    .map_err(|_| WebSocketError::Network("Gateway connection failed".into()))?;
-                enable_websocket_nodelay(&stream);
-                Box::new(stream) as Box<dyn Socket>
-            };
+            let stream = self.dial(&target, connect_ip).await?;
             let (socket, _) = tokio_tungstenite::client_async_tls_with_config(
                 request,
                 stream,
@@ -553,6 +600,9 @@ impl Network {
                         "Gateway handshake failed (HTTP {})",
                         response.status().as_u16()
                     ))
+                }
+                tokio_tungstenite::tungstenite::Error::Tls(_) => {
+                    WebSocketError::Network("Gateway TLS negotiation failed".into())
                 }
                 _ => WebSocketError::Network(
                     "Gateway connection failed (network or TLS error)".into(),
