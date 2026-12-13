@@ -238,7 +238,7 @@ fn stage(target: &Path, bytes: &[u8], expected: &str) -> Result<Candidate> {
 }
 
 #[cfg(all(windows, feature = "experimental-windows-processes"))]
-async fn validate_version(candidate: &Path, version: &str) -> Result<()> {
+async fn validate_version(candidate: &Path, version: &str, _bytes: &[u8]) -> Result<()> {
     let candidate = candidate.to_owned();
     let version = version.to_owned();
     tokio::task::spawn_blocking(move || {
@@ -256,14 +256,36 @@ async fn validate_version(candidate: &Path, version: &str) -> Result<()> {
 }
 
 #[cfg(not(all(windows, feature = "experimental-windows-processes")))]
-async fn validate_version(candidate: &Path, version: &str) -> Result<()> {
-    let mut child = tokio::process::Command::new(candidate)
+async fn validate_version(candidate: &Path, version: &str, bytes: &[u8]) -> Result<()> {
+    let mut command = tokio::process::Command::new(candidate);
+    command
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    // A concurrent fork can briefly retain the staging writer until exec.
+    // Retry only an unstarted process, after checking the staged bytes again.
+    let mut delays = [10, 30, 80].into_iter();
+    let mut child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                let Some(ms) = delays.next() else {
+                    return Err(error.into());
+                };
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                let file = fs::File::open(candidate)?;
+                let mut staged = std::io::Read::take(file, bytes.len() as u64 + 1);
+                let mut hash = Sha256::new();
+                std::io::copy(&mut staged, &mut hash)?;
+                if hash.finalize() != Sha256::digest(bytes) {
+                    return Err(Error::message("Update executable checksum mismatch"));
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
     let mut stdout = child.stdout.take().expect("piped stdout").take(1025);
     let check = async {
         let mut bytes = Vec::new();
@@ -466,7 +488,7 @@ async fn prepare(target: PathBuf, current: &str) -> Result<Option<PreparedUpdate
     let (bytes, expected) =
         download_release(&network, &github, &mirror, &version, &name, use_mirror).await?;
     let candidate = stage(&target, &bytes, &expected)?;
-    validate_version(&candidate.0, &version).await?;
+    validate_version(&candidate.0, &version, &bytes).await?;
     Ok(Some(PreparedUpdate {
         candidate,
         target,
@@ -677,7 +699,11 @@ mod tests {
         assert!(stage(&target, b"candidate", &"0".repeat(64)).is_err());
         let bytes = b"not an executable";
         let candidate = stage(&target, bytes, &format!("{:x}", Sha256::digest(bytes))).unwrap();
-        assert!(validate_version(&candidate.0, "1.2.3").await.is_err());
+        assert!(
+            validate_version(&candidate.0, "1.2.3", bytes)
+                .await
+                .is_err()
+        );
         drop(candidate);
         assert_eq!(fs::read(&target).unwrap(), b"original");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
@@ -702,6 +728,53 @@ mod tests {
         drop(candidate);
         fs::remove_dir_all(dir).unwrap();
     }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn self_check_waits_for_a_transient_writer() {
+        let dir = std::env::temp_dir().join(format!(
+            "rdh-update-busy-{}",
+            crate::random::hex_token::<8>().unwrap()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let bytes = b"#!/bin/sh\necho 1.2.3\n";
+        let candidate = stage(
+            &dir.join("rdh"),
+            bytes,
+            &format!("{:x}", Sha256::digest(bytes)),
+        )
+        .unwrap();
+        for change in [false, true] {
+            let mut writer = fs::OpenOptions::new()
+                .write(true)
+                .open(&candidate.0)
+                .unwrap();
+            let release = async move {
+                if change {
+                    // Same version output, different file content.
+                    writer
+                        .write_all(b"#!/bin/sh\necho 1.2.3 #changed\n")
+                        .unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                drop(writer);
+            };
+            let (result, ()) =
+                tokio::join!(biased; validate_version(&candidate.0, "1.2.3", bytes), release);
+            if change {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("checksum mismatch")
+                );
+            } else {
+                result.unwrap();
+            }
+        }
+        drop(candidate);
+        fs::remove_dir(dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn version_mismatch_leaves_binding_and_executable_unchanged() {
@@ -715,8 +788,14 @@ mod tests {
         fs::write(dir.join("binding.json"), b"preserve binding").unwrap();
         let bytes = b"#!/bin/sh\nprintf '1.2.3\\n'\n";
         let candidate = stage(&target, bytes, &format!("{:x}", Sha256::digest(bytes))).unwrap();
-        assert!(validate_version(&candidate.0, "1.2.4").await.is_err());
-        validate_version(&candidate.0, "1.2.3").await.unwrap();
+        assert!(
+            validate_version(&candidate.0, "1.2.4", bytes)
+                .await
+                .is_err()
+        );
+        validate_version(&candidate.0, "1.2.3", bytes)
+            .await
+            .unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"original");
         assert_eq!(
             fs::read(dir.join("binding.json")).unwrap(),
