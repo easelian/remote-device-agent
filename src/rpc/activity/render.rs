@@ -6,7 +6,7 @@ pub(super) fn stamp(at: SystemTime, local: bool) -> impl fmt::Display {
     let d = at.duration_since(UNIX_EPOCH).unwrap_or_default();
     let sec = d.as_secs();
     let mut clock = (sec / 3600 % 24, sec / 60 % 60, sec % 60, "Z");
-    if local && let Ok(t) = libc::time_t::try_from(sec) {
+    if local && let Ok(t) = sec.try_into() {
         let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
         // SAFETY: these reentrant functions initialize the caller's tm on success.
         #[cfg(unix)]
