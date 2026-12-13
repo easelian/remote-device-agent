@@ -11,9 +11,57 @@ pub enum Action {
     Doctor,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Level {
+    Quiet,
+    Normal,
+    Verbose,
+    Debug,
+}
+
+impl Level {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Quiet => "quiet",
+            Self::Normal => "normal",
+            Self::Verbose => "verbose",
+            Self::Debug => "debug",
+        }
+    }
+    fn resolve(flag: Option<&str>, env: Option<&str>, legacy: bool, tty: bool) -> Self {
+        match flag {
+            Some("--quiet") => return Self::Quiet,
+            Some("--debug") => return Self::Debug,
+            Some("--verbose") => return Self::Verbose,
+            _ => {}
+        }
+        match env {
+            Some("normal") => Self::Normal,
+            Some("verbose") => Self::Verbose,
+            Some("debug") => Self::Debug,
+            Some("quiet") => Self::Quiet,
+            _ if legacy => Self::Verbose,
+            _ if tty => Self::Normal,
+            _ => Self::Quiet,
+        }
+    }
+}
+
+pub(crate) fn level() -> Level {
+    use std::io::IsTerminal;
+    Level::resolve(
+        std::env::args_os()
+            .nth(1)
+            .as_deref()
+            .and_then(|v| v.to_str()),
+        std::env::var("RDH_LOG_LEVEL").ok().as_deref(),
+        std::env::var_os("RDH_VERBOSE").is_some_and(|v| v == "1"),
+        std::io::stderr().is_terminal(),
+    )
+}
+
 pub fn verbose() -> bool {
-    std::env::var_os("RDH_VERBOSE").is_some_and(|v| v == "1")
-        || std::env::args_os().nth(1).is_some_and(|v| v == "--verbose")
+    matches!(level(), Level::Verbose | Level::Debug)
 }
 
 pub fn parse(argv: &[String]) -> Result<Action> {
@@ -23,7 +71,7 @@ pub fn parse(argv: &[String]) -> Result<Action> {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        [] | ["--verbose"] => Ok(Action::Launch),
+        [] | ["--quiet" | "--verbose" | "--debug"] => Ok(Action::Launch),
         ["unbind"] => Ok(Action::Unbind),
         ["update"] => Ok(Action::Update),
         ["doctor"] => Ok(Action::Doctor),
@@ -35,7 +83,7 @@ pub fn parse(argv: &[String]) -> Result<Action> {
 
 pub fn help() -> String {
     format!(
-        "Remote Device Agent {}\n\n  rdh          Start; open the browser and wait for approval when unbound\n  rdh --verbose  Start with connection diagnostics\n  rdh unbind   Revoke access, disable automatic startup, and stop the Agent\n  rdh update   Update a native installation\n  rdh doctor   Show installation and automatic startup paths\n  rdh --help   Show this help\n  rdh --version  Show the version\n",
+        "Remote Device Agent {}\n\n  rdh          Start; open the browser and wait for approval when unbound\n  rdh --quiet    Hide live activity (default for redirected stderr)\n  rdh --verbose  Show detailed activity and connection events\n  rdh --debug    Also show RPC timing and request metadata\n  RDH_LOG_LEVEL=quiet|normal|verbose|debug (normal on a terminal)\n  rdh unbind   Revoke access, disable automatic startup, and stop the Agent\n  rdh update   Update a native installation\n  rdh doctor   Show installation and automatic startup paths\n  rdh --help   Show this help\n  rdh --version  Show the version\n",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -47,9 +95,25 @@ mod tests {
         items.iter().map(|s| (*s).into()).collect()
     }
     #[test]
+    fn activity_level_precedence() {
+        assert_eq!(Level::resolve(None, None, false, true), Level::Normal);
+        assert_eq!(Level::resolve(None, None, false, false), Level::Quiet);
+        assert_eq!(Level::resolve(None, None, true, false), Level::Verbose);
+        assert_eq!(
+            Level::resolve(None, Some("normal"), true, false),
+            Level::Normal
+        );
+        assert_eq!(
+            Level::resolve(Some("--quiet"), Some("debug"), true, true),
+            Level::Quiet
+        );
+    }
+    #[test]
     fn only_the_small_public_interface_is_accepted() {
         for (argv, expected) in [
             (vec![], Action::Launch),
+            (vec!["--quiet"], Action::Launch),
+            (vec!["--debug"], Action::Launch),
             (vec!["--verbose"], Action::Launch),
             (vec!["unbind"], Action::Unbind),
             (vec!["update"], Action::Update),

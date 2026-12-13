@@ -83,10 +83,18 @@ The public commands are:
 | `rdh` | Start the Agent; request browser approval when unbound. |
 | `rdh unbind` | Stop the Agent and managed work, revoke the binding, and cancel recorded automatic startup. |
 | `rdh update` | Update a native installation after the Agent has stopped. |
-| `rdh --verbose` | Start with detailed connection events. Set RDH_VERBOSE=1 for the same diagnostics. |
+| `rdh --quiet` | Hide live activity. Startup and connection notices remain visible. |
+| `rdh --verbose` | Show each poll, extra activity fields and connection diagnostics. |
+| `rdh --debug` | Also show request budgets, receipt and cluster flags, and execution time. |
 | `rdh doctor` | Show the command entry, installation source, other installations, and recorded startup executable. |
 | `rdh --help` | Show command help. |
 | `rdh --version` | Show the executable version. |
+
+When stderr is a terminal, the Agent shows live calls by default. Each pair of lines shares a local number. Times are UTC. The elapsed time ends when the Agent prepares its response, before network delivery. A timeout can leave the outcome unknown. Normal mode groups successful process, search, receipt and update polls by operation over one second.
+
+Set `RDH_LOG_LEVEL` to `quiet`, `normal`, `verbose` or `debug`. An explicit flag takes precedence, followed by this variable, then the legacy `RDH_VERBOSE=1`. Redirected stderr defaults to quiet. Use `RDH_LOG_LEVEL=normal rdh` to include activity in redirected output.
+
+Activity lines use temporary references for paths and job IDs. They show selected command names, counts and statuses. Even debug activity omits command arguments, file contents, stdin, process output, browser input, URLs and raw error messages. A slow terminal can drop activity lines. The local audit log is independent.
 
 The Agent automatically selects a Core and reconnects after a network interruption. Brief recoveries are silent by default. If an interruption lasts more than five seconds, the Agent reports it once and confirms when service returns. Leave the Agent running during recovery.
 
