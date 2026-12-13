@@ -1,4 +1,5 @@
 //! Admission and execution live longer than any particular WebSocket session.
+mod activity;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -165,6 +166,7 @@ struct Connection {
 }
 
 pub struct Runtime {
+    activity: Option<Arc<activity::Console>>,
     config: DeviceConfig,
     policy: Policy,
     files: Arc<Files>,
@@ -296,6 +298,7 @@ impl Runtime {
         ));
         let receipts = Receipts::new(&config.token)?;
         Ok(Arc::new(Self {
+            activity: activity::Console::open(),
             config,
             policy,
             files,
@@ -1001,6 +1004,16 @@ impl Runtime {
         if !params.is_object() {
             return Err(InvalidRequest);
         }
+        let activity = self
+            .activity
+            .as_ref()
+            .map(|console| console.begin(operation, &params, message));
+        let reject = |failure: &Failure| {
+            if let Some(call) = &activity {
+                call.failure(&failure.code);
+            }
+            let _ = sender.json(&failure_value(id, failure, None));
+        };
         let budget = match message.get("execution_budget_ms") {
             None => RESPONSE_DEADLINE,
             Some(Value::Number(value)) => match value.as_f64().filter(|value| {
@@ -1012,30 +1025,20 @@ impl Runtime {
                     Duration::from_millis((value as u64).min(RESPONSE_DEADLINE.as_millis() as u64))
                 }
                 None => {
-                    send_failure(
-                        sender,
-                        id,
-                        &Failure::new(
-                            "operation_timeout",
-                            "Request budget expired before execution",
-                            "not_sent",
-                        ),
-                        None,
-                    );
+                    reject(&Failure::new(
+                        "operation_timeout",
+                        "Request budget expired before execution",
+                        "not_sent",
+                    ));
                     return Ok(());
                 }
             },
             _ => {
-                send_failure(
-                    sender,
-                    id,
-                    &Failure::new(
-                        "operation_timeout",
-                        "Request budget expired before execution",
-                        "not_sent",
-                    ),
-                    None,
-                );
+                reject(&Failure::new(
+                    "operation_timeout",
+                    "Request budget expired before execution",
+                    "not_sent",
+                ));
                 return Ok(());
             }
         };
@@ -1049,16 +1052,11 @@ impl Runtime {
                 || (crate::browser::MUTATIONS.contains(&operation)
                     && message.get("operation_receipt").is_none())
             {
-                send_failure(
-                    sender,
-                    id,
-                    &Failure::new(
-                        "browser_unauthorized",
-                        "Trusted identity and mutation receipts are required",
-                        "not_sent",
-                    ),
-                    None,
-                );
+                reject(&Failure::new(
+                    "browser_unauthorized",
+                    "Trusted identity and mutation receipts are required",
+                    "not_sent",
+                ));
                 return Ok(());
             }
             principal
@@ -1071,12 +1069,11 @@ impl Runtime {
             return Err(InvalidRequest);
         }
         if self.closing.load(Ordering::Acquire) {
-            send_failure(
-                sender,
-                id,
-                &Failure::new("operation_busy", "Device is shutting down", "not_sent"),
-                None,
-            );
+            reject(&Failure::new(
+                "operation_busy",
+                "Device is shutting down",
+                "not_sent",
+            ));
             return Ok(());
         }
         let semaphore = if operation == "browser_human"
@@ -1095,27 +1092,17 @@ impl Runtime {
         let permit = match Arc::clone(semaphore).try_acquire_owned() {
             Ok(permit) => permit,
             Err(_) => {
-                send_failure(
-                    sender,
-                    id,
-                    &Failure::new("operation_busy", "Device busy", "not_sent"),
-                    None,
-                );
+                reject(&Failure::new("operation_busy", "Device busy", "not_sent"));
                 return Ok(());
             }
         };
         let receipt_id = if let Some(receipt) = message.get("operation_receipt") {
             if !receipt.is_object() {
-                send_failure(
-                    sender,
-                    id,
-                    &Failure::new(
-                        "operation_unavailable",
-                        "Invalid operation receipt",
-                        "not_sent",
-                    ),
-                    None,
-                );
+                reject(&Failure::new(
+                    "operation_unavailable",
+                    "Invalid operation receipt",
+                    "not_sent",
+                ));
                 return Ok(());
             }
             let receipt_id = receipt.get("operation_id").unwrap_or(&NULL);
@@ -1144,11 +1131,11 @@ impl Runtime {
                         state,
                     );
                     failure.summary = status["result_summary"].clone();
-                    send_failure(sender, id, &failure, None);
+                    reject(&failure);
                     return Ok(());
                 }
                 Err(error) => {
-                    send_failure(sender, id, &Failure::receipt(error), None);
+                    reject(&Failure::receipt(error));
                     return Ok(());
                 }
             }
@@ -1242,10 +1229,19 @@ impl Runtime {
             // Execution may outlive the RPC timeout; sending may outlive
             // execution. Keep admission bounded until both owners finish.
             let _response_operation = response_operation;
-            match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), response).await
-            {
+            let reply =
+                tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), response).await;
+            if let Some(call) = &activity {
+                match &reply {
+                    Ok(Ok((Outcome::Success(_), _, _))) => {}
+                    Ok(Ok((Outcome::Failure(error), _, _))) => call.failure(&error.code),
+                    Ok(Err(_)) => call.failure("agent_error"),
+                    Err(_) => call.failure("operation_timeout"),
+                }
+            }
+            match reply {
                 Ok(Ok((Outcome::Success(value), elapsed, receipt))) => {
-                    send_success(&response_sender, &response_id, value, elapsed, receipt.as_deref()).await
+                    send_success(&response_sender, &response_id, value, elapsed, receipt.as_deref(),activity.as_ref()).await
                 }
                 Ok(Ok((Outcome::Failure(error), elapsed, _))) => {
                     send_failure_wait(&response_sender, &response_id, &error, Some(elapsed)).await
@@ -1336,6 +1332,7 @@ async fn send_success(
     result: Value,
     elapsed: f64,
     receipt: Option<&str>,
+    activity: Option<&activity::Call>,
 ) {
     let encoded = {
         let mut value = json!({"type":"result", "id":id, "execution_ms":elapsed});
@@ -1346,15 +1343,24 @@ async fn send_success(
             value["receipt_ack"] = json!(receipt);
         }
         let encoded = serde_json::to_string(&value);
-        if receipt.is_some() && encoded.as_ref().is_ok_and(|text| text.len() > MAX_FRAME) {
-            value
-                .as_object_mut()
-                .expect("response envelope")
-                .remove("receipt_ack");
-            serde_json::to_string(&value)
-        } else {
-            encoded
+        let encoded =
+            if receipt.is_some() && encoded.as_ref().is_ok_and(|text| text.len() > MAX_FRAME) {
+                value
+                    .as_object_mut()
+                    .expect("response envelope")
+                    .remove("receipt_ack");
+                serde_json::to_string(&value)
+            } else {
+                encoded
+            };
+        if let Some(call) = activity {
+            if encoded.as_ref().is_ok_and(|text| text.len() <= MAX_FRAME) {
+                call.success(&value["result"], elapsed);
+            } else {
+                call.failure("result_too_large");
+            }
         }
+        encoded
     };
     match encoded {
         Ok(encoded) if encoded.len() <= MAX_FRAME => {
@@ -1375,10 +1381,6 @@ async fn send_success(
             .await
         }
     }
-}
-
-fn send_failure(sender: &Sender, id: &str, failure: &Failure, elapsed: Option<f64>) {
-    let _ = sender.json(&failure_value(id, failure, elapsed));
 }
 
 async fn send_failure_wait(sender: &Sender, id: &str, failure: &Failure, elapsed: Option<f64>) {
@@ -1408,7 +1410,7 @@ mod response_tests {
         let result = json!({"content":"\"\\\n😀", "items":[null, true, 42]});
         let expected = json!({"type":"result","id":id,"result":result,"execution_ms":1.5});
         let (sender, mut rx, failure) = channel();
-        send_success(&sender, id, result, 1.5, None).await;
+        send_success(&sender, id, result, 1.5, None, None).await;
         let frame = rx.try_recv().unwrap();
         assert_eq!(frame.message.to_text().unwrap(), expected.to_string());
         drop(frame);
@@ -1426,6 +1428,7 @@ mod response_tests {
                 json!({"content":content}),
                 1.5,
                 Some("test-receipt"),
+                None,
             )
             .await;
             let frame = rx.try_recv().unwrap();
@@ -1452,9 +1455,16 @@ mod response_tests {
         let (sender, mut rx, failure) = channel();
         let content = "x".repeat(1536 * 1024);
         for id in ["one", "two"] {
-            send_success(&sender, id, json!({"content":content}), 0.0, None).await;
+            send_success(&sender, id, json!({"content":content}), 0.0, None, None).await;
         }
-        let third = send_success(&sender, "three", json!({"content":content}), 0.0, None);
+        let third = send_success(
+            &sender,
+            "three",
+            json!({"content":content}),
+            0.0,
+            None,
+            None,
+        );
         tokio::pin!(third);
         assert!(
             tokio::time::timeout(Duration::from_millis(10), &mut third)
@@ -1485,13 +1495,13 @@ mod response_tests {
     async fn success_frame_waits_for_message_capacity_and_fails_on_deadline() {
         let (sender, _rx, failure) = channel();
         for _ in 0..MAX_QUEUED_MESSAGES {
-            send_success(&sender, "reply", json!({"ok":true}), 0.0, None).await;
+            send_success(&sender, "reply", json!({"ok":true}), 0.0, None, None).await;
         }
         assert!(!*failure.borrow());
         let started = Instant::now();
         tokio::time::timeout(
             RESPONSE_SEND_DEADLINE + Duration::from_secs(1),
-            send_success(&sender, "overflow", json!({"ok":true}), 0.0, None),
+            send_success(&sender, "overflow", json!({"ok":true}), 0.0, None, None),
         )
         .await
         .unwrap();
@@ -1606,6 +1616,88 @@ mod tests {
         })
         .await
         .expect("worker did not finish");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "manual optimized RPC latency comparison"]
+    async fn activity_rpc_cost() {
+        use crate::cli::Level;
+        let fixture = Fixture::new();
+        std::fs::write(fixture.0.join("sample"), b"test").unwrap();
+        let request =
+            json!({"id":"read","operation":"read_file","params":{"root":"work","path":"sample"}});
+        for level in [
+            Level::Quiet,
+            Level::Normal,
+            Level::Debug,
+            Level::Normal,
+            Level::Quiet,
+        ] {
+            let mut runtime = fixture.runtime(None);
+            Arc::get_mut(&mut runtime).unwrap().activity = (level != Level::Quiet).then(|| {
+                activity::Console::with_writer(level, std::fs::File::create("/dev/null").unwrap())
+                    .unwrap()
+            });
+            let (sender, mut rx, _) = channel();
+            let ids = ids();
+            let mut times = Vec::new();
+            for i in 0..3200 {
+                let start = Instant::now();
+                runtime.receive(&request, &sender, &ids).unwrap();
+                let reply = result(&mut rx, "read").await;
+                let ns = start.elapsed().as_nanos();
+                assert_eq!(reply["result"]["content"], "test");
+                wait_finished(&runtime).await;
+                if i >= 200 {
+                    times.push(ns);
+                }
+            }
+            times.sort_unstable();
+            let dropped = runtime.activity.as_ref().map_or(0, |c| c.dropped());
+            eprintln!(
+                "{level:?} read_file n=3000 median_ns={} p95_ns={} dropped={dropped}",
+                times[1500], times[2850]
+            );
+            assert!(runtime.shutdown().await);
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_console_cannot_stall_rpc_or_shutdown() {
+        struct Blocked(std::sync::mpsc::Receiver<()>);
+        impl std::io::Write for Blocked {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                let _ = self.0.recv();
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let fixture = Fixture::new();
+        let mut runtime = fixture.runtime(None);
+        let (release, gate) = std::sync::mpsc::channel();
+        let console =
+            activity::Console::with_writer(crate::cli::Level::Debug, Blocked(gate)).unwrap();
+        Arc::get_mut(&mut runtime).unwrap().activity = Some(console.clone());
+        let (sender, mut rx, _) = channel();
+        let ids = ids();
+        for i in 0..200 {
+            let id = i.to_string();
+            let req = json!({"id":id,"operation":"read_file","execution_budget_ms":0,"params":{}});
+            runtime.receive(&req, &sender, &ids).unwrap();
+            assert_eq!(
+                result(&mut rx, &id).await["error_code"],
+                "operation_timeout"
+            );
+        }
+        assert!(console.dropped() > 0);
+        runtime
+            .receive(&write("write", 5000, None), &sender, &ids)
+            .unwrap();
+        assert_eq!(result(&mut rx, "write").await["result"]["size_bytes"], 10);
+        assert!(runtime.shutdown().await);
+        drop(release);
     }
 
     #[tokio::test]

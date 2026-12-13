@@ -266,3 +266,111 @@ async fn crashed_binding_recovers_without_repair_and_unbind_keeps_its_intent() {
     let _ = server.await;
     drop(fixture);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn live_activity_uses_terminal_defaults_and_never_echoes_payloads() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::{fs::File, io::Read, os::fd::FromRawFd, process::Stdio};
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+    let base = std::env::temp_dir().canonicalize().unwrap().join(format!(
+        "rdh-activity-{}",
+        rdh_agent::random::hex_token::<12>().unwrap()
+    ));
+    storage::create_private_dir(&base).unwrap();
+    let _fixture = Fixture(base.clone());
+    let root = base.join("work");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("private-marker.txt"), "private-marker\x1b[2J").unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = ProfilePaths::resolve(&base.join("config"), DEFAULT_SERVER, "default", None)
+        .unwrap()
+        .destination;
+    storage::ensure_parent(&config).unwrap();
+    DeviceConfig::parse(json!({
+        "gateway_url":format!("http://{}",listener.local_addr().unwrap()),"device_id":"activity-test",
+        "token":"isolated-activity-test-token-123456789","roots":{"work":root},
+        "allow_write":false,"allow_shell":false
+    })).unwrap().write_new(&config).unwrap();
+    for (tty, flag, visible) in [
+        (true, None, true),
+        (true, Some("--quiet"), false),
+        (false, None, false),
+        (false, Some("--debug"), true),
+    ] {
+        let mut cmd = command(&base);
+        cmd.env_remove("RDH_LOG_LEVEL")
+            .env_remove("RDH_VERBOSE")
+            .stdout(Stdio::null());
+        if let Some(flag) = flag {
+            cmd.arg(flag);
+        }
+        let mut master = None;
+        if tty {
+            let (mut a, mut b) = (-1, -1);
+            // SAFETY: openpty initializes two independent owned fds on success.
+            unsafe {
+                assert_eq!(
+                    libc::openpty(
+                        &mut a,
+                        &mut b,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null()
+                    ),
+                    0
+                );
+                master = Some(File::from_raw_fd(a));
+                cmd.stderr(File::from_raw_fd(b));
+            }
+        } else {
+            cmd.stderr(Stdio::piped());
+        }
+        let child = cmd.spawn().unwrap();
+        drop(cmd);
+        tokio::time::timeout(Duration::from_secs(10),async{
+            let mut ws=accept_async(listener.accept().await.unwrap().0).await.unwrap();
+            let hello=ws.next().await.unwrap().unwrap();
+            assert!(hello.to_text().unwrap().contains("hello"));
+            ws.send(Message::Text(json!({"type":"ready","device_id":"activity-test"}).to_string().into())).await.unwrap();
+            for (suffix,budget) in [("one",5000),("two",0)] {
+                let req=json!({"type":"request","id":format!("private-marker-{suffix}"),"operation":"read_file","execution_budget_ms":budget,
+                    "params":{"root":"work","path":"private-marker.txt"}});
+                ws.send(Message::Text(req.to_string().into())).await.unwrap();
+                let reply=ws.next().await.unwrap().unwrap();
+                let value:Value=serde_json::from_str(reply.to_text().unwrap()).unwrap();
+                assert_eq!(value["id"],req["id"]);
+                if budget==0 {assert_eq!(value["error_code"],"operation_timeout");}
+                else {assert_eq!(value["result"]["content"],"private-marker\x1b[2J");}
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // SAFETY: the spawned child is still owned and unreaped.
+            assert_eq!(unsafe{libc::kill(child.id().unwrap() as i32,libc::SIGTERM)},0);
+        }).await.unwrap();
+        let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut bytes = output.stderr;
+        if let Some(mut master) = master {
+            // The Linux PTY master returns EIO when the last slave closes.
+            if let Err(e) = master.read_to_end(&mut bytes) {
+                assert_eq!(e.raw_os_error(), Some(libc::EIO));
+            }
+        }
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(output.status.success(), "{text}");
+        assert!(!text.contains("private-marker") && !text.contains('\x1b'));
+        assert_eq!(
+            text.contains("#0001 read_file → received"),
+            visible,
+            "{text}"
+        );
+        assert_eq!(text.contains("#0001 read_file ← ok"), visible, "{text}");
+        assert_eq!(text.contains("operation_timeout"), visible, "{text}");
+        assert_eq!(text.contains("execution_us="), flag == Some("--debug"));
+        if visible {
+            eprintln!("{text}");
+        }
+    }
+}
