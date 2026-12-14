@@ -267,7 +267,7 @@ jobs:
         run: |
           artifacts="$RUNNER_TEMP/rdh-native-artifacts"
           tree=("$artifacts"/verified/*)
-          node -e 'const fs=require("node:fs"); const path=require("node:path"); const manifest=JSON.parse(fs.readFileSync(path.join(process.argv[1],"manifest.json"))); const dir=path.join(process.argv[2],"node_modules","@easelian","remote-device-agent-"+manifest.platform); fs.mkdirSync(dir,{recursive:true}); fs.writeFileSync(path.join(dir,"package.json"),"{}"); const binary=path.join(dir,manifest.binary.path); fs.copyFileSync(path.join(process.argv[1],manifest.binary.path),binary); if(process.platform!=="win32") fs.chmodSync(binary,0o755);' "${tree[0]}" "$RUNNER_TEMP/rdh-npm-smoke"
+          node -e 'const fs=require("node:fs"); const path=require("node:path"); const manifest=JSON.parse(fs.readFileSync(path.join(process.argv[1],"manifest.json"))); const dir=path.join(process.argv[2],"node_modules","@easelian","remote-device-agent-"+manifest.platform); fs.mkdirSync(dir,{recursive:true}); fs.writeFileSync(path.join(dir,"package.json"),"{}"); const binary=path.join(dir,process.platform==="win32"?"rdh.exe":"rdh"); fs.copyFileSync(path.join(process.argv[1],manifest.binary.path),binary); if(process.platform!=="win32") fs.chmodSync(binary,0o755);' "${tree[0]}" "$RUNNER_TEMP/rdh-npm-smoke"
           cp packaging/npm/rdh.cjs "$RUNNER_TEMP/rdh-npm-smoke/rdh.cjs"
           node "$RUNNER_TEMP/rdh-npm-smoke/rdh.cjs" --version | grep -Fx "$(cargo +1.93.0 metadata --locked --no-deps --format-version 1 | node -p "JSON.parse(require('fs').readFileSync(0)).packages.find(p => p.name === 'rdh-agent').version")"
       - name: Check repeated Windows binding lifecycle
