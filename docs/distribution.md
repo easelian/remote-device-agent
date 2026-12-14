@@ -2,7 +2,7 @@
 
 The Agent is a standalone Rust executable. Native archives contain the executable,
 provenance metadata and dependency licenses. Bootstrap scripts install one binary;
-`rdh update` replaces the executable in place while retaining local binding and
+`rdh-agent update` replaces the executable in place while retaining local binding and
 startup settings.
 
 | Platform suffix | Rust target | Archive |
@@ -32,11 +32,11 @@ is unavailable, they use the mirror's version index. Obtain the current bootstra
 [PowerShell installer](https://rdh.easelian.com/agent/release/install.ps1).
 The scripts install:
 
-- Linux/macOS: `$HOME/.local/bin/rdh`.
-- Windows: `%LOCALAPPDATA%\RemoteDeviceAgent\rdh.exe`.
+- Linux/macOS: `$HOME/.local/bin/rdh-agent`.
+- Windows: `%LOCALAPPDATA%\RemoteDeviceAgent\rdh-agent.exe`.
 
 Set `RDH_INSTALL_DIR` to an absolute directory to change the destination. Existing
-command files are preserved by default; use `rdh update` for normal updates or
+command files are preserved by default; use `rdh-agent update` for normal updates or
 Windows installer `-Update` for recovery.
 The installer can use an existing destination directory containing unrelated
 files. It does not create version directories or command aliases.
@@ -56,7 +56,7 @@ current PowerShell process. Existing PATH entries are retained.
 `--no-modify-path` / `-NoModifyPath`, or `RDH_NO_MODIFY_PATH=1`, disables PATH changes.
 Use both for unattended installation. When the POSIX script is piped to `sh`, it
 reopens the controlling terminal for the first-run directory prompt. Without a
-terminal it completes installation and asks the user to run `rdh` interactively.
+terminal it completes installation and asks the user to run `rdh-agent` interactively.
 The Agent chooses its shared directory and pairs when run; the installer does not
 select roots or approve permissions.
 
@@ -92,7 +92,7 @@ boundary.
 
 The device page can request an [online worker update](maintenance.md#online-updates) for supported standalone and npm installations. The following steps apply to local standalone replacement.
 
-`rdh update` first checks GitHub for a newer published release, including
+`rdh-agent update` first checks GitHub for a newer published release, including
 prereleases. It uses a five-second connection timeout and falls back to the
 Easelian mirror when GitHub version lookup or download fails. After selecting
 a release, it uses the same version and platform on either host. It verifies
@@ -101,7 +101,7 @@ mirror variables apply only to the bootstrap scripts.
 
 The Agent must be stopped, and a pending unbind must finish first. Replacement
 retains the executable path so recorded startup entries continue to refer to it.
-After success, start `rdh` manually. See [Maintenance](maintenance.md#update-the-agent)
+After success, start `rdh-agent` manually. See [Maintenance](maintenance.md#update-the-agent)
 for failure handling and platform limits.
 
 ## Prepare a release
@@ -110,15 +110,17 @@ for failure handling and platform limits.
 platform artifacts after checking their versions, source commits, inventories,
 checksums and licenses. It includes raw binaries, archives, bootstrap scripts,
 nine npm tarballs and `SHA256SUMS`. Additional generated metadata is not the source
-used by `rdh update`.
+used by `rdh-agent update`.
 
 Install the default npm release (the `latest` tag) with `npm install -g @easelian/remote-device-agent`.
 Use `npm install -g @easelian/remote-device-agent@next` for prereleases. The main
 package contains a Node launcher. npm installs the optional native build for
 the current operating system and CPU, with separate glibc and musl builds on
 Linux. The Linux GNU builds for x64 and ARM64 target glibc 2.35 or later.
+The public command is `rdh-agent`. The npm launcher also accepts `rdh` and keeps the internal platform executable at `rdh` or `rdh.exe` so existing startup registrations still resolve. Release download names keep the `rdh-` prefix for older updaters.
+
 The npm package requires Node 22.14 or later. The native binaries and
-bootstrap installers run independently of Node and npm. Run `rdh` in an
+bootstrap installers run independently of Node and npm. Run `rdh-agent` in an
 interactive terminal to pair the device after installation.
 
 The [release workflow](../.github/workflows/release.yml) checks the tag against the
@@ -136,7 +138,7 @@ integrities before publishing the launcher to `latest` or `next`. A retry
 reuses published versions with matching integrity.
 
 After publication, a read-only job installs both the unqualified package and
-`@next` into temporary directories and runs `rdh --version` for each. A stable
+`@next` into temporary directories and runs `rdh-agent --version` for each. A stable
 release must match the default install. A prerelease must match `@next`.
 Publishing a prerelease does not move `latest`. After promoting a prerelease
 to both channels, run `bash packaging/npm/verify-install.sh both VERSION` on

@@ -85,20 +85,22 @@ pub fn parse(argv: &[String]) -> Result<Action> {
             Ok(Action::Trace((*path).to_owned()))
         }
         ["--trace", ..] | [_, "--trace", ..] => Err(Error::message(
-            "Use rdh [--quiet|--verbose|--debug] --trace <new-file.jsonl>",
+            "Use rdh-agent [--quiet|--verbose|--debug] --trace <new-file.jsonl>",
         )),
         ["unbind"] => Ok(Action::Unbind),
         ["update"] => Ok(Action::Update),
         ["doctor"] => Ok(Action::Doctor),
         ["--help" | "-h"] => Ok(Action::Help),
         ["--version" | "-V"] => Ok(Action::Version),
-        _ => Err(Error::message("Unknown command or option. Use rdh --help")),
+        _ => Err(Error::message(
+            "Unknown command or option. Use rdh-agent --help",
+        )),
     }
 }
 
 pub fn help() -> String {
     format!(
-        "Remote Device Agent {}\n\n  rdh          Start; open the browser and wait for approval when unbound\n  rdh --quiet    Hide live activity (default for redirected stderr)\n  rdh --verbose  Show detailed activity and connection events\n  rdh --debug    Also show RPC timing and request metadata\n  rdh --trace FILE  Record complete RPC payloads to a new private JSONL file (may contain secrets)\n  RDH_LOG_LEVEL=quiet|normal|verbose|debug (normal on a terminal)\n  rdh unbind   Revoke access, disable automatic startup, and stop the Agent\n  rdh update   Update a native installation\n  rdh doctor   Show installation and automatic startup paths\n  rdh --help   Show this help\n  rdh --version  Show the version\n",
+        "Remote Device Agent {}\n\n  rdh-agent              Start; open the browser and wait for approval when unbound\n  rdh-agent --quiet      Hide live activity (default for redirected stderr)\n  rdh-agent --verbose    Show detailed activity and connection events\n  rdh-agent --debug      Also show RPC timing and request metadata\n  rdh-agent --trace FILE Record complete RPC payloads to a new private JSONL file (may contain secrets)\n  RDH_LOG_LEVEL=quiet|normal|verbose|debug (normal on a terminal)\n  rdh-agent unbind       Revoke access, disable automatic startup, and stop the Agent\n  rdh-agent update       Update a native installation\n  rdh-agent doctor       Show installation and automatic startup paths\n  rdh-agent --help       Show this help\n  rdh-agent --version    Show the version\n",
         env!("CARGO_PKG_VERSION")
     )
 }

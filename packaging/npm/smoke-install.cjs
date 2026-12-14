@@ -72,7 +72,7 @@ async function smokeInstall(directory, version, platforms, executePlatform) {
         `/${tarballName(version)}`, `/${tarballName(platformVersion(version, platform))}`,
       ].sort(), `Unexpected npm tarball downloads for ${platform}`);
       if (platform === executePlatform) {
-        const actual = execFileSync(path.join(prefix, 'bin', 'rdh'), ['--version'], { encoding: 'utf8' });
+        const actual = execFileSync(path.join(prefix, 'bin', 'rdh-agent'), ['--version'], { encoding: 'utf8' });
         assert.equal(actual.trim(), version);
       }
       console.log(`npm fetched only the launcher and ${platform}`);

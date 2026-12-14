@@ -6,7 +6,7 @@ pub fn path() -> &'static Path {
     static BINARY: OnceLock<PathBuf> = OnceLock::new();
     BINARY.get_or_init(|| {
         let Some(directory) = std::env::var_os("RDH_NATIVE_ARTIFACT_DIR") else {
-            return PathBuf::from(env!("CARGO_BIN_EXE_rdh"));
+            return PathBuf::from(env!("CARGO_BIN_EXE_rdh-agent"));
         };
         let directory = PathBuf::from(directory);
         assert!(
@@ -29,7 +29,11 @@ pub fn path() -> &'static Path {
         assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(manifest["features"], "all");
         assert_eq!(manifest["runtime_self_check"], true);
-        let filename = if cfg!(windows) { "rdh.exe" } else { "rdh" };
+        let filename = if cfg!(windows) {
+            "rdh-agent.exe"
+        } else {
+            "rdh-agent"
+        };
         assert_eq!(manifest["binary"]["path"], filename);
         let binary = directory.join(filename);
         let metadata = std::fs::symlink_metadata(&binary).unwrap();

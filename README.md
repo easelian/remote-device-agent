@@ -4,12 +4,14 @@ English | [简体中文](README-zhCN.md)
 
 Connect a Linux, macOS or Windows device to Remote Device Hub for remote file,
 search and process operations under the device user's authority. The Agent is a
-standalone native executable named `rdh`. Remote Device Hub (RDH) is the product;
+standalone native executable named `rdh-agent`. Remote Device Hub (RDH) is the product;
 Remote Device Server provides its five backend services: Auth, Gate, Core,
 Business and Admin. The Agent pairs through Gate and opens an outbound WSS
 connection to the assigned Core. See [Terminology](docs/terminology.md).
 
 ## Install and run
+
+New installs use `rdh-agent`. An existing native `rdh update` replaces the executable in place. Keep using `rdh` at that path and leave the existing startup registration and device binding intact. New Linux user units use `rdh-agent.service`. The npm package also accepts `rdh`.
 
 ### Install with a script
 
@@ -27,25 +29,25 @@ irm https://raw.githubusercontent.com/easelian/remote-device-agent/main/packagin
 
 The scripts select the newest published GitHub release, including prereleases,
 verify the platform binary's SHA-256 and reported version, and install one file:
-`~/.local/bin/rdh` on Linux/macOS or
-`%LOCALAPPDATA%\RemoteDeviceAgent\rdh.exe` on Windows. Linux defaults to the musl
+`~/.local/bin/rdh-agent` on Linux/macOS or
+`%LOCALAPPDATA%\RemoteDeviceAgent\rdh-agent.exe` on Windows. Linux defaults to the musl
 build. x86_64 and ARM64 artifacts are supported.
 
-The installer saves the command directory in your user PATH and launches `rdh`.
+The installer saves the command directory in your user PATH and launches `rdh-agent`.
 Without a terminal, the POSIX installer finishes installation and asks you to run
-`rdh` interactively.
+`rdh-agent` interactively.
 New POSIX terminals load the saved PATH; Windows also updates the current
 PowerShell session. Existing command files are preserved by default. Use `RDH_NO_START=1`
 for installation only or `RDH_NO_MODIFY_PATH=1` to leave PATH unchanged.
 `RDH_INSTALL_DIR` selects another absolute installation directory.
-If an older Windows `rdh update` fails, stop the Agent and run the installer with
+If an older Windows `rdh-agent update` fails, stop the Agent and run the installer with
 `-Update` (`-Force` is an alias). This verifies the download, replaces only the
 executable and retains a backup; binding and settings are preserved:
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/easelian/remote-device-agent/main/packaging/install.ps1))) -Update -NoStart
-rdh --version
-rdh
+rdh-agent --version
+rdh-agent
 ```
 
 See [Distribution](docs/distribution.md#bootstrap-installation) for offline
@@ -56,7 +58,7 @@ artifacts, mirrors and installer options.
 Run the Agent in an interactive terminal:
 
 ```sh
-rdh
+rdh-agent
 ```
 
 On first run, choose a project directory to share. Press Enter only if a default
@@ -69,35 +71,35 @@ Review the device, shared directory and permissions there before approving.
 If the browser does not open, use the printed link.
 
 A bound Agent reuses its saved identity and roots without opening the browser.
-It stays connected in the foreground until Ctrl+C or termination. Running `rdh`
+It stays connected in the foreground until Ctrl+C or termination. Running `rdh-agent`
 from a different directory does not change the saved shared directory. After an
 upgrade, a binding whose root overlaps private state is refused, not silently
-narrowed. To replace this binding, finish any running work, use `rdh unbind` to
-revoke it, then run `rdh` in a local terminal and choose a separate project
+narrowed. To replace this binding, finish any running work, use `rdh-agent unbind` to
+revoke it, then run `rdh-agent` in a local terminal and choose a separate project
 when prompted. The replacement requires browser approval again.
 
 The public commands are:
 
 | Command | Behavior |
 | --- | --- |
-| `rdh` | Start the Agent; request browser approval when unbound. |
-| `rdh unbind` | Stop the Agent and managed work, revoke the binding, and cancel recorded automatic startup. |
-| `rdh update` | Update a native installation after the Agent has stopped. |
-| `rdh --quiet` | Hide live activity. Startup and connection notices remain visible. |
-| `rdh --verbose` | Show each poll, extra activity fields and connection diagnostics. |
-| `rdh --debug` | Also show request budgets, receipt and cluster flags, and execution time. |
-| `rdh --trace ./rpc.jsonl` | Write complete RPC payloads to a new, private JSONL file. Can be combined with any activity level. |
-| `rdh doctor` | Show the command entry, installation source, other installations, and recorded startup executable. |
-| `rdh --help` | Show command help. |
-| `rdh --version` | Show the executable version. |
+| `rdh-agent` | Start the Agent; request browser approval when unbound. |
+| `rdh-agent unbind` | Stop the Agent and managed work, revoke the binding, and cancel recorded automatic startup. |
+| `rdh-agent update` | Update a native installation after the Agent has stopped. |
+| `rdh-agent --quiet` | Hide live activity. Startup and connection notices remain visible. |
+| `rdh-agent --verbose` | Show each poll, extra activity fields and connection diagnostics. |
+| `rdh-agent --debug` | Also show request budgets, receipt and cluster flags, and execution time. |
+| `rdh-agent --trace ./rpc.jsonl` | Write complete RPC payloads to a new, private JSONL file. Can be combined with any activity level. |
+| `rdh-agent doctor` | Show the command entry, installation source, other installations, and recorded startup executable. |
+| `rdh-agent --help` | Show command help. |
+| `rdh-agent --version` | Show the executable version. |
 
 Terminal activity defaults to five columns showing local time, duration, category, action and a summary. Ordinary calls appear once when the Agent prepares its response, before network delivery. Background processes show a local task number and a dash on start. The exit line repeats the number and command preview with total job duration and exit status. Normal mode hides successful process, search, receipt and update polls. Processes and searches have independent local numbers. List operations show returned counts. Verbose and debug modes keep the same columns and append the call number, phase and diagnostics. Redirected logs use UTC. Set `NO_COLOR=1` to disable colors. A timeout can leave the outcome unknown.
 
-Set `RDH_LOG_LEVEL` to `quiet`, `normal`, `verbose` or `debug`. An explicit flag takes precedence, followed by this variable, then the legacy `RDH_VERBOSE=1`. Redirected stderr defaults to quiet. Use `RDH_LOG_LEVEL=normal rdh` to include activity in redirected output.
+Set `RDH_LOG_LEVEL` to `quiet`, `normal`, `verbose` or `debug`. An explicit flag takes precedence, followed by this variable, then the legacy `RDH_VERBOSE=1`. Redirected stderr defaults to quiet. Use `RDH_LOG_LEVEL=normal rdh-agent` to include activity in redirected output.
 
-Activity hides paths, commands, queries and browser targets by default at every level. Only set `RDH_ACTIVITY_PREVIEWS=1` in a private terminal. With previews enabled, activity logs display paths, shell commands, search queries and up to four browser actions including URLs and control names without redaction. Inline credentials are visible. Control characters are escaped and long previews are truncated (up to 512 bytes of command text). Use `rdh --quiet` when sharing or recording a terminal. Activity never includes file contents, stdin, raw process output, form values or raw error messages. A slow terminal can drop activity lines. Local audit logging remains independent.
+Activity hides paths, commands, queries and browser targets by default at every level. Only set `RDH_ACTIVITY_PREVIEWS=1` in a private terminal. With previews enabled, activity logs display paths, shell commands, search queries and up to four browser actions including URLs and control names without redaction. Inline credentials are visible. Control characters are escaped and long previews are truncated (up to 512 bytes of command text). Use `rdh-agent --quiet` when sharing or recording a terminal. Activity never includes file contents, stdin, raw process output, form values or raw error messages. A slow terminal can drop activity lines. Local audit logging remains independent.
 
-Use `rdh --quiet --trace ./rpc.jsonl` to diagnose a single run without printing activity. The file must not exist. Choose a directory outside shared roots. Each line includes `ts_us` (Unix microseconds), `direction` (`in` or `out`), `frame` (`text` or `binary`) and `raw`. Decoding the JSON string `raw` yields the original UTF-8 WebSocket message payload, including whitespace. Inspect a message with `jq '.raw | fromjson' rpc.jsonl`.
+Use `rdh-agent --quiet --trace ./rpc.jsonl` to diagnose a single run without printing activity. The file must not exist. Choose a directory outside shared roots. Each line includes `ts_us` (Unix microseconds), `direction` (`in` or `out`), `frame` (`text` or `binary`) and `raw`. Decoding the JSON string `raw` yields the original UTF-8 WebSocket message payload, including whitespace. Inspect a message with `jq '.raw | fromjson' rpc.jsonl`.
 
 Trace records incoming `request` and `operation_ack` messages and successfully sent `result` and `operation_result` messages, including replays. It excludes handshake and heartbeat traffic. The Agent sees the Hub's device RPC protocol. Original MCP client messages are only available upstream. Tool response limits still apply. Local audit summaries and rotation remain independent.
 
@@ -107,9 +109,9 @@ The Agent automatically selects a Core and reconnects after a network interrupti
 
 ### Unbind or remove the Agent
 
-Run `rdh unbind` before removing the executable. If the Hub cannot be reached,
+Run `rdh-agent unbind` before removing the executable. If the Hub cannot be reached,
 the Agent retains a durable unbind request and blocks reuse of the old binding.
-Restore connectivity and run `rdh unbind` again. A manual `rdh` also completes
+Restore connectivity and run `rdh-agent unbind` again. A manual `rdh-agent` also completes
 pending revocation, then exits; run it once more to pair again.
 
 Once unbinding completes, remove only the installed executable. Keep shared
@@ -121,29 +123,29 @@ for a later pairing.
 
 For a supported standalone or npm Agent connected through Core, the device owner can start an online update from the device page. The launcher checks the new worker's Core connection before stopping the old worker. See [online updates](docs/maintenance.md#online-updates).
 
-An online update keeps the installed launcher. If running `rdh` only says the Agent is already running when a startup decision is pending, stop the Agent and update the launcher once to rc.18 or later using the installation method below. Restart it and check the prompt. Keep the existing binding.
+An online update keeps the installed launcher. If running `rdh-agent` only says the Agent is already running when a startup decision is pending, stop the Agent and update the launcher once to rc.18 or later using the installation method below. Restart it and check the prompt. Keep the existing binding.
 
 For a local update, finish managed work and stop the Agent. For a standalone installation, run the updater.
 
 ```sh
-rdh update
+rdh-agent update
 ```
 
 The updater selects the newest published GitHub release, including prereleases,
 and verifies the candidate before replacing the executable. Binding and startup
-settings are preserved. Run `rdh` after a successful update to reconnect.
-For an npm installation, check `rdh --version` and
+settings are preserved. Run `rdh-agent` after a successful update to reconnect.
+For an npm installation, check `rdh-agent --version` and
 `npm view @easelian/remote-device-agent dist-tags` before stopping the Agent.
 Choose a newer version on your channel. Use `npm install -g @easelian/remote-device-agent`
 for `latest` or `npm install -g @easelian/remote-device-agent@next` for `next`.
-Restart `rdh` after the upgrade. Run `rdh doctor` to compare the
+Restart `rdh-agent` after the upgrade. Run `rdh-agent doctor` to compare the
 command you invoked with the executable configured for automatic startup. It
-also looks for other `rdh` commands on `PATH` and in known installer directories.
+also looks for other `rdh-agent` commands on `PATH` and in known installer directories.
 See [Maintenance](docs/maintenance.md#update-the-agent) for failure handling.
 
 ## Connect an AI client
 
-Keep `rdh` running and check that the device is online on the
+Keep `rdh-agent` running and check that the device is online on the
 [Devices page](https://rdh.easelian.com/devices). Choose a setup below and
 authorize the client in your browser with the RDH account that paired the device.
 For a device shared with you, accept the invitation and authorize the client
@@ -189,7 +191,7 @@ to that directory. Review shell permission separately when approving a device.
 A timeout does not prove an operation had no effect; inspect uncertain write or
 process outcomes before retrying.
 
-Automatic startup requests use the startup RPCs. Run `rdh` again in a local interactive terminal to approve or deny a pending request. Windows automatic startup uses the standard `LOCALAPPDATA` configuration directory.
+Automatic startup requests use the startup RPCs. Run `rdh-agent` again in a local interactive terminal to approve or deny a pending request. Windows automatic startup uses the standard `LOCALAPPDATA` configuration directory.
 Unbinding cancels startup registrations recorded for the binding. The public CLI
 contains only the commands listed above.
 

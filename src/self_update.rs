@@ -532,7 +532,11 @@ pub async fn run() -> Result<()> {
         return Ok(());
     };
     replace(&update.candidate.0, &update.target)?;
-    println!("Updated to {}. Run rdh to start the Agent.", update.version);
+    println!(
+        "Updated to {}. Run {} to start the Agent.",
+        update.version,
+        update.target.display()
+    );
     Ok(())
 }
 
@@ -553,10 +557,13 @@ mod tests {
         ] {
             assert!(release_version(value).is_err());
         }
-        let record = format!("{}  rdh\n", "a".repeat(64));
+        let record = format!("{}  rdh-agent\n", "a".repeat(64));
         assert!(checksum(record.as_bytes(), "other").is_err());
-        assert!(checksum(format!("{record}{record}").as_bytes(), "rdh").is_err());
-        assert_eq!(checksum(record.as_bytes(), "rdh").unwrap(), "a".repeat(64));
+        assert!(checksum(format!("{record}{record}").as_bytes(), "rdh-agent").is_err());
+        assert_eq!(
+            checksum(record.as_bytes(), "rdh-agent").unwrap(),
+            "a".repeat(64)
+        );
     }
 
     async fn update_fixture(
@@ -694,7 +701,7 @@ mod tests {
             crate::random::hex_token::<8>().unwrap()
         ));
         fs::create_dir(&dir).unwrap();
-        let target = dir.join("rdh");
+        let target = dir.join("rdh-agent");
         fs::write(&target, b"original").unwrap();
         assert!(stage(&target, b"candidate", &"0".repeat(64)).is_err());
         let bytes = b"not an executable";
@@ -719,7 +726,7 @@ mod tests {
             crate::random::hex_token::<8>().unwrap()
         ));
         fs::create_dir(&dir).unwrap();
-        let target = dir.join("rdh");
+        let target = dir.join("rdh-agent");
         fs::write(&target, b"original").unwrap();
         let bytes = b"replacement";
         let candidate = stage(&target, bytes, &format!("{:x}", Sha256::digest(bytes))).unwrap();
@@ -738,7 +745,7 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let bytes = b"#!/bin/sh\necho 1.2.3\n";
         let candidate = stage(
-            &dir.join("rdh"),
+            &dir.join("rdh-agent"),
             bytes,
             &format!("{:x}", Sha256::digest(bytes)),
         )
@@ -783,7 +790,7 @@ mod tests {
             crate::random::hex_token::<8>().unwrap()
         ));
         fs::create_dir(&dir).unwrap();
-        let target = dir.join("rdh");
+        let target = dir.join("rdh-agent");
         fs::write(&target, b"original").unwrap();
         fs::write(dir.join("binding.json"), b"preserve binding").unwrap();
         let bytes = b"#!/bin/sh\nprintf '1.2.3\\n'\n";
@@ -813,7 +820,7 @@ mod tests {
             crate::random::hex_token::<8>().unwrap()
         ));
         fs::create_dir(&dir).unwrap();
-        let target = dir.join("rdh");
+        let target = dir.join("rdh-agent");
         fs::write(&target, b"original").unwrap();
         fs::write(dir.join("binding.json"), b"binding").unwrap();
         fs::write(dir.join("startup"), b"startup").unwrap();
@@ -852,7 +859,7 @@ mod tests {
             crate::random::hex_token::<8>().unwrap()
         ));
         fs::create_dir(&dir).unwrap();
-        let target = dir.join("rdh.exe");
+        let target = dir.join("rdh-agent.exe");
         fs::write(&target, b"original").unwrap();
         fs::write(dir.join("binding.json"), b"binding").unwrap();
         fs::write(dir.join("startup"), b"startup").unwrap();
@@ -881,7 +888,7 @@ mod tests {
             crate::random::hex_token::<8>().unwrap()
         ));
         fs::create_dir(&dir).unwrap();
-        let target = dir.join("rdh.exe");
+        let target = dir.join("rdh-agent.exe");
         let backup = dir.join("previous.exe");
         fs::write(&backup, b"original").unwrap();
         fs::write(&target, b"other creator").unwrap();

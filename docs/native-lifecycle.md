@@ -2,7 +2,7 @@
 
 English | [简体中文](native-lifecycle-zhCN.md)
 
-Start the Agent with `rdh` and remove its binding with `rdh unbind`. Local executable replacement and [online worker updates](maintenance.md#online-updates) preserve the binding.
+Start the Agent with `rdh-agent` and remove its binding with `rdh-agent unbind`. Local executable replacement and [online worker updates](maintenance.md#online-updates) preserve the binding.
 
 ## Start and bind
 
@@ -24,18 +24,18 @@ stopping or unbinding a device.
 
 ## Unbind
 
-`rdh unbind` persists its intent, stops the Agent and managed work, revokes device
+`rdh-agent unbind` persists its intent, stops the Agent and managed work, revokes device
 access at Gate, and cancels recorded automatic startup. Configuration is not
 discarded before the information required to finish revocation is available.
 Shared-directory settings are retained for a later pairing.
 
 | State | Next action |
 | --- | --- |
-| Bound and running | `rdh unbind` requests shutdown and completes cleanup and revocation. |
+| Bound and running | `rdh-agent unbind` requests shutdown and completes cleanup and revocation. |
 | Revocation interrupted or Gate unavailable | Retain the intent and binding data; block ordinary reuse of the old identity. |
-| Pending unbind, invoked with `rdh unbind` | Resume revocation and cleanup. |
-| Pending unbind, invoked with `rdh` | Finish revocation, then exit and ask the user to run again. |
-| Unbound with no pending cleanup | The next `rdh` starts browser pairing. |
+| Pending unbind, invoked with `rdh-agent unbind` | Resume revocation and cleanup. |
+| Pending unbind, invoked with `rdh-agent` | Finish revocation, then exit and ask the user to run again. |
+| Unbound with no pending cleanup | The next `rdh-agent` starts browser pairing. |
 
 The running instance receives local lifecycle requests through the binding's
 private local-control mechanism. Failure to establish that work has stopped
@@ -65,7 +65,7 @@ The Windows replacement is not a power-loss transaction. If an interrupted updat
 leaves the command path absent, restore the executable from its `.rdh-previous-*`
 directory or reinstall the binary before starting the Agent again.
 
-A successful update does not start the Agent. Run `rdh` to reconnect. See
+A successful update does not start the Agent. Run `rdh-agent` to reconnect. See
 [Maintenance](maintenance.md#update-the-agent) for operator steps and
 [Distribution](distribution.md) for asset names and installation paths.
 

@@ -12,10 +12,10 @@
 
 在受支持的 Linux 设备上安装 Chromium，或配置 Firefox 可执行文件。Agent 使用独立的浏览器资料目录启动选定的浏览器。
 
-1. 正常运行 `rdh`，按需完成设备绑定。终端会显示 `AI browser sessions` 和确切的 `Local browser policy` 路径；已绑定设备继续使用原身份。
+1. 正常运行 `rdh-agent`，按需完成设备绑定。终端会显示 `AI browser sessions` 和确切的 `Local browser policy` 路径；已绑定设备继续使用原身份。
 2. 停止 Agent，编辑或新建策略文件。文件归 Agent 用户所有，权限设为 `0600`。保留其他设置，添加下方的 `browser` 对象。详见[本地策略文件](hardening.md#policy-file)。
 3. 用 `executable` 指定 Chromium 的绝对路径，或按下表自动查找。Firefox 路径用 `firefox_executable` 指定。首次创建会话时检查浏览器能否启动。需要代理时设置[浏览器代理](browser-ai-interface-zhCN.md#经代理上网的设备)。
-4. 重新运行同一个 `rdh`。设备页面会显示浏览器未启用、不支持、未安装或已启用；AI 也可以读取 `device_info.capabilities.browser`。浏览器权限独立于文件和 shell 权限，不需要为此开启 shell 或通用文件写入。
+4. 重新运行同一个 `rdh-agent`。设备页面会显示浏览器未启用、不支持、未安装或已启用；AI 也可以读取 `device_info.capabilities.browser`。浏览器权限独立于文件和 shell 权限，不需要为此开启 shell 或通用文件写入。
 
 下面的完整策略适用于没有其他本地设置的情况。三个可选功能均关闭，需要时分别改为 `true`；已有策略文件只合并 `browser` 字段，不覆盖其他设置。
 

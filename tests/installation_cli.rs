@@ -53,8 +53,8 @@ fn private_file(path: &Path, data: &str, mode: u32) {
 #[test]
 fn doctor_and_npm_update_keep_binding_and_startup_files_untouched() {
     let fixture = Fixture::new();
-    let native = fixture.0.join("rdh");
-    symlink(env!("CARGO_BIN_EXE_rdh"), &native).unwrap();
+    let native = fixture.0.join("rdh-agent");
+    symlink(env!("CARGO_BIN_EXE_rdh-agent"), &native).unwrap();
     let config = config_paths(&fixture.0, DEFAULT_SERVER, "default").unwrap()[0].clone();
     rdh_agent::storage::create_private_dir(config.parent().unwrap()).unwrap();
     let registration = PathBuf::from(format!("{}.startup.json", config.display()));
@@ -62,7 +62,7 @@ fn doctor_and_npm_update_keep_binding_and_startup_files_untouched() {
     let pending_unbind = PathBuf::from(format!("{}.unbind.json", config.display()));
     let unit_path = fixture.0.join("systemd/user/rdh.service");
     fs::create_dir_all(unit_path.parent().unwrap()).unwrap();
-    let startup_path = fixture.0.join("persistent Agent's bin/rdh");
+    let startup_path = fixture.0.join("persistent Agent's bin/rdh-agent");
     let script = format!(
         "#!/bin/sh\nexec '{}'\n",
         startup_path.display().to_string().replace('\'', "'\\''")
@@ -102,8 +102,8 @@ fn doctor_and_npm_update_keep_binding_and_startup_files_untouched() {
         .join("node_modules/@easelian/remote-device-agent-linux-x64-gnu");
     fs::create_dir_all(&package).unwrap();
     fs::write(package.join("package.json"), "{}").unwrap();
-    let npm_binary = package.join("rdh");
-    fs::copy(env!("CARGO_BIN_EXE_rdh"), &npm_binary).unwrap();
+    let npm_binary = package.join("rdh-agent");
+    fs::copy(env!("CARGO_BIN_EXE_rdh-agent"), &npm_binary).unwrap();
     let npm_update = fixture.run(&npm_binary, &["update"]);
     assert!(!npm_update.status.success());
     assert!(
@@ -132,21 +132,21 @@ fn doctor_and_npm_update_keep_binding_and_startup_files_untouched() {
 fn doctor_lists_shadowed_and_off_path_installations_once() {
     let fixture = Fixture::new();
     let native_dir = fixture.0.join("native/bin");
-    let native = native_dir.join("rdh");
+    let native = native_dir.join("rdh-agent");
     let alias_dir = fixture.0.join("alias");
-    let alias = alias_dir.join("rdh");
+    let alias = alias_dir.join("rdh-agent");
     let npm_bin = fixture.0.join("npm/bin");
-    let npm = npm_bin.join("rdh");
+    let npm = npm_bin.join("rdh-agent");
     let npm_package = fixture
         .0
         .join("npm/lib/node_modules/@easelian/remote-device-agent");
     let launcher = npm_package.join("rdh.cjs");
     let custom_dir = fixture.0.join("off-path");
-    let custom = custom_dir.join("rdh");
+    let custom = custom_dir.join("rdh-agent");
     for dir in [&native_dir, &alias_dir, &npm_bin, &npm_package, &custom_dir] {
         fs::create_dir_all(dir).unwrap();
     }
-    symlink(env!("CARGO_BIN_EXE_rdh"), &native).unwrap();
+    symlink(env!("CARGO_BIN_EXE_rdh-agent"), &native).unwrap();
     symlink(&native, &alias).unwrap();
     fs::write(npm_package.join("package.json"), "{}").unwrap();
     let marker = fixture.0.join("ran-another-installation");
@@ -170,7 +170,7 @@ fn doctor_lists_shadowed_and_off_path_installations_once() {
     assert!(result.status.success(), "{:?}", result);
     let output = String::from_utf8(result.stdout).unwrap();
     assert!(output.contains(&format!("Command entry: {}", native.display())));
-    assert!(output.contains("Other rdh installations:"));
+    assert!(output.contains("Other rdh-agent installations:"));
     assert_eq!(
         output
             .matches(&format!("  {} (npm)", npm.display()))

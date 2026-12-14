@@ -111,7 +111,7 @@ pub fn prepare_options(choose_directory: bool) -> Result<Options> {
             Ok(()) => options.roots = roots,
             Err(error) if pending.is_some() => {
                 return Err(Error::message(format!(
-                    "{error} Run rdh unbind to cancel the pending binding before choosing different roots."
+                    "{error} Run rdh-agent unbind to cancel the pending binding before choosing different roots."
                 )));
             }
             Err(error) => eprintln!("The previously selected directory cannot be reused: {error}"),
@@ -134,7 +134,7 @@ pub fn prepare_options(choose_directory: bool) -> Result<Options> {
 fn prompt_roots(config: &Path) -> Result<BTreeMap<String, String>> {
     if !std::io::stdin().is_terminal() {
         return Err(Error::message(
-            "Run rdh once in an interactive terminal to choose the directory to share",
+            "Run rdh-agent once in an interactive terminal to choose the directory to share",
         ));
     }
     println!(
@@ -157,7 +157,7 @@ fn prompt_roots(config: &Path) -> Result<BTreeMap<String, String>> {
             Ok(default)
         } else {
             Err(Error::message(
-                "No directory selected. Run rdh again and enter an existing project directory separate from Agent private state.",
+                "No directory selected. Run rdh-agent again and enter an existing project directory separate from Agent private state.",
             ))
         };
     }
@@ -227,7 +227,7 @@ pub async fn update() -> Result<()> {
     }
     if pending_unbind(&options.config)? {
         return Err(Error::message(
-            "Finish the pending unbind with rdh unbind before updating",
+            "Finish the pending unbind with rdh-agent unbind before updating",
         ));
     }
     let _locks = acquire(std::slice::from_ref(&options.config))?;
