@@ -93,6 +93,11 @@ pub(crate) fn confirm_pending(config: &Path) -> Result<()> {
         "Device {} at {} requested {:?} automatic startup.",
         device.device_id, device.gateway_url, pending.mode
     );
+    if pending.mode == Mode::User {
+        println!(
+            "Approval also lets this device owner manage login startup from the device page until unbound."
+        );
+    }
     print!("Allow this device to start automatically? [y/N]: ");
     std::io::stdout().flush()?;
     let mut answer = String::new();
@@ -170,6 +175,8 @@ struct Pending {
 #[derive(Deserialize, Serialize)]
 struct State {
     version: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_login: Option<String>,
     binding: Option<Binding>,
     pending: Option<Pending>,
 }
@@ -228,6 +235,7 @@ pub struct Startup {
     file: PathBuf,
     backend: Arc<dyn StartupBackend>,
     granted: Arc<Grant>,
+    owner_key: Option<String>,
 }
 
 fn state_path(config: &Path) -> PathBuf {
@@ -250,11 +258,16 @@ impl Startup {
     pub fn new(config: &Path) -> Result<Self> {
         let config = config.canonicalize()?;
         let backend = Arc::new(native::NativeStartup::new(config.clone())?);
-        Ok(Self::with_backend(
-            config,
-            backend,
-            Arc::new(grant::managed_grant),
-        ))
+        let device = crate::config::DeviceConfig::read(&config)?;
+        let mut startup = Self::with_backend(config, backend, Arc::new(grant::managed_grant));
+        // Never carry consent across a rebind, even when the profile path is reused.
+        startup.owner_key = Some(crate::config::sha256_hex(&serde_json::to_vec(&(
+            "owner-login-v1",
+            device.gateway_url,
+            device.device_id,
+            device.token,
+        ))?));
+        Ok(startup)
     }
     fn with_backend(
         config: PathBuf,
@@ -266,8 +279,23 @@ impl Startup {
             config,
             backend,
             granted,
+            owner_key: None,
         }
     }
+    pub(crate) fn record_owner_permission(&self) -> Result<()> {
+        self.locked(|| {
+            let mut state = self.read()?;
+            state.owner_login = self.owner_key.clone();
+            state.pending = None;
+            self.write(&state)
+        })
+        .map_err(|e| Error::message(e.message))
+    }
+
+    fn owner_managed(&self, state: &State) -> bool {
+        self.owner_key.is_some() && state.owner_login == self.owner_key
+    }
+
     fn read(&self) -> StartupResult<State> {
         Self::read_file(&self.file)
     }
@@ -277,6 +305,7 @@ impl Startup {
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(State {
                     version: 1,
+                    owner_login: None,
                     binding: None,
                     pending: None,
                 });
@@ -329,6 +358,10 @@ impl Startup {
         };
         let mut state = State {
             version: 1,
+            owner_login: object
+                .get("owner_login")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             binding,
             pending,
         };
@@ -357,6 +390,11 @@ impl Startup {
         storage::write_private_replace(&self.file, &data).map_err(StartupFailure::io)
     }
     fn status_for(&self, state: State) -> StartupResult<Value> {
+        let authorization = if self.owner_managed(&state) {
+            "device_owner_login"
+        } else {
+            "local_confirmation_or_administrator_grant"
+        };
         let mode = if let Some(binding) = &state.binding {
             if self.backend.enabled(binding).map_err(StartupFailure::io)? {
                 binding.mode
@@ -366,13 +404,13 @@ impl Startup {
         } else {
             return Ok(
                 json!({"mode":"unknown", "registration":null, "pending":state.pending,
-                "current_connection":"unchanged", "authorization":"local_confirmation_or_administrator_grant",
+                "current_connection":"unchanged", "authorization":authorization,
                 "shell_authority":"Commands running as the Agent OS user can change user startup independently"}),
             );
         };
         Ok(
             json!({"mode":mode, "registration":state.binding, "pending":state.pending,
-            "current_connection":"unchanged", "authorization":"local_confirmation_or_administrator_grant",
+            "current_connection":"unchanged", "authorization":authorization,
             "shell_authority":"Commands running as the Agent OS user can change user startup independently"}),
         )
     }
@@ -485,7 +523,15 @@ impl Startup {
             if mode != Mode::None && crate::binding::pending_unbind(&self.config).map_err(StartupFailure::io)? {
                 return Err(StartupFailure::new("operation_busy", "Device is being unbound", "not_sent"));
             }
+            if !local && (mode == Mode::Service || state.binding.as_ref().is_some_and(|b| b.mode == Mode::Service)) {
+                return Err(StartupFailure::new("startup_permission_required", "Manage system services locally", "not_sent"));
+            }
             if mode == Mode::None {
+                // Unbind uses a backend without a live owner key. A normal
+                // switch-off must preserve permission for a later switch-on.
+                if local && self.owner_key.is_none() {
+                    state.owner_login = None;
+                }
                 state.pending = None;
                 self.write(&state)?; // Revocation survives a native disable failure.
                 return self.apply(state, mode, deadline, closing, true);
@@ -494,7 +540,7 @@ impl Startup {
                 && !self.backend.service_authority() {
                 return Err(StartupFailure::new("startup_permission_required", "This OS account cannot change system startup; use the operating system service manager with administrator permissions", "not_sent"));
             }
-            if local || (self.granted)(&self.config, mode).map_err(StartupFailure::io)? {
+            if local || (mode == Mode::User && self.owner_managed(&state)) || (self.granted)(&self.config, mode).map_err(StartupFailure::io)? {
                 return self.apply(state, mode, deadline, closing, false);
             }
             if state.pending.as_ref().is_some_and(|pending| pending.mode != mode) {
@@ -546,6 +592,9 @@ impl Startup {
                 let mut value = self.status()?;
                 value["status"] = json!("denied");
                 return Ok(value);
+            }
+            if mode == Mode::User {
+                state.owner_login = self.owner_key.clone();
             }
             self.apply(state, mode, deadline, closing, false)
         })
@@ -689,6 +738,37 @@ mod tests {
     }
 
     #[test]
+    fn owner_login_permission_is_scoped_to_pairing_and_never_starts_a_service() {
+        let mut fixture = Fixture::new();
+        Arc::get_mut(&mut fixture.startup).unwrap().owner_key = Some("first".into());
+        fixture.startup.record_owner_permission().unwrap();
+        assert!(fixture.backend.calls.lock().unwrap().is_empty());
+        assert_eq!(
+            fixture.startup.status().unwrap()["authorization"],
+            "device_owner_login"
+        );
+        assert_eq!(
+            fixture.set(Mode::Service, false).unwrap_err().code,
+            "startup_permission_required"
+        );
+        assert_eq!(fixture.set(Mode::User, false).unwrap()["mode"], "user");
+        assert_eq!(fixture.set(Mode::None, false).unwrap()["mode"], "none");
+        assert_eq!(fixture.set(Mode::User, false).unwrap()["mode"], "user");
+        assert_eq!(
+            *fixture.backend.calls.lock().unwrap(),
+            ["create", "User:true", "User:false", "User:true"]
+        );
+        Arc::get_mut(&mut fixture.startup).unwrap().owner_key = Some("second".into());
+        let request = fixture.set(Mode::User, false).unwrap();
+        assert_eq!(request["status"], "pending_local_approval");
+        fixture
+            .approve(request["request_id"].as_str().unwrap(), true)
+            .unwrap();
+        fixture.set(Mode::None, false).unwrap();
+        assert_eq!(fixture.set(Mode::User, false).unwrap()["mode"], "user");
+    }
+
+    #[test]
     fn remote_enable_needs_exact_local_approval_and_disable_does_not_stop() {
         let fixture = Fixture::new();
         let request = fixture.set(Mode::User, false).unwrap();
@@ -700,7 +780,7 @@ mod tests {
         );
         assert_eq!(
             fixture.set(Mode::Service, false).unwrap_err().code,
-            "startup_busy"
+            "startup_permission_required"
         );
         assert_eq!(
             fixture.approve("different", true).unwrap_err().code,
