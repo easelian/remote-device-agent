@@ -191,7 +191,9 @@ to that directory. Review shell permission separately when approving a device.
 A timeout does not prove an operation had no effect; inspect uncertain write or
 process outcomes before retrying.
 
-Automatic startup requests use the startup RPCs. Run `rdh-agent` again in a local interactive terminal to approve or deny a pending request. Windows automatic startup uses the standard `LOCALAPPDATA` configuration directory.
+Automatic startup is off by default. After pairing, the device owner can turn on **Start automatically at sign-in** in the device overview while the device is online. The Agent reconnects the next time the same OS user signs in. Turning it off keeps the current connection open. Shared members cannot change this setting. System services are managed locally.
+
+An older binding may require local approval. If prompted, run `rdh-agent` (`rdh` on older installations) on the device, approve and refresh the status. The updated Agent remembers approval for this binding until you unbind. Windows automatic startup uses the standard `LOCALAPPDATA` configuration directory.
 Unbinding cancels startup registrations recorded for the binding. The public CLI
 contains only the commands listed above.
 

@@ -28,7 +28,7 @@ flowchart LR
 | [files](../src/files/mod.rs), [searches.rs](../src/searches.rs) | Shared file/search contracts with POSIX descriptor and Windows handle backends. |
 | [processes/mod.rs](../src/processes/mod.rs) | Own process jobs, pipes, output and POSIX process-group or Windows Job Object cleanup. |
 | [policy.rs](../src/policy.rs), [sandbox.rs](../src/sandbox.rs), [audit](../src/audit/mod.rs) | Local restrictions, command isolation, redacted durable audit records. |
-| [startup](../src/startup/mod.rs) | Local approval, future startup registration and cancellation. |
+| [startup](../src/startup/mod.rs) | Binding-scoped owner authorization, legacy approval and native login startup. |
 | [binding](../src/binding/mod.rs), [self_update.rs](../src/self_update.rs) | Durable unbind intent, process coordination and verified binary replacement. |
 | [xtask](../xtask/src/main.rs) | Native artifacts, provenance, license collection and archive round-trip checks. |
 

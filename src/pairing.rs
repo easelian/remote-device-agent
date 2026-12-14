@@ -155,6 +155,9 @@ pub(crate) async fn pair(
             }
             saved
         } else {
+            println!(
+                "Pairing lets the device owner manage automatic startup at user sign-in from the device page. It is off by default."
+            );
             let token = random::url_token::<32>()?;
             let system = system::info();
             let proposal = json!({"name":system.hostname,"hostname":system.hostname,"os":system.os,

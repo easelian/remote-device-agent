@@ -42,9 +42,9 @@ private local-control mechanism. Failure to establish that work has stopped
 prevents unsafe cleanup. Manually deleting state or lock files is not a substitute
 for completing the lifecycle operation.
 
-Startup RPCs retain their local authorization checks. This document does not
-specify an approval interaction for them. Unbinding uses the recorded registration
-to cancel automatic startup.
+Automatic startup is off by default. After pairing, the device owner can turn on **Start automatically at sign-in** in the device overview while the device is online. The Agent reconnects the next time the same OS user signs in. Turning it off keeps the current connection open. Shared members cannot change this setting. System services are managed locally.
+
+An older binding may require local approval. If prompted, run `rdh-agent` (`rdh` on older installations) on the device, approve and refresh the status. The updated Agent remembers approval for this binding until you unbind.
 
 ## Update the executable
 

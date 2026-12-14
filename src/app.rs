@@ -49,6 +49,7 @@ pub(crate) async fn launch_with_trace(
     }
     let running = Arc::new(binding::Running::start(path, stop)?);
     let network = Network::from_env()?;
+    let mut new_pairing = false;
     let config = match DeviceConfig::read(path) {
         Ok(config) => {
             if !same_hub(&config.gateway_url, &options.server) {
@@ -77,6 +78,8 @@ pub(crate) async fn launch_with_trace(
                     .collect::<Vec<_>>()
                     .join(", ")
             );
+            // A saved request could have been issued before the login-startup notice.
+            new_pairing = !binding::sidecar(path, ".pairing.json").try_exists()?;
             let config = match pairing::pair(
                 &network,
                 &options.server,
@@ -131,7 +134,11 @@ pub(crate) async fn launch_with_trace(
     let startup = if STARTUP_OPERATIONS.is_empty() {
         None
     } else {
-        Some(Arc::new(Startup::new(path)?))
+        let startup = Startup::new(path)?;
+        if new_pairing {
+            startup.record_owner_permission()?;
+        }
+        Some(Arc::new(startup))
     };
     let runtime = Runtime::with_config_path(config.clone(), policy, audit, startup, Some(path))?;
     let browser = runtime.info()["capabilities"]["browser"].clone();
