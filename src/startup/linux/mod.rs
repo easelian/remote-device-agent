@@ -66,7 +66,9 @@ impl NativeStartup {
             Ok((status, output)) if status.success() && !output.is_empty() => {
                 unit_executable(&output)
             }
-            _ if binding.mode == Mode::User && binding.name == "rdh.service" => {
+            _ if binding.mode == Mode::User
+                && matches!(binding.name.as_str(), "rdh-agent.service" | "rdh.service") =>
+            {
                 // A non-interactive shell may not have access to the user bus.
                 // Only recognize the unit the Agent writes for this profile.
                 let directory = self.config_base.join("systemd/user");
@@ -235,7 +237,7 @@ impl StartupBackend for NativeStartup {
             shell_quote(executable)
         );
         let mut wrapper_created = Created::write(&wrapper_path, script.as_bytes(), 0o700)?;
-        let unit_path = directory.join("rdh.service");
+        let unit_path = directory.join("rdh-agent.service");
         let unit = format!(
             "[Unit]\nDescription=Remote Device Agent\n[Service]\nExecStart=\"{}\"\nRestart=on-failure\nRestartSec=5\n[Install]\nWantedBy=default.target\n",
             unit_quote(wrapper)
@@ -248,7 +250,7 @@ impl StartupBackend for NativeStartup {
         unit_created.retain = true;
         Ok(Binding {
             mode: Mode::User,
-            name: "rdh.service".into(),
+            name: "rdh-agent.service".into(),
         })
     }
     fn service_authority(&self) -> bool {
@@ -274,27 +276,27 @@ mod tests {
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         let backend = NativeStartup {
             config: root.join("config"),
-            executable: root.join("rdh"),
+            executable: root.join("rdh-agent"),
             config_base: root.clone(),
             systemctl: executable,
             timeout: Duration::from_secs(1),
         };
         let binding = Binding {
             mode: Mode::User,
-            name: "rdh.service".into(),
+            name: "rdh-agent.service".into(),
         };
         backend.set(&binding, true).unwrap();
         let calls = fs::read_to_string(root.join("systemctl.calls")).unwrap();
         assert_eq!(
             calls,
-            "--no-ask-password --user enable rdh.service\n--user is-enabled rdh.service\n"
+            "--no-ask-password --user enable rdh-agent.service\n--user is-enabled rdh-agent.service\n"
         );
         assert!(!calls.contains("--now") && !calls.contains("restart") && !calls.contains("stop"));
         backend.stop_for_unbind(&binding).unwrap();
         assert!(
             fs::read_to_string(root.join("systemctl.calls"))
                 .unwrap()
-                .ends_with("--no-ask-password --no-block --user stop rdh.service\n")
+                .ends_with("--no-ask-password --no-block --user stop rdh-agent.service\n")
         );
         fs::write(&backend.systemctl, "#!/bin/sh\nexit 23\n").unwrap();
         assert!(backend.stop_for_unbind(&binding).is_err());
@@ -304,7 +306,7 @@ mod tests {
     #[test]
     fn new_user_unit_executes_native_binary_with_exact_quoted_arguments() {
         let root = std::env::temp_dir().join(format!(
-            "rdh unit '$ %-{}",
+            "rdh-agent unit '$ %-{}",
             crate::random::hex_token::<8>().unwrap()
         ));
         fs::create_dir(&root).unwrap();
@@ -312,7 +314,7 @@ mod tests {
         let value = serde_json::json!({"gateway_url":"http://localhost:8111", "device_id":"fixture",
                 "token":"x".repeat(32), "roots":{"work":root}, "allow_write":false});
         crate::storage::write_private_new(&config, &serde_json::to_vec(&value).unwrap()).unwrap();
-        let executable = root.join("native rdh '$");
+        let executable = root.join("native rdh-agent '$");
         fs::write(&executable, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         let systemctl = root.join("systemctl");
@@ -329,7 +331,7 @@ mod tests {
             backend.create_user().unwrap(),
             Binding {
                 mode: Mode::User,
-                name: "rdh.service".into()
+                name: "rdh-agent.service".into()
             }
         );
         let wrapper = PathBuf::from(format!("{}.startup-run", config.display()));
@@ -340,7 +342,7 @@ mod tests {
         let output = Command::new(&wrapper).env_clear().output().unwrap();
         assert!(output.status.success());
         assert_eq!(String::from_utf8(output.stdout).unwrap(), "\n");
-        let unit = fs::read_to_string(root.join("xdg/systemd/user/rdh.service")).unwrap();
+        let unit = fs::read_to_string(root.join("xdg/systemd/user/rdh-agent.service")).unwrap();
         assert!(unit.contains("ExecStart=") && unit.contains("%%") && unit.contains("$$"));
         let before = fs::read(&wrapper).unwrap();
         assert!(backend.create_user().is_err());

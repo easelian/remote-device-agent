@@ -16,7 +16,12 @@ for tag in latest next; do
   npm install --global --prefix "$prefix" --cache "$prefix/cache" \
     --userconfig /dev/null --registry https://registry.npmjs.org/ \
     --prefer-online --no-audit --no-fund --ignore-scripts "$spec"
-  actual=$("$prefix/bin/rdh" --version)
+  command_path="$prefix/bin/rdh-agent"
+  # The other tag may still point to a release from before the rename.
+  if [[ $channel != both && $channel != "$tag" && ! -x $command_path ]]; then
+    command_path="$prefix/bin/rdh"
+  fi
+  actual=$("$command_path" --version)
   echo "npm install -g $spec -> $actual"
   if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
     printf -- '- `npm install -g %s` → `%s`\n' "$spec" "$actual" >> "$GITHUB_STEP_SUMMARY"

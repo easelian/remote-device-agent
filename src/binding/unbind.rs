@@ -27,7 +27,7 @@ pub async fn unbind() -> Result<()> {
     let options = prepare_options(false)?;
     complete(&options.config, std::slice::from_ref(&options.config)).await?;
     println!(
-        "Device unbound. Automatic startup is disabled and the Agent has stopped. Run rdh to bind again."
+        "Device unbound. Automatic startup is disabled and the Agent has stopped. Run rdh-agent to bind again."
     );
     Ok(())
 }
@@ -132,7 +132,7 @@ pub(super) async fn complete(config: &Path, paths: &[PathBuf]) -> Result<()> {
 
 fn pending_error(errors: &[String]) -> Error {
     Error::message(format!(
-        "Unbind is pending: {}. Run rdh unbind again after resolving these errors; the old binding will not restart.",
+        "Unbind is pending: {}. Run rdh-agent unbind again after resolving these errors; the old binding will not restart.",
         errors.join("; ")
     ))
 }

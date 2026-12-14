@@ -1,8 +1,8 @@
 # Agent maintenance
 
 Use this guide to build the Agent, update its executable, and complete a binding
-removal. The user commands are `rdh`, `rdh unbind`, `rdh update`, `rdh doctor`,
-`rdh --help` and `rdh --version`. Local state is resolved by the Agent.
+removal. The user commands are `rdh-agent`, `rdh-agent unbind`, `rdh-agent update`, `rdh-agent doctor`,
+`rdh-agent --help` and `rdh-agent --version`. Local state is resolved by the Agent.
 
 ## Build and validate
 
@@ -27,7 +27,7 @@ artifacts retain symbol names for diagnostics. The `ci` profile uses 16 Agent
 codegen units, `opt-level = "s"` and disables LTO for iteration.
 
 Build both sides of a size comparison with identical profile settings. Save
-each `cargo build --release --bin rdh` executable and its hash before building
+each `cargo build --release --bin rdh-agent` executable and its hash before building
 tests. Cargo can relink the CLI with development dependency features when it
 builds integration tests. Use `cargo test --release --lib --no-run` to build
 the native browser measurement harness separately.
@@ -89,14 +89,14 @@ The [launcher](../src/online_update.rs) probes the candidate's connection before
 
 ### Local updates
 
-Run `rdh doctor` to see which executable you invoked and the startup executable
+Run `rdh-agent doctor` to see which executable you invoked and the startup executable
 for the selected profile. It also lists other commands found on `PATH` and in
 known installer directories, without running them. Finish managed work and stop
 the Agent before updating
-a native installation with `rdh update`.
+a native installation with `rdh-agent update`.
 
 ```sh
-rdh update
+rdh-agent update
 ```
 
 An active Agent or pending unbind prevents the update. The updater uses the
@@ -104,11 +104,11 @@ newest published GitHub release, including prereleases, and proceeds only when
 its version is newer. It selects the current OS, CPU and Linux libc, bounds the
 download, checks SHA256SUMS, and executes the candidate's version check before
 replacement. The binding, shared-directory settings and startup configuration
-are retained. After success, run `rdh --version`, then `rdh`, and confirm the
+are retained. After success, run `rdh-agent --version`, then `rdh-agent`, and confirm the
 expected device reconnects.
 
 Upgrade an npm installation with `npm install -g @easelian/remote-device-agent`.
-Use `@next` to follow the prerelease channel. `rdh update` directs npm users to
+Use `@next` to follow the prerelease channel. `rdh-agent update` directs npm users to
 npm without replacing the npm-managed executable.
 
 Download, checksum and candidate-check failures leave the installed executable
@@ -125,16 +125,16 @@ filesystem operations do not establish a tested power-loss guarantee.
 
 ## Complete unbinding
 
-Run `rdh unbind` to stop the active Agent and managed work, revoke its device
+Run `rdh-agent unbind` to stop the active Agent and managed work, revoke its device
 access at the Hub, and cancel automatic startup recorded for that binding. Local
 revocation intent is persisted so an interrupted or offline command cannot make
 the old identity available for a normal restart.
 
 If the command cannot finish, retain the configuration and pending records.
-Restore connectivity, then run `rdh unbind` again. A manual `rdh` also completes
+Restore connectivity, then run `rdh-agent unbind` again. A manual `rdh-agent` also completes
 pending revocation and exits with instructions to run again. It does not pair a
 new device in that cleanup invocation. After successful unbinding, the next
-ordinary `rdh` begins pairing using the saved shared-directory settings.
+ordinary `rdh-agent` begins pairing using the saved shared-directory settings.
 
 An ordinary restart checks both the previous Agent's PID and its process start
 identity. It can reclaim ownership after that process exits, including after a
@@ -165,8 +165,8 @@ Stop the Agent and use the current installer independently of the old updater:
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/easelian/remote-device-agent/main/packaging/install.ps1))) -Update -NoStart
-rdh --version
-rdh
+rdh-agent --version
+rdh-agent
 ```
 
 `-Force` is an alias for `-Update`; it does not bypass verification. For a saved
@@ -182,7 +182,7 @@ when using `irm ... | iex`; remove that environment variable afterward.
 
 The installer uses `RDH_INSTALL_DIR` or the default installation directory,
 checks the candidate's SHA-256 and version, rejects linked or busy targets, and
-retains the original executable as `.rdh-previous-<random>.exe` beside `rdh.exe`.
+retains the original executable as `.rdh-previous-<random>.exe` beside `rdh-agent.exe`.
 It does not run the old updater or modify binding files, settings, or storage
 ACLs. If replacement fails after moving the original to its backup, it attempts
 to restore the original and reports any retained backup. After checking the new

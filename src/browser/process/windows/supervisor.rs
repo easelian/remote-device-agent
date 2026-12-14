@@ -131,7 +131,7 @@ impl Supervisor {
         args.push(nonce.clone().into());
         args.push(profile.as_os_str().to_owned());
         let executable = std::env::current_exe()?;
-        // In-process integration fixtures are test harnesses, not the rdh CLI.
+        // In-process integration fixtures are test harnesses, not the rdh-agent CLI.
         // A debug-only override supplies the separately built, hashed candidate.
         #[cfg(debug_assertions)]
         let executable = std::env::var_os("RDH_TEST_BROWSER_SUPERVISOR")

@@ -2,9 +2,11 @@
 
 [English](README.md) | 简体中文
 
-将 Linux、macOS 或 Windows 设备接入 Remote Device Hub，在设备用户的权限范围内执行远程文件、搜索和进程操作。Remote Device Agent（下文简称 Agent）是名为 `rdh` 的独立原生程序。Remote Device Hub（RDH）是产品名称；Remote Device Server 提供 Auth、Gate、Core、Business 和 Admin 五个服务。Agent 通过 Gate 配对和获取分配，再主动通过 WSS 连接目标 Core。概念定义见[统一术语](docs/terminology-zhCN.md)。
+将 Linux、macOS 或 Windows 设备接入 Remote Device Hub，在设备用户的权限范围内执行远程文件、搜索和进程操作。Remote Device Agent（下文简称 Agent）是名为 `rdh-agent` 的独立原生程序。Remote Device Hub（RDH）是产品名称；Remote Device Server 提供 Auth、Gate、Core、Business 和 Admin 五个服务。Agent 通过 Gate 配对和获取分配，再主动通过 WSS 连接目标 Core。概念定义见[统一术语](docs/terminology-zhCN.md)。
 
 ## 安装与运行
+
+新安装使用 `rdh-agent`。旧版独立安装执行 `rdh update` 时会原位更新，请继续用原路径下的 `rdh`，保留已有的启动注册和设备绑定。新建的 Linux 用户服务名为 `rdh-agent.service`。npm 安装仍可使用 `rdh` 别名。
 
 ### 脚本直装
 
@@ -20,16 +22,16 @@ curl -fsSL https://raw.githubusercontent.com/easelian/remote-device-agent/main/p
 irm https://raw.githubusercontent.com/easelian/remote-device-agent/main/packaging/install.ps1 | iex
 ```
 
-脚本选择 GitHub 上最新发布的 Release，包括预发布版，校验对应平台程序的 SHA-256 和版本后安装单个文件：Linux/macOS 为 `~/.local/bin/rdh`，Windows 为 `%LOCALAPPDATA%\RemoteDeviceAgent\rdh.exe`。Linux 默认使用 musl 构建，支持的 CPU 架构为 x86_64 和 ARM64。
+脚本选择 GitHub 上最新发布的 Release，包括预发布版，校验对应平台程序的 SHA-256 和版本后安装单个文件：Linux/macOS 为 `~/.local/bin/rdh-agent`，Windows 为 `%LOCALAPPDATA%\RemoteDeviceAgent\rdh-agent.exe`。Linux 默认使用 musl 构建，支持的 CPU 架构为 x86_64 和 ARM64。
 
-安装器将命令目录保存到用户 PATH，并启动 `rdh`。POSIX 安装器没有可用终端时会完成安装，并提示在交互式终端运行 `rdh`。POSIX 的新终端会加载保存的 PATH；Windows 还会更新当前 PowerShell 会话。默认不覆盖已有命令文件。只安装不启动可设置 `RDH_NO_START=1`，不修改 PATH 可设置 `RDH_NO_MODIFY_PATH=1`。`RDH_INSTALL_DIR` 可指定其他绝对安装目录。离线产物、镜像和安装器选项见[分发说明](docs/distribution.md#bootstrap-installation)。
+安装器将命令目录保存到用户 PATH，并启动 `rdh-agent`。POSIX 安装器没有可用终端时会完成安装，并提示在交互式终端运行 `rdh-agent`。POSIX 的新终端会加载保存的 PATH；Windows 还会更新当前 PowerShell 会话。默认不覆盖已有命令文件。只安装不启动可设置 `RDH_NO_START=1`，不修改 PATH 可设置 `RDH_NO_MODIFY_PATH=1`。`RDH_INSTALL_DIR` 可指定其他绝对安装目录。离线产物、镜像和安装器选项见[分发说明](docs/distribution.md#bootstrap-installation)。
 
-如果旧版 Windows `rdh update` 失败，先停止 Agent，再执行安装脚本的 `-Update`（也可写成 `-Force`）。脚本验证下载文件后只替换可执行文件，并保留旧程序备份；绑定和配置保持不变：
+如果旧版 Windows `rdh-agent update` 失败，先停止 Agent，再执行安装脚本的 `-Update`（也可写成 `-Force`）。脚本验证下载文件后只替换可执行文件，并保留旧程序备份；绑定和配置保持不变：
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/easelian/remote-device-agent/main/packaging/install.ps1))) -Update -NoStart
-rdh --version
-rdh
+rdh-agent --version
+rdh-agent
 ```
 
 ### 配对与连接
@@ -37,35 +39,35 @@ rdh
 在交互式终端运行：
 
 ```sh
-rdh
+rdh-agent
 ```
 
 首次运行时请选择要共享的项目目录；只有提示显示默认目录时，才可直接按 Enter 接受。即使只授权读取，Agent 也不接受包含自身绑定或私有状态的目录，以及位于私有状态目录内的根。请选具体项目，不要选整个用户主目录。Agent 将选择保存到本地 `settings.json`，输出配对码和验证链接，并尝试打开浏览器。在页面中确认设备、共享目录和权限后批准配对。浏览器没有打开时，使用终端输出的链接。
 
-已有绑定时，Agent 复用保存的设备身份和根目录，不打开浏览器。前台连接持续到按下 Ctrl+C 或进程终止。在其他目录运行 `rdh` 不会改变已保存的共享目录。如果升级后发现旧目录与私有状态重叠，Agent 会拒绝启动，不会擅自更换授权范围。要替换这个绑定，请先结束正在运行的任务，用 `rdh unbind` 撤销原绑定，再在本地交互终端运行 `rdh`，选择独立的项目目录并重新批准配对。
+已有绑定时，Agent 复用保存的设备身份和根目录，不打开浏览器。前台连接持续到按下 Ctrl+C 或进程终止。在其他目录运行 `rdh-agent` 不会改变已保存的共享目录。如果升级后发现旧目录与私有状态重叠，Agent 会拒绝启动，不会擅自更换授权范围。要替换这个绑定，请先结束正在运行的任务，用 `rdh-agent unbind` 撤销原绑定，再在本地交互终端运行 `rdh-agent`，选择独立的项目目录并重新批准配对。
 
 公开命令如下：
 
 | 命令 | 行为 |
 | --- | --- |
-| `rdh` | 启动 Agent；未绑定时请求浏览器批准。 |
-| `rdh unbind` | 停止 Agent 和受管工作，撤销绑定，并取消已记录的自动启动。 |
-| `rdh update` | 在 Agent 停止后更新原生安装。 |
-| `rdh --quiet` | 关闭实时操作展示，保留启动和连接提示。 |
-| `rdh --verbose` | 逐条显示轮询、更多操作字段和连接诊断。 |
-| `rdh --debug` | 额外显示请求时间预算、回执和集群标记、执行耗时。 |
-| `rdh --trace ./rpc.jsonl` | 将完整 RPC 消息写入新的私有 JSONL 文件，可与任一操作日志级别组合。 |
-| `rdh doctor` | 查看命令入口、安装来源、其他安装和自启动程序路径。 |
-| `rdh --help` | 查看命令帮助。 |
-| `rdh --version` | 查看程序版本。 |
+| `rdh-agent` | 启动 Agent；未绑定时请求浏览器批准。 |
+| `rdh-agent unbind` | 停止 Agent 和受管工作，撤销绑定，并取消已记录的自动启动。 |
+| `rdh-agent update` | 在 Agent 停止后更新原生安装。 |
+| `rdh-agent --quiet` | 关闭实时操作展示，保留启动和连接提示。 |
+| `rdh-agent --verbose` | 逐条显示轮询、更多操作字段和连接诊断。 |
+| `rdh-agent --debug` | 额外显示请求时间预算、回执和集群标记、执行耗时。 |
+| `rdh-agent --trace ./rpc.jsonl` | 将完整 RPC 消息写入新的私有 JSONL 文件，可与任一操作日志级别组合。 |
+| `rdh-agent doctor` | 查看命令入口、安装来源、其他安装和自启动程序路径。 |
+| `rdh-agent --help` | 查看命令帮助。 |
+| `rdh-agent --version` | 查看程序版本。 |
 
 标准错误连接终端时，默认以五列显示本地时间、耗时、分类、动作和操作摘要。普通调用在 Agent 准备响应时显示一行，耗时不含网络传输。后台任务启动时显示本地编号，耗时列显示 `-`。退出时重复编号和命令摘要，并显示任务总耗时和退出状态。默认隐藏进程、搜索、回执和更新的成功轮询。进程和搜索分别使用独立的本地编号。列表操作显示返回的条目数。`--verbose` 和 `--debug` 沿用相同的五列格式，行尾追加调用序号、阶段和诊断信息。重定向时使用 UTC，设置 `NO_COLOR=1` 可关闭颜色。请求超时后，操作的最终结果可能仍未确定。
 
-`RDH_LOG_LEVEL` 支持 `quiet`、`normal`、`verbose` 和 `debug`。命令行选项优先，其次是该变量，再其次是旧版的 `RDH_VERBOSE=1`。重定向标准错误时默认关闭实时展示，可用 `RDH_LOG_LEVEL=normal rdh` 开启。
+`RDH_LOG_LEVEL` 支持 `quiet`、`normal`、`verbose` 和 `debug`。命令行选项优先，其次是该变量，再其次是旧版的 `RDH_VERBOSE=1`。重定向标准错误时默认关闭实时展示，可用 `RDH_LOG_LEVEL=normal rdh-agent` 开启。
 
-所有日志级别默认隐藏路径、命令、搜索词和浏览器目标。仅在私密环境中设置 `RDH_ACTIVITY_PREVIEWS=1` 开启原文预览，开启后终端和显式开启的重定向操作日志都会展示路径、命令、搜索词和前四个浏览器动作（包括网址和控件名称），不做脱敏，命令中包含的密码或令牌也会显示。控制字符会转义，过长的预览会截断，命令文本最多显示 512 字节。共享屏幕或录屏时可使用 `rdh --quiet`。操作记录不包含文件正文、标准输入、进程输出原文、表单填写值和原始报错。终端过慢时可能丢弃展示记录，本地审计日志独立运行。
+所有日志级别默认隐藏路径、命令、搜索词和浏览器目标。仅在私密环境中设置 `RDH_ACTIVITY_PREVIEWS=1` 开启原文预览，开启后终端和显式开启的重定向操作日志都会展示路径、命令、搜索词和前四个浏览器动作（包括网址和控件名称），不做脱敏，命令中包含的密码或令牌也会显示。控制字符会转义，过长的预览会截断，命令文本最多显示 512 字节。共享屏幕或录屏时可使用 `rdh-agent --quiet`。操作记录不包含文件正文、标准输入、进程输出原文、表单填写值和原始报错。终端过慢时可能丢弃展示记录，本地审计日志独立运行。
 
-使用 `rdh --quiet --trace ./rpc.jsonl` 可在不展示操作明细的情况下记录本次通信。请选择共享目录以外的新文件，已有文件不会被覆盖。每行包含 Unix 时间戳 `ts_us`（微秒）、方向 `direction`（`in` 或 `out`）、消息类型 `frame`（`text` 或 `binary`）和原文 `raw`。解码 `raw` 字符串可以还原含空白符的完整 UTF-8 消息。可用 `jq '.raw | fromjson' rpc.jsonl` 查看。
+使用 `rdh-agent --quiet --trace ./rpc.jsonl` 可在不展示操作明细的情况下记录本次通信。请选择共享目录以外的新文件，已有文件不会被覆盖。每行包含 Unix 时间戳 `ts_us`（微秒）、方向 `direction`（`in` 或 `out`）、消息类型 `frame`（`text` 或 `binary`）和原文 `raw`。解码 `raw` 字符串可以还原含空白符的完整 UTF-8 消息。可用 `jq '.raw | fromjson' rpc.jsonl` 查看。
 
 Trace 记录收到的 `request`、`operation_ack` 以及成功发出的 `result`、`operation_result`，包括重连后重发的回执。握手和心跳不记录。Agent 收到的是 Hub 转发的设备 RPC，客户端原始 MCP 消息需要在上游查看。工具自身的响应大小限制仍然生效。本地审计继续独立记录摘要并轮转。
 
@@ -75,7 +77,7 @@ Agent 会自动选择节点并在网络中断后重连。短暂中断默认静�
 
 ### 解绑或移除 Agent
 
-删除程序前运行 `rdh unbind`。如果无法连接 Hub，Agent 会持久保存解绑请求，阻止旧绑定继续启动。恢复网络后再次运行 `rdh unbind`。手动运行 `rdh` 也会先完成尚未结束的撤销，然后退出；再次运行才开始配对。
+删除程序前运行 `rdh-agent unbind`。如果无法连接 Hub，Agent 会持久保存解绑请求，阻止旧绑定继续启动。恢复网络后再次运行 `rdh-agent unbind`。手动运行 `rdh-agent` 也会先完成尚未结束的撤销，然后退出；再次运行才开始配对。
 
 解绑完成后，只删除已安装的可执行文件，保留共用命令目录和无关的 PATH 条目。单独删除程序文件不会撤销 Hub 上的设备身份。本地共享目录设置会保留，供以后配对使用。
 
@@ -83,19 +85,19 @@ Agent 会自动选择节点并在网络中断后重连。短暂中断默认静�
 
 支持在线升级且通过 Core 连接的独立版和 npm 版 Agent，可由所有者在设备页发起升级。启动器确认新版进程接管 Core 连接后才停止原进程。详见[在线升级](docs/native-lifecycle-zhCN.md#在线升级)。
 
-在线升级会保留本机启动器。如果有待确认的启动设置，但运行 `rdh` 只显示已在运行，请停止 Agent，按下方对应安装方式将启动器一次性升级到 rc.18 或更高版本，再运行 `rdh` 查看提示。无需解绑。
+在线升级会保留本机启动器。如果有待确认的启动设置，但运行 `rdh-agent` 只显示已在运行，请停止 Agent，按下方对应安装方式将启动器一次性升级到 rc.18 或更高版本，再运行 `rdh-agent` 查看提示。无需解绑。
 
 在本机更新独立版时，先结束受管工作并停止 Agent，再执行以下命令。
 
 ```sh
-rdh update
+rdh-agent update
 ```
 
-更新器选择 GitHub 上最新发布的 Release，包括预发布版，验证候选程序后替换可执行文件。绑定和启动设置保持不变。更新成功后运行 `rdh` 重新连接。通过 npm 安装时，先用 `rdh --version` 和 `npm view @easelian/remote-device-agent dist-tags` 比较当前版本和发布版本。确认所选渠道有更新后，停止 Agent。默认渠道（`latest`）执行 `npm install -g @easelian/remote-device-agent`，预发布渠道（`next`）执行 `npm install -g @easelian/remote-device-agent@next`。升级后重新启动 `rdh`。可以用 `rdh doctor` 核对当前命令、自启动路径，并查看 `PATH` 和已知安装目录里的其他入口。失败处理见[维护说明](docs/maintenance.md#update-the-agent)。
+更新器选择 GitHub 上最新发布的 Release，包括预发布版，验证候选程序后替换可执行文件。绑定和启动设置保持不变。更新成功后运行 `rdh-agent` 重新连接。通过 npm 安装时，先用 `rdh-agent --version` 和 `npm view @easelian/remote-device-agent dist-tags` 比较当前版本和发布版本。确认所选渠道有更新后，停止 Agent。默认渠道（`latest`）执行 `npm install -g @easelian/remote-device-agent`，预发布渠道（`next`）执行 `npm install -g @easelian/remote-device-agent@next`。升级后重新启动 `rdh-agent`。可以用 `rdh-agent doctor` 核对当前命令、自启动路径，并查看 `PATH` 和已知安装目录里的其他入口。失败处理见[维护说明](docs/maintenance.md#update-the-agent)。
 
 ## 接入 AI 客户端
 
-保持 `rdh` 运行，在[设备页](https://rdh.easelian.com/devices)确认设备在线。按下表配置客户端，然后用配对时的 RDH 账户在浏览器中授权。使用他人共享的设备时，先接受邀请，再用自己的 RDH 账户授权。
+保持 `rdh-agent` 运行，在[设备页](https://rdh.easelian.com/devices)确认设备在线。按下表配置客户端，然后用配对时的 RDH 账户在浏览器中授权。使用他人共享的设备时，先接受邀请，再用自己的 RDH 账户授权。
 
 | 客户端 | 接入方式 |
 | --- | --- |
@@ -126,7 +128,7 @@ https://rdh.easelian.com/mcp
 
 文件根目录和路径策略约束文件工具。Shell 命令以 Agent 所属操作系统用户的权限运行；共享一个目录并不意味着 shell 只能访问该目录。批准设备时，应单独确认 shell 权限。响应超时不能证明操作没有产生效果；重试结果不确定的写入或进程操作前，先检查实际状态。
 
-自动启动请求通过启动管理 RPC 发起。在本机交互式终端再次运行 `rdh`，可以查看并批准或拒绝待处理请求。Windows 自动启动使用标准 `LOCALAPPDATA` 配置目录。解绑会取消为该绑定记录的启动项。公开 CLI 仅包含上表中的命令。
+自动启动请求通过启动管理 RPC 发起。在本机交互式终端再次运行 `rdh-agent`，可以查看并批准或拒绝待处理请求。Windows 自动启动使用标准 `LOCALAPPDATA` 配置目录。解绑会取消为该绑定记录的启动项。公开 CLI 仅包含上表中的命令。
 
 配置目录通常为 POSIX 上的 `~/.config/remote-device-hub`，以及 Windows 上的 `%LOCALAPPDATA%\remote-device-hub`。POSIX 遵循 `XDG_CONFIG_HOME`。目录保存私有绑定状态和 `settings.json`，使用前会检查权限。凭据和未完成的生命周期记录应保持私有。
 

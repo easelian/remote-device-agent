@@ -297,9 +297,9 @@ fn build(target: &str, output_dir: &Path, all_features: bool, candidate: bool) -
         return Err("Agent release build failed".into());
     }
     let binary_name = if target.contains("windows") {
-        "rdh.exe"
+        "rdh-agent.exe"
     } else {
-        "rdh"
+        "rdh-agent"
     };
     let binary = target_dir.join(target).join("release").join(binary_name);
     validate_binary(&binary, target)?;
