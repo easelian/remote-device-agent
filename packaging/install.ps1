@@ -17,13 +17,13 @@ usage: install.ps1 [-Version VERSION] [-Base HTTPS_URL|DIRECTORY] [-Offline BINA
                   [-Update | -Force] [-NoStart] [-NoModifyPath]
 
 Install the newest published release (including prereleases) as
-%LOCALAPPDATA%\RemoteDeviceAgent\rdh.exe, verify its SHA256SUMS entry and version,
-and launch rdh. Downloads use GitHub first and fall back to Remote Device Hub
+%LOCALAPPDATA%\RemoteDeviceAgent\rdh-agent.exe, verify its SHA256SUMS entry and version,
+and launch rdh-agent. Downloads use GitHub first and fall back to Remote Device Hub
 for the same release. RDH_INSTALL_DIR overrides the absolute installation directory.
 RDH_VERSION and RDH_BASE override release defaults. RDH_NO_START=1 disables launch;
-RDH_NO_MODIFY_PATH=1 leaves PATH unchanged. Existing rdh.exe files are preserved
+RDH_NO_MODIFY_PATH=1 leaves PATH unchanged. Existing rdh-agent.exe files are preserved
 unless -Update (alias -Force) or RDH_UPDATE=1 is specified. Stop the Agent first.
-Updates verify the candidate, replace only rdh.exe, and retain the old executable
+Updates preserve the existing filename (including legacy rdh.exe) and retain the old executable
 under a unique .rdh-previous-*.exe name. Binding and configuration are preserved.
 The update option also supports reinstalling the same version.
 '@
@@ -45,9 +45,13 @@ if (!$rdhInstallPrefix) {
 if (![IO.Path]::IsPathRooted($rdhInstallPrefix)) { throw 'RDH_INSTALL_DIR must be absolute.' }
 $rdhInstallPrefix = [IO.Path]::GetFullPath($rdhInstallPrefix).TrimEnd('\', '/')
 if (!$NoModifyPath -and $rdhInstallPrefix.Contains(';')) { throw 'The installation path cannot contain a semicolon when updating PATH.' }
-$rdhTarget = [IO.Path]::Combine($rdhInstallPrefix, 'rdh.exe')
+$rdhTarget = [IO.Path]::Combine($rdhInstallPrefix, 'rdh-agent.exe')
+if ($Update -and !(Test-Path -LiteralPath $rdhTarget)) {
+    $rdhLegacyTarget = [IO.Path]::Combine($rdhInstallPrefix, 'rdh.exe')
+    if (Test-Path -LiteralPath $rdhLegacyTarget) { $rdhTarget = $rdhLegacyTarget }
+}
 $rdhUpdating = Test-Path -LiteralPath $rdhTarget
-if ($rdhUpdating -and !$Update) { throw 'Command path already exists; use rdh update or rerun this installer with -Update (-Force).' }
+if ($rdhUpdating -and !$Update) { throw 'Command path already exists; use rdh-agent update or rerun this installer with -Update (-Force).' }
 function Assert-UpdateTarget {
     # Reject redirected paths before opening or replacing the installed image.
     $rdhPath = [IO.DirectoryInfo]::new($rdhInstallPrefix)
@@ -93,7 +97,7 @@ namespace RdhInstaller {
 '@
     }
     try { [RdhInstaller.UpdateFile]::Check($rdhTarget) } catch {
-        throw "Cannot safely update rdh.exe. Stop the Agent and close programs using this file. $($_.Exception.Message)"
+        throw "Cannot safely update $rdhTarget. Stop the Agent and close programs using this file. $($_.Exception.Message)"
     }
 }
 if ($rdhUpdating) { Assert-UpdateTarget }
@@ -413,7 +417,7 @@ public static extern System.IntPtr SendMessageTimeout(System.IntPtr window, uint
                 Write-Verbose 'PATH is saved; desktop environment notification was unavailable.'
             }
         }
-        Write-Output 'User PATH updated. This PowerShell session can run rdh immediately.'
+        Write-Output "User PATH updated. This PowerShell session can run $([IO.Path]::GetFileNameWithoutExtension($rdhTarget)) immediately."
     }
     if (!$NoStart) {
         Write-Output 'Starting Remote Device Hub. Press Ctrl+C to stop.'

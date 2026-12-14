@@ -18,7 +18,7 @@ struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
         let path = std::env::temp_dir().canonicalize().unwrap().join(format!(
-            "rdh bootstrap ' 雪 {}",
+            "rdh-agent bootstrap ' 雪 {}",
             random::hex_token::<8>().unwrap()
         ));
         #[cfg(unix)]
@@ -213,7 +213,7 @@ exit 1
                     if (!$rdhTestStoredPath.EndsWith(';' + $rdhTestTail)) { throw 'Existing user PATH was changed' }
                     if ($rdhTestRegistry.GetValueKind('Path') -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) { throw 'The expandable PATH type was changed' }
                     if (($env:PATH -split ';')[0] -ine $env:RDH_INSTALL_DIR) { throw 'Current process PATH was not updated' }
-                    if ((rdh --version) -ne $env:RDH_TEST_RELEASE_VERSION) { throw 'The installed command was not found through PATH' }
+                    if ((rdh-agent --version) -ne $env:RDH_TEST_RELEASE_VERSION) { throw 'The installed command was not found through PATH' }
                 }
             } finally {
                 if ($rdhTestRegistry) {
@@ -273,7 +273,11 @@ fn failure(output: Output, message: &str) {
 }
 
 fn selected_binary(prefix: &Path, _version: &str) -> PathBuf {
-    prefix.join(if cfg!(windows) { "rdh.exe" } else { "rdh" })
+    prefix.join(if cfg!(windows) {
+        "rdh-agent.exe"
+    } else {
+        "rdh-agent"
+    })
 }
 
 #[test]
@@ -421,9 +425,9 @@ fn bootstrap_persists_a_quoted_nonduplicating_shell_path() {
         let saved = fs::read(&rc).unwrap();
         assert!(saved.starts_with(b"# Preserve this existing configuration\n"));
         let script = if shell == "fish" {
-            "source $argv[1]; source $argv[1]; command -s rdh; rdh --version; string join : $PATH"
+            "source $argv[1]; source $argv[1]; command -s rdh-agent; rdh-agent --version; string join : $PATH"
         } else {
-            ". \"$1\"; . \"$1\"; command -v rdh; rdh --version; printf '%s\\n' \"$PATH\""
+            ". \"$1\"; . \"$1\"; command -v rdh-agent; rdh-agent --version; printf '%s\\n' \"$PATH\""
         };
         let mut fresh_shell = Command::new(shell);
         match shell {
@@ -451,7 +455,7 @@ fn bootstrap_persists_a_quoted_nonduplicating_shell_path() {
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         success(output);
         let lines: Vec<_> = stdout.lines().collect();
-        assert_eq!(lines[0], bin.join("rdh").to_str().unwrap());
+        assert_eq!(lines[0], bin.join("rdh-agent").to_str().unwrap());
         assert_eq!(lines[1], version);
         assert_eq!(
             lines[2]
@@ -492,7 +496,7 @@ fn bootstrap_preserves_unrelated_command_paths_before_installation() {
         let prefix = fixture.0.join(format!("conflicting {kind}"));
         let bin = command_directory(&prefix);
         fs::create_dir(&bin).unwrap();
-        let entry = bin.join("rdh");
+        let entry = bin.join("rdh-agent");
         match kind {
             "file" => fs::write(&entry, "keep this entry").unwrap(),
             "directory" => {
@@ -667,7 +671,10 @@ fn bootstrap_without_a_terminal_installs_and_defers_directory_selection() {
         });
     }
     let output = command.output().unwrap();
-    assert!(String::from_utf8_lossy(&output.stdout).contains("Run rdh in an interactive terminal"));
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("Run rdh-agent in an interactive terminal")
+    );
     success(output);
     assert!(selected_binary(&prefix, version).is_file());
     assert!(!fixture.0.join("launched-from").exists());
@@ -707,7 +714,14 @@ fn windows_bootstrap_update_replaces_only_executable_and_retains_backup() {
     for option in ["-Update", "-Force"] {
         let prefix = fixture.0.join(format!("existing {option} ' 雪"));
         success(bootstrap(&fixture.0, version, &prefix, false));
-        let target = prefix.join("rdh.exe");
+        let installed = prefix.join("rdh-agent.exe");
+        let target = if option == "-Force" {
+            let legacy = prefix.join("rdh.exe");
+            fs::rename(installed, &legacy).unwrap();
+            legacy
+        } else {
+            installed
+        };
         // Distinguish the old image from the replacement, without executing it.
         let old = [bytes.as_slice(), b"old installation marker"].concat();
         fs::write(&target, &old).unwrap();
@@ -747,7 +761,7 @@ fn windows_bootstrap_update_checks_candidate_before_replacing() {
     let binary = artifact(&fixture.0, version, &bytes);
     let prefix = fixture.0.join("installed");
     success(bootstrap(&fixture.0, version, &prefix, false));
-    let original = fs::read(prefix.join("rdh.exe")).unwrap();
+    let original = fs::read(prefix.join("rdh-agent.exe")).unwrap();
     fs::write(&binary, b"corrupt download").unwrap();
     failure(
         windows_update_command(&fixture.0, &prefix, "-Update")
@@ -755,7 +769,7 @@ fn windows_bootstrap_update_checks_candidate_before_replacing() {
             .unwrap(),
         "checksum mismatch",
     );
-    assert_eq!(fs::read(prefix.join("rdh.exe")).unwrap(), original);
+    assert_eq!(fs::read(prefix.join("rdh-agent.exe")).unwrap(), original);
     let wrong_version = "9999.0.0-bootstrap-fixture";
     artifact(&fixture.0, wrong_version, &bytes);
     failure(
@@ -765,7 +779,7 @@ fn windows_bootstrap_update_checks_candidate_before_replacing() {
             .unwrap(),
         "version mismatch",
     );
-    assert_eq!(fs::read(prefix.join("rdh.exe")).unwrap(), original);
+    assert_eq!(fs::read(prefix.join("rdh-agent.exe")).unwrap(), original);
     assert_eq!(fs::read_dir(&prefix).unwrap().count(), 1);
 }
 
@@ -779,7 +793,7 @@ fn windows_bootstrap_update_refuses_links_directories_and_locked_files() {
     artifact(&fixture.0, version, &bytes);
     let prefix = fixture.0.join("installed");
     success(bootstrap(&fixture.0, version, &prefix, false));
-    let target = prefix.join("rdh.exe");
+    let target = prefix.join("rdh-agent.exe");
     let locked = fs::OpenOptions::new()
         .read(true)
         .share_mode(0)
@@ -860,7 +874,7 @@ fn windows_bootstrap_update_accepts_iex_environment_and_ascii_encodings() {
             .output()
             .unwrap(),
     );
-    assert_eq!(fs::read(prefix.join("rdh.exe")).unwrap(), bytes);
+    assert_eq!(fs::read(prefix.join("rdh-agent.exe")).unwrap(), bytes);
     success(
         bootstrap_defaults_command(&fixture.0, &prefix, version)
             .env("RDH_UPDATE", "0")
@@ -868,7 +882,7 @@ fn windows_bootstrap_update_accepts_iex_environment_and_ascii_encodings() {
             .output()
             .unwrap(),
     );
-    assert_eq!(fs::read(prefix.join("rdh.exe")).unwrap(), bytes);
+    assert_eq!(fs::read(prefix.join("rdh-agent.exe")).unwrap(), bytes);
     // The exact distributed script must survive legacy ANSI/GBK and UTF-8 decoding.
     let script =
         fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/install.ps1")).unwrap();
@@ -922,7 +936,7 @@ fn windows_bootstrap_update_refuses_running_image() {
     artifact(&fixture.0, version, &bytes);
     let prefix = fixture.0.join("running installation");
     fs::create_dir(&prefix).unwrap();
-    let target = prefix.join("rdh.exe");
+    let target = prefix.join("rdh-agent.exe");
     let old = fs::read(std::env::current_exe().unwrap()).unwrap();
     fs::write(&target, &old).unwrap();
     let ready = fixture.0.join("running-ready");

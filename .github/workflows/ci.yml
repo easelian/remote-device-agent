@@ -227,7 +227,7 @@ jobs:
       - name: Check the Linux GNU release binary's glibc baseline
         if: endsWith(matrix.target, '-linux-gnu')
         run: |
-          versions=$(LC_ALL=C readelf --wide --version-info "$RDH_NATIVE_ARTIFACT_DIR/rdh" |
+          versions=$(LC_ALL=C readelf --wide --version-info "$RDH_NATIVE_ARTIFACT_DIR/rdh-agent" |
             awk '{for (i=1; i<NF; i++) if ($i=="Name:" && $(i+1) ~ /^GLIBC_/) print substr($(i+1), 7)}' |
             sort -Vu)
           [[ -n "$versions" ]]
@@ -316,7 +316,7 @@ jobs:
           RDH_TARGET: ${{ matrix.target }}
         run: |
           cargo +1.93.0 build --locked --release -p rdh-agent --target "$RDH_TARGET"
-          binary="target/$RDH_TARGET/release/rdh"
+          binary="target/$RDH_TARGET/release/rdh-agent"
           if [[ "$RUNNER_OS" == Windows ]]; then binary="$binary.exe"; fi
           "$binary" --version
       - name: Check native Windows installer PATH persistence

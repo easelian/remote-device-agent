@@ -19,10 +19,10 @@ printf '%s  %s\n' \
 tar -xJf "$archive" -C "$fixture_root/firefox-dist"
 export RDH_FIREFOX_EXECUTABLE="$fixture_root/firefox-dist/firefox/firefox"
 export RDH_D3_EVIDENCE="$fixture_root/evidence"
-export RDH_BIDI_HELPER="$PWD/target/${RDH_TARGET:?}/ci/rdh"
+export RDH_BIDI_HELPER="$PWD/target/${RDH_TARGET:?}/ci/rdh-agent"
 "$RDH_FIREFOX_EXECUTABLE" --version
 "${RDH_BROWSER_EXECUTABLE:?}" --version
-cargo +1.93.0 build --profile ci --locked -p rdh-agent --all-features --target "$RDH_TARGET" --bin rdh
+cargo +1.93.0 build --profile ci --locked -p rdh-agent --all-features --target "$RDH_TARGET" --bin rdh-agent
 if ! cargo +1.93.0 test --profile ci --locked -p rdh-agent --all-features --target "$RDH_TARGET" \
   --lib browser::semantic::tests:: -- --ignored --skip resource_cycles --skip performance_budget \
   --nocapture --test-threads=1 2>&1 | tee "$fixture_root/native.log"; then

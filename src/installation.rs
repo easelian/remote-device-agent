@@ -49,9 +49,20 @@ fn invocation(executable: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-const COMMAND_NAMES: &[&str] = &["rdh.exe", "rdh.cmd", "rdh.bat", "rdh.com", "rdh.ps1"];
+const COMMAND_NAMES: &[&str] = &[
+    "rdh-agent.exe",
+    "rdh-agent.cmd",
+    "rdh-agent.bat",
+    "rdh-agent.com",
+    "rdh-agent.ps1",
+    "rdh.exe",
+    "rdh.cmd",
+    "rdh.bat",
+    "rdh.com",
+    "rdh.ps1",
+];
 #[cfg(not(windows))]
-const COMMAND_NAMES: &[&str] = &["rdh"];
+const COMMAND_NAMES: &[&str] = &["rdh-agent", "rdh"];
 
 fn extra_directories() -> Vec<PathBuf> {
     let mut dirs: Vec<_> = std::env::var_os("RDH_INSTALL_DIR")
@@ -157,7 +168,7 @@ fn print_other_installations(entry: &Path, executable: &Path) -> Result<()> {
                 && seen.insert(installation_key(&target))
             {
                 if !found {
-                    println!("Other rdh installations:");
+                    println!("Other rdh-agent installations:");
                     found = true;
                 }
                 let source = if npm_package_file(&target) {
@@ -170,7 +181,7 @@ fn print_other_installations(entry: &Path, executable: &Path) -> Result<()> {
         }
     }
     if !found {
-        println!("Other rdh installations: none found");
+        println!("Other rdh-agent installations: none found");
     }
     Ok(())
 }

@@ -19,7 +19,7 @@ For a foreground process, replace the proxy URL below with the local endpoint:
 
 ```sh
 RDH_USE_ENV_PROXY=1 HTTPS_PROXY=http://proxy.example.invalid:3128 \
-  NO_PROXY=localhost,127.0.0.1,::1 rdh
+  NO_PROXY=localhost,127.0.0.1,::1 rdh-agent
 ```
 
 The Agent uses the platform's trusted root certificates. Set `RDH_CA_BUNDLE` to a
@@ -101,7 +101,7 @@ Use mode `0600`, with ownership suitable for the service manager. Reload the
 actual unit and restart it locally; user units use `systemctl --user`. macOS and
 Windows require equivalent environment configuration in their local launch
 mechanism. Protect any credential-bearing files. Recheck the Hub connection after
-changes. `rdh update` preserves the executable path and startup registration.
+changes. `rdh-agent update` preserves the executable path and startup registration.
 
 ## Boundaries and evidence
 

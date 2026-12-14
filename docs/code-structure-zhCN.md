@@ -13,7 +13,7 @@
 5. [self_update.rs](../src/self_update.rs) 获取并验证 Release，然后替换独立可执行文件。本机替换程序时须停止 Agent 并持有实例锁。
 6. [online_update.rs](../src/online_update.rs) 管理工作进程，核对 Core 接管状态并记录选用的程序。
 
-直接运行 `rdh` 启动。CLI 还接受 `unbind`、`update`、`doctor`、`--help` 和 `--version`。运行参数由本地状态解析。`system::open_browser` 处理各平台的浏览器启动；浏览器无法打开时，配对流程仍会输出验证链接。
+直接运行 `rdh-agent` 启动。CLI 还接受 `unbind`、`update`、`doctor`、`--help` 和 `--version`。运行参数由本地状态解析。`system::open_browser` 处理各平台的浏览器启动；浏览器无法打开时，配对流程仍会输出验证链接。
 
 ## 运行时与功能职责
 

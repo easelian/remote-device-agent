@@ -17,13 +17,13 @@ usage: install.sh [--version VERSION] [--base HTTPS_URL|DIRECTORY]
                   [--offline BINARY] [--libc musl|gnu] [--no-start] [--no-modify-path]
 
 Install the newest published release (including prereleases) as
-$HOME/.local/bin/rdh, verify its SHA256SUMS entry and version, and launch rdh.
+$HOME/.local/bin/rdh-agent, verify its SHA256SUMS entry and version, and launch rdh-agent.
 Downloads use GitHub first and fall back to Remote Device Hub for the same release.
 RDH_INSTALL_DIR overrides the absolute installation directory.
 RDH_VERSION, RDH_BASE and RDH_LIBC override release defaults (Linux: musl).
 RDH_NO_START=1 disables launch; RDH_NO_MODIFY_PATH=1 leaves shell files unchanged.
-RDH_SHELL_RC selects a custom shell startup file. Existing rdh files are preserved;
-use rdh update to update an installed executable.
+RDH_SHELL_RC selects a custom shell startup file. Existing rdh-agent files are preserved;
+use rdh-agent update to update an installed executable.
 USAGE
 }
 die() { printf '%s\n' "Remote Device Hub installer: $*" >&2; exit 1; }
@@ -48,7 +48,7 @@ if [ "$rdh_no_modify_path" = 0 ]; then
     case $rdh_bin_dir in *:*|*'
 '*) die 'the command directory cannot contain a colon or newline when updating PATH' ;; esac
 fi
-[ ! -e "$rdh_bin_dir/rdh" ] && [ ! -L "$rdh_bin_dir/rdh" ] || die 'command path already exists; use rdh update'
+[ ! -e "$rdh_bin_dir/rdh-agent" ] && [ ! -L "$rdh_bin_dir/rdh-agent" ] || die 'command path already exists; use rdh-agent update'
 case $rdh_libc in musl|gnu) ;; *) die '--libc must be musl or gnu' ;; esac
 rdh_system=$(uname -s)
 rdh_arch=$(uname -m)
@@ -211,14 +211,14 @@ rdh_reported=$("$rdh_temporary/$rdh_name" --version) || die 'native executable s
 mkdir -p "$rdh_bin_dir"
 rdh_stage=$(mktemp -d "$rdh_bin_dir/.rdh-install.XXXXXXXX") || die 'cannot stage executable'
 trap '[ -z "$rdh_temporary" ] || rm -rf "$rdh_temporary"; [ -z "$rdh_stage" ] || rm -rf "$rdh_stage"' 0
-cp "$rdh_temporary/$rdh_name" "$rdh_stage/rdh"
-chmod 700 "$rdh_stage/rdh"
+cp "$rdh_temporary/$rdh_name" "$rdh_stage/rdh-agent"
+chmod 700 "$rdh_stage/rdh-agent"
 # A hard link publishes atomically and refuses to overwrite an existing entry.
-ln "$rdh_stage/rdh" "$rdh_bin_dir/rdh" || die 'command path already exists or cannot be installed'
+ln "$rdh_stage/rdh-agent" "$rdh_bin_dir/rdh-agent" || die 'command path already exists or cannot be installed'
 rm -rf "$rdh_stage" "$rdh_temporary"
 rdh_stage=
 rdh_temporary=
-printf 'Installed %s/rdh\n' "$rdh_bin_dir"
+printf 'Installed %s/rdh-agent\n' "$rdh_bin_dir"
 
 append_path() {
     rdh_rc=$1
@@ -272,12 +272,12 @@ fi
 if [ "$rdh_no_start" = 0 ]; then
     if [ -t 0 ]; then
         printf 'Starting Remote Device Hub. Press Ctrl+C to stop.\n'
-        exec "$rdh_bin_dir/rdh"
+        exec "$rdh_bin_dir/rdh-agent"
     elif ( : < /dev/tty ) >/dev/null 2>&1; then
         # A piped installer must give the directory prompt the user's terminal.
         printf 'Starting Remote Device Hub. Press Ctrl+C to stop.\n'
-        exec "$rdh_bin_dir/rdh" < /dev/tty
+        exec "$rdh_bin_dir/rdh-agent" < /dev/tty
     else
-        printf 'Installation complete. Run rdh in an interactive terminal to choose the shared directory and connect.\n'
+        printf 'Installation complete. Run rdh-agent in an interactive terminal to choose the shared directory and connect.\n'
     fi
 fi

@@ -15,7 +15,7 @@ user action being changed, then follow its state and platform implementation.
 5. [self_update.rs](../src/self_update.rs) obtains and verifies a release, then replaces the standalone executable. Local replacement requires the instance locks and a stopped Agent.
 6. [online_update.rs](../src/online_update.rs) supervises the serving worker, verifies Core handover and records the selected image.
 
-Run `rdh` to start. The CLI also accepts `unbind`, `update`, `doctor`, `--help` and `--version`. Runtime options are
+Run `rdh-agent` to start. The CLI also accepts `unbind`, `update`, `doctor`, `--help` and `--version`. Runtime options are
 resolved locally. `system::open_browser` handles platform browser invocation;
 pairing prints the verification link even when a browser cannot be opened.
 

@@ -34,11 +34,11 @@ flowchart LR
 
 ## Startup and connection
 
-`rdh` resolves one local binding using the committed default Hub. A saved binding retains its Hub and file roots. First use asks for a directory and records it in `settings.json`; subsequent launches reuse those roots. There is no command-line or environment Hub selector.
+`rdh-agent` resolves one local binding using the committed default Hub. A saved binding retains its Hub and file roots. First use asks for a directory and records it in `settings.json`; subsequent launches reuse those roots. There is no command-line or environment Hub selector.
 
 Unbound startup persists a locally generated token and reserved device identity before printing the pairing code/link and opening the browser. Approved configuration must match that device, Hub and the locally chosen roots. Bound startup reuses the private configuration without opening the browser.
 
-`rdh unbind` records durable intent before contacting Gate. The running Agent observes intent, stops admitting operations and shuts down its jobs. The command revokes its own credential, cancels pending pairing and disables the recorded startup registration. It removes credentials only after those steps succeed. Failure leaves intent that blocks the old binding; retrying an interrupted unbind finishes cleanup and exits before a subsequent manual launch can pair again.
+`rdh-agent unbind` records durable intent before contacting Gate. The running Agent observes intent, stops admitting operations and shuts down its jobs. The command revokes its own credential, cancels pending pairing and disables the recorded startup registration. It removes credentials only after those steps succeed. Failure leaves intent that blocks the old binding; retrying an interrupted unbind finishes cleanup and exits before a subsequent manual launch can pair again.
 
 After configuration and hardening validation, discovery-enabled Agents authenticate to the Gate with their saved device credential and receive a single-use v2 ticket. They connect to the assigned Core at `/agent/<device_id>` using only that ticket, send `hello` with device information, and complete the `ready`/`ready_ack`/`active` handshake before the connection becomes active. The ticket binds the device, assignment, Core node and boot, credential version, and Agent process instance. Gate accepts pairing and discovery requests; Core accepts Agent connections authenticated by admission ticket. A configuration without discovery requires a server supporting direct bearer authentication and is incompatible with the five-service deployment. Device information includes operations, limits, and effective restrictions. Session heartbeats detect lost connections. See [Hardening configuration](hardening.md) for policy reporting and configuration privacy.
 
@@ -96,7 +96,7 @@ checks do not turn replacement into an in-place edit or preserve hard-link relat
 | Process jobs and captured output | Memory in the running Agent. Output is bounded; Agent restart does not recover jobs or captured output. |
 | Search tasks | Memory with concurrency, traversal, result-size, and expiration limits. Cancellation retains the concurrency slot until worker cleanup completes. |
 | Local audit | Redacted JSONL files on disk, retaining at most 1,000 records per device across restarts, subject to byte and rotation limits. |
-| Executable | `rdh update` replaces the stopped standalone executable. [Online updates](maintenance.md#online-updates) select a worker image under the installed launcher. |
+| Executable | `rdh-agent update` replaces the stopped standalone executable. [Online updates](maintenance.md#online-updates) select a worker image under the installed launcher. |
 
 An ordinary network disconnect retains managed processes and bounded output for up to five minutes. Successful reconnection cancels the offline cleanup timer. Authorization rejection, prolonged disconnection, or explicit shutdown stops managed work. Shutdown stops accepting requests and closes processes, searches, audit handles, and profile ownership; an unresolved cleanup can leave an operation's outcome unknown.
 
@@ -121,4 +121,4 @@ wire contract and policy; OS modules own filesystem handles, process cleanup,
 startup registration and private storage. Platform support is enabled by default
 in a normal build. The `experimental-*` Cargo features select platform backends in reduced builds.
 
-The standalone `rdh update` command requires the Agent to be stopped and holds the binding lock while replacing the executable. The installer writes the single binary to a stable command path. Binding credentials, policy, roots and startup registration are independent of the executable replacement.
+The standalone `rdh-agent update` command requires the Agent to be stopped and holds the binding lock while replacing the executable. The installer writes the single binary to a stable command path. Binding credentials, policy, roots and startup registration are independent of the executable replacement.

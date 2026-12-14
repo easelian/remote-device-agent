@@ -175,7 +175,7 @@ pub(crate) fn check(roots: &BTreeMap<String, String>, config: Option<&Path>) -> 
     for (name, root) in roots {
         if boundaries.overlaps(Path::new(root)).map_err(unresolved)? {
             return Err(Error::message(format!(
-                "Shared root '{name}' overlaps Agent private configuration or state. Choose a separate project directory, not the entire home or profile directory. For an existing binding, run rdh unbind and then rdh to choose a new directory."
+                "Shared root '{name}' overlaps Agent private configuration or state. Choose a separate project directory, not the entire home or profile directory. For an existing binding, run rdh-agent unbind and then rdh-agent to choose a new directory."
             )));
         }
     }

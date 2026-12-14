@@ -27,7 +27,7 @@ function fixture(temp) {
     const base = `rdh-${version}-${platform}`;
     const dir = path.join(inputs, `native-development-${target}`);
     const tree = path.join(dir, 'verified', base);
-    const binary = platform.startsWith('win32') ? 'rdh.exe' : 'rdh';
+    const binary = platform.startsWith('win32') ? 'rdh-agent.exe' : 'rdh-agent';
     const bytes = Buffer.from(`#!/bin/sh\nprintf '${version}\\n'\n`);
     const license = fs.readFileSync(path.join(root, 'LICENSE'));
     fs.mkdirSync(path.join(tree, 'licenses'), {recursive: true});
@@ -82,7 +82,10 @@ test('assembles eight checked inputs and rejects tampering or missing targets', 
     assert.ok(fs.existsSync(tarball));
     const packageJson = spawnSync('tar', ['-xOf', tarball, 'package/package.json'], {encoding: 'utf8'});
     assert.equal(packageJson.status, 0, packageJson.stderr);
-    assert.equal(JSON.parse(packageJson.stdout).license, 'Apache-2.0');
+    const launcher = JSON.parse(packageJson.stdout);
+    assert.equal(launcher.license, 'Apache-2.0');
+    assert.equal(launcher.bin['rdh-agent'], 'rdh.cjs');
+    assert.equal(launcher.bin.rdh, 'rdh.cjs');
     const packageLicense = spawnSync('tar', ['-xOf', tarball, 'package/LICENSE']);
     assert.equal(packageLicense.status, 0, packageLicense.stderr.toString());
     assert.deepEqual(packageLicense.stdout, fs.readFileSync(path.join(root, 'LICENSE')));
@@ -97,7 +100,7 @@ test('assembles eight checked inputs and rejects tampering or missing targets', 
     assert.equal(Object.keys(channel.platforms).length, 8);
     assert.equal(channel.platforms['linux-x64-gnu'].format, 'native-binary');
     const tree = path.join(inputs, 'native-development-x86_64-unknown-linux-gnu', 'verified', `rdh-${version}-linux-x64-gnu`);
-    fs.writeFileSync(path.join(tree, 'rdh'), 'tampered');
+    fs.writeFileSync(path.join(tree, 'rdh-agent'), 'tampered');
     const bad = run(inputs, path.join(temp, 'bad'), temp);
     assert.notEqual(bad.status, 0);
     assert.match(bad.stderr, /Invalid (size|digest)/);

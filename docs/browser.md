@@ -16,10 +16,10 @@ Only the device owner with an active Pro pass or subscription can use the browse
 
 Install Chromium or configure a Firefox executable on the supported Linux device. The Agent launches the selected browser with a private profile.
 
-1. Run `rdh` normally and complete device binding if needed. Its terminal output shows `AI browser sessions` and the exact `Local browser policy` path. A bound device keeps its existing identity.
+1. Run `rdh-agent` normally and complete device binding if needed. Its terminal output shows `AI browser sessions` and the exact `Local browser policy` path. A bound device keeps its existing identity.
 2. Stop the Agent. Edit or create the policy file owned by the Agent user with mode `0600`. Preserve other settings and add the `browser` object below. See [Hardening](hardening.md#policy-file).
 3. Set `executable` to an absolute Chromium path or use automatic detection. Set `firefox_executable` for Firefox. The first session checks whether the browser can launch. Configure [browser proxy settings](browser-ai-interface-zhCN.md#经代理上网的设备) locally if needed.
-4. Start the same `rdh` again. In the device page, the browser status explains whether it is disabled, unsupported, missing or enabled. Your AI client can also check `device_info.capabilities.browser`. File and shell permissions are separate; browser use does not require enabling shell or general file writes.
+4. Start the same `rdh-agent` again. In the device page, the browser status explains whether it is disabled, unsupported, missing or enabled. Your AI client can also check `device_info.capabilities.browser`. File and shell permissions are separate; browser use does not require enabling shell or general file writes.
 
 This is a complete policy only when no other local settings are needed. The three optional features are disabled here; change each to `true` only when you want it:
 

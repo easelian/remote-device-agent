@@ -66,7 +66,7 @@ try {
     const base = `rdh-${version}-${platform}`;
     const dir = path.join(inputs, `native-development-${target}`);
     const tree = path.join(dir, 'verified', base);
-    const binaryName = platform.startsWith('win32-') ? 'rdh.exe' : 'rdh';
+    const binaryName = platform.startsWith('win32-') ? 'rdh-agent.exe' : 'rdh-agent';
     const rawName = base + (binaryName.endsWith('.exe') ? '.exe' : '');
     const archiveName = base + (binaryName.endsWith('.exe') ? '.zip' : '.tar.gz');
     const raw = path.join(dir, rawName);
@@ -90,8 +90,10 @@ try {
     }
     const dest = path.join(staging, platform);
     fs.mkdirSync(dest);
-    fs.copyFileSync(raw, path.join(dest, binaryName));
-    if (binaryName === 'rdh') fs.chmodSync(path.join(dest, binaryName), 0o755);
+    // Existing OS startup registrations point directly into the platform package.
+    const npmBinary = platform.startsWith('win32-') ? 'rdh.exe' : 'rdh';
+    fs.copyFileSync(raw, path.join(dest, npmBinary));
+    if (npmBinary === 'rdh') fs.chmodSync(path.join(dest, npmBinary), 0o755);
     fs.cpSync(path.join(tree, 'licenses'), path.join(dest, 'licenses'), { recursive: true, errorOnExist: true });
     fs.copyFileSync(path.join(tree, 'PROJECT_LICENSE'), path.join(dest, 'LICENSE'));
     equal(sha(path.join(tree, 'PROJECT_LICENSE')), sha(path.resolve(__dirname, '..', 'LICENSE')), `${platform}: project license differs`);
@@ -100,7 +102,7 @@ try {
     pack(dest, {
       version: nativeVersion, os: [os], cpu: [cpu],
       ...(linuxAbi && { libc: [linuxAbi === 'gnu' ? 'glibc' : linuxAbi] }),
-      files: [binaryName, 'licenses', 'LICENSE'],
+      files: [npmBinary, 'licenses', 'LICENSE'],
     });
     optionalDependencies[`${name}-${platform}`] = `npm:${name}@${nativeVersion}`;
     channels[platform] = { format: 'native-binary', url: `https://github.com/${repository}/releases/download/v${version}/${rawName}`, sha256: rawHash, bytes: fs.statSync(raw).size };
@@ -110,7 +112,7 @@ try {
   fs.copyFileSync(path.join(__dirname, 'npm', 'rdh.cjs'), path.join(staging, 'rdh.cjs'));
   pack(staging, {
     version, engines: { node: '>=22.14.0' },
-    bin: { rdh: 'rdh.cjs', 'remote-device-agent': 'rdh.cjs', 'remote-device-hub': 'rdh.cjs' },
+    bin: { 'rdh-agent': 'rdh.cjs', rdh: 'rdh.cjs', 'remote-device-agent': 'rdh.cjs', 'remote-device-hub': 'rdh.cjs' },
     files: ['rdh.cjs', 'LICENSE'], optionalDependencies,
   });
   for (const name of ['install.sh', 'install.ps1']) {

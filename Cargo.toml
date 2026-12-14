@@ -37,7 +37,7 @@ opt-level = "s"
 codegen-units = 16
 
 [[bin]]
-name = "rdh"
+name = "rdh-agent"
 path = "src/main.rs"
 
 [features]

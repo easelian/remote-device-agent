@@ -1,6 +1,6 @@
 # Remote Device Hub terminology
 
-Remote Device Hub (RDH) is the Easelian product. Remote Device Server is the server implementation; Remote Device Agent (Agent) is the native program `rdh` running on a device. A client plugin or extension connects an AI host to RDH and supplies host-specific integration and operating guidance.
+Remote Device Hub (RDH) is the Easelian product. Remote Device Server is the server implementation; Remote Device Agent (Agent) is the native program `rdh-agent` running on a device. A client plugin or extension connects an AI host to RDH and supplies host-specific integration and operating guidance.
 
 | Term | Meaning |
 | --- | --- |

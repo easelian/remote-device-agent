@@ -1,6 +1,6 @@
 # Remote Device Hub 统一术语
 
-Remote Device Hub（RDH）是 Easelian 的产品名称。Remote Device Server 是服务端实现；Remote Device Agent（简称 Agent）是在设备上运行的原生程序，可执行文件名为 `rdh`。客户端插件或扩展负责将 AI 客户端接入 RDH，并提供宿主集成与操作指引。
+Remote Device Hub（RDH）是 Easelian 的产品名称。Remote Device Server 是服务端实现；Remote Device Agent（简称 Agent）是在设备上运行的原生程序，可执行文件名为 `rdh-agent`。客户端插件或扩展负责将 AI 客户端接入 RDH，并提供宿主集成与操作指引。
 
 | 术语 | 含义 |
 | --- | --- |

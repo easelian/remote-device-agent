@@ -74,7 +74,7 @@ async fn native_windows_cli_pairs_with_exfat_shared_root() {
 
 async fn pair_and_reuse(inherited_localappdata: bool, exfat_root: bool) {
     let directory = std::env::temp_dir().join(format!(
-        "rdh pairing '😀-{}",
+        "rdh-agent pairing '😀-{}",
         random::hex_token::<12>().unwrap()
     ));
     support::private_directory(&directory);
