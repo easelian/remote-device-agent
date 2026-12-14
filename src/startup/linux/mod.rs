@@ -304,6 +304,71 @@ mod tests {
     }
 
     #[test]
+    fn paired_owner_can_toggle_login_startup_across_agent_restarts() {
+        use crate::startup::Startup;
+        use std::sync::{Arc, atomic::AtomicBool};
+        use std::time::Instant;
+
+        let root = std::env::temp_dir().join(format!(
+            "rdh-login-{}",
+            crate::random::hex_token::<8>().unwrap()
+        ));
+        fs::create_dir(&root).unwrap();
+        let config = root.join("device.json");
+        let mut value = serde_json::json!({"gateway_url":"http://localhost:8111","device_id":"test",
+            "token":"a".repeat(32),"roots":{"work":root}});
+        crate::storage::write_private_new(&config, &serde_json::to_vec(&value).unwrap()).unwrap();
+        let manager = root.join("systemctl");
+        fs::write(
+            &manager,
+            r#"#!/bin/sh
+case "$*" in
+    "--user daemon-reload") exit 0 ;;
+    "--no-ask-password --user enable rdh-agent.service") touch "$0.enabled" ;;
+    "--no-ask-password --user disable rdh-agent.service") rm -f "$0.enabled" ;;
+    "--user is-enabled rdh-agent.service")
+        if test -e "$0.enabled"; then echo enabled; else echo disabled; exit 1; fi ;;
+    *) exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&manager, fs::Permissions::from_mode(0o700)).unwrap();
+        let open = || {
+            let mut startup = Startup::new(&config).unwrap();
+            let mut backend = NativeStartup::new(config.clone()).unwrap();
+            backend.systemctl = manager.clone();
+            backend.config_base = root.clone();
+            startup.backend = Arc::new(backend);
+            startup.granted = Arc::new(|_, _| Ok(false));
+            startup
+        };
+        let change = |mode| {
+            open()
+                .set(
+                    mode,
+                    false,
+                    Instant::now() + Duration::from_secs(5),
+                    &AtomicBool::new(false),
+                )
+                .unwrap()
+        };
+        open().record_owner_permission().unwrap();
+        assert!(!root.join("systemd/user/rdh-agent.service").exists());
+        assert_eq!(change(Mode::User)["mode"], "user");
+        assert_eq!(open().status().unwrap()["mode"], "user");
+        assert_eq!(change(Mode::None)["mode"], "none");
+        assert_eq!(open().status().unwrap()["mode"], "none");
+        assert_eq!(change(Mode::User)["mode"], "user");
+        change(Mode::None);
+        value["token"] = serde_json::json!("b".repeat(32));
+        crate::storage::write_private_replace(&config, &serde_json::to_vec(&value).unwrap())
+            .unwrap();
+        assert_eq!(change(Mode::User)["status"], "pending_local_approval");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn new_user_unit_executes_native_binary_with_exact_quoted_arguments() {
         let root = std::env::temp_dir().join(format!(
             "rdh-agent unit '$ %-{}",
