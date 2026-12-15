@@ -24,7 +24,22 @@ curl -fsSL https://raw.githubusercontent.com/easelian/remote-device-agent/main/p
 irm https://raw.githubusercontent.com/easelian/remote-device-agent/main/packaging/install.ps1 | iex
 ```
 
-如果无法访问 GitHub，可从 RDH 镜像下载 [Linux 和 macOS 安装脚本](https://rdh.easelian.com/agent/release/install.sh)或 [Windows 安装脚本](https://rdh.easelian.com/agent/release/install.ps1)。
+<details>
+<summary>如果无法访问 GitHub，可使用 RDH 镜像安装</summary>
+
+**[Linux 和 macOS](https://rdh.easelian.com/agent/release/install.sh)**
+
+```sh
+curl -fsSL https://rdh.easelian.com/agent/release/install.sh | sh
+```
+
+**[Windows（PowerShell）](https://rdh.easelian.com/agent/release/install.ps1)**
+
+```powershell
+irm https://rdh.easelian.com/agent/release/install.ps1 | iex
+```
+
+</details>
 
 脚本选择 GitHub 上最新发布的 Release，包括预发布版，校验对应平台程序的 SHA-256 和版本后安装单个文件：Linux/macOS 为 `~/.local/bin/rdh-agent`，Windows 为 `%LOCALAPPDATA%\RemoteDeviceAgent\rdh-agent.exe`。Linux 默认使用 musl 构建，支持的 CPU 架构为 x86_64 和 ARM64。
 
