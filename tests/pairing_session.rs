@@ -37,6 +37,7 @@ struct Fixture {
     root: String,
     token_hash: Mutex<Option<String>>,
     starts: AtomicUsize,
+    polls: AtomicUsize,
     result: Mutex<Option<oneshot::Sender<Vec<Value>>>>,
 }
 
@@ -59,6 +60,9 @@ async fn start(State(state): State<Arc<Fixture>>, Json(value): Json<Value>) -> R
 async fn poll(State(state): State<Arc<Fixture>>, Json(value): Json<Value>) -> Response {
     if value["device_code"] != "fixture-code" {
         return StatusCode::BAD_REQUEST.into_response();
+    }
+    if state.polls.fetch_add(1, Ordering::SeqCst) == 0 {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     Json(json!({"status":"approved", "config":{
         "gateway_url":state.origin, "device_id":"fixture-device", "roots":{"work":state.root},
@@ -314,6 +318,7 @@ async fn native_binary_pairs_connects_reuses_identity_and_stops_cleanly_without_
         root: root.to_str().unwrap().to_owned(),
         token_hash: Mutex::new(None),
         starts: AtomicUsize::new(0),
+        polls: AtomicUsize::new(0),
         result: Mutex::new(Some(result_tx)),
     });
     let router = Router::new()
@@ -570,6 +575,14 @@ async fn native_binary_pairs_connects_reuses_identity_and_stops_cleanly_without_
             .contains("Pairing code:")
     );
     assert_eq!(fixture.starts.load(Ordering::SeqCst), 1);
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert_eq!(
+        log.matches("Could not check pairing status (HTTP 503)")
+            .count(),
+        1
+    );
+    assert_eq!(log.matches("Pairing status checks resumed.").count(), 1);
+    assert!(!log.contains("fixture-code"));
     #[cfg(target_os = "linux")]
     assert_eq!(
         std::fs::read_to_string(browser_log)
