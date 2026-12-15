@@ -3,37 +3,9 @@ name: Agent CI
 on:
   push:
     branches: [main]
-    paths:
-      - Cargo.toml
-      - Cargo.lock
-      - build.rs
-      - LICENSE
-      - THIRD_PARTY_LICENSES
-      - 'examples/**'
-      - 'src/**'
-      - 'tests/**'
-      - 'xtask/**'
-      - 'packaging/**'
-      - '.github/scripts/**'
-      - .github/workflows/ci.yml
-      - .github/workflows/release.yml
-      - .github/workflows/npm-publish.yml
   pull_request:
-    paths:
-      - Cargo.toml
-      - Cargo.lock
-      - build.rs
-      - LICENSE
-      - THIRD_PARTY_LICENSES
-      - 'examples/**'
-      - 'src/**'
-      - 'tests/**'
-      - 'xtask/**'
-      - 'packaging/**'
-      - '.github/scripts/**'
-      - .github/workflows/ci.yml
-      - .github/workflows/release.yml
-      - .github/workflows/npm-publish.yml
+  schedule:
+    - cron: '17 18 * * *'
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -46,67 +18,64 @@ permissions:
   contents: read
 
 concurrency:
-  group: agent-native-validation-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
+  group: agent-ci-${{ !inputs.release_candidate && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ !inputs.release_candidate && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
 
 jobs:
   plan:
-    name: Avoid duplicate release checks
+    name: Select native coverage
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
       actions: read
     outputs:
-      native_required: ${{ steps.plan.outputs.native_required }}
+      native: ${{ steps.plan.outputs.native }}
+      full: ${{ steps.plan.outputs.full }}
+      archive: ${{ steps.plan.outputs.archive }}
+      browser: ${{ steps.plan.outputs.browser }}
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
+      - name: Check the change planner
+        run: python3 -B -m unittest discover -s .github/scripts -p 'test_ci*.py'
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_CANDIDATE: ${{ inputs.release_candidate || false }}
+        run: python3 -B .github/scripts/ci_plan.py
+      - name: Check the patch
+        run: git diff-tree --check --root -r "$GITHUB_SHA"
+
+  static:
+    needs: plan
+    if: needs.plan.outputs.native == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
           package-manager-cache: false
-      - name: Check formatting and packaging before starting native runners
+      - name: Check formatting and packaging
         run: |
           rustup toolchain install 1.93.0 --profile minimal --component rustfmt
           cargo +1.93.0 fmt --all -- --check
-          node --test packaging/npm/*.test.cjs packaging/prepare-release.test.cjs .github/scripts/ci-plan.test.cjs
-      - name: Check whether this exact commit is already being validated for release
-        id: plan
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          version=$(cargo metadata --locked --no-deps --format-version 1 | node -p "JSON.parse(require('fs').readFileSync(0)).packages.find(p => p.name === 'rdh-agent').version")
-          node .github/scripts/ci-plan.cjs "v$version"
+          node --test packaging/npm/*.test.cjs packaging/prepare-release.test.cjs
 
   native-target:
     name: Development checks (${{ matrix.target }})
     needs: plan
-    if: needs.plan.outputs.native_required == 'true'
+    if: needs.plan.outputs.native == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: ${{ matrix.target == 'aarch64-pc-windows-msvc' && 90 || 60 }}
     strategy:
       fail-fast: false
       max-parallel: 8
-      matrix:
-        include:
-          - runner: windows-2022
-            target: x86_64-pc-windows-msvc
-          - runner: windows-11-arm
-            target: aarch64-pc-windows-msvc
-          - runner: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-          - runner: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-          - runner: macos-15
-            target: aarch64-apple-darwin
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     defaults:
       run:
         shell: bash
@@ -202,17 +171,18 @@ jobs:
             exit 1
           fi
           cat "$log"
-      - name: Create a local candidate tag for pull request validation
-        if: github.event_name == 'pull_request'
+      - name: Tag an isolated full regression candidate
+        if: needs.plan.outputs.full == 'true' && !inputs.release_candidate
         run: |
           version=$(cargo +1.93.0 metadata --locked --no-deps --format-version 1 | node -p "JSON.parse(require('fs').readFileSync(0)).packages.find(p => p.name === 'rdh-agent').version")
           git tag -f "v$version" "$GITHUB_SHA"
       - name: Build and round-trip the native archive
         id: native_artifacts
+        if: needs.plan.outputs.archive == 'true'
         env:
           RDH_TARGET: ${{ matrix.target }}
           RUSTUP_TOOLCHAIN: 1.93.0
-          RDH_CANDIDATE: ${{ inputs.release_candidate || github.event_name == 'pull_request' }}
+          RDH_CANDIDATE: ${{ needs.plan.outputs.full == 'true' }}
         run: |
           artifacts="$RUNNER_TEMP/rdh-native-artifacts"
           mode=native-development
@@ -225,7 +195,7 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then artifact="$(cygpath -w "$artifact")"; fi
           printf 'RDH_NATIVE_ARTIFACT_DIR=%s\n' "$artifact" >> "$GITHUB_ENV"
       - name: Check the Linux GNU release binary's glibc baseline
-        if: endsWith(matrix.target, '-linux-gnu')
+        if: steps.native_artifacts.outcome == 'success' && endsWith(matrix.target, '-linux-gnu')
         run: |
           versions=$(LC_ALL=C readelf --wide --version-info "$RDH_NATIVE_ARTIFACT_DIR/rdh-agent" |
             awk '{for (i=1; i<NF; i++) if ($i=="Name:" && $(i+1) ~ /^GLIBC_/) print substr($(i+1), 7)}' |
@@ -253,7 +223,7 @@ jobs:
       - name: Run browser sessions against the runner's Chrome
         # The ordinary run ignores these tests because they need a Chromium that
         # can start with its sandbox. The Linux image provides Google Chrome.
-        if: ${{ !cancelled() && steps.native_checks.outcome == 'success' && matrix.target == 'x86_64-unknown-linux-gnu' }}
+        if: ${{ !cancelled() && needs.plan.outputs.browser == 'true' && steps.native_checks.outcome == 'success' && matrix.target == 'x86_64-unknown-linux-gnu' }}
         env:
           RDH_TARGET: ${{ matrix.target }}
           RDH_BROWSER_EXECUTABLE: /opt/google/chrome/chrome
@@ -261,7 +231,7 @@ jobs:
           "$RDH_BROWSER_EXECUTABLE" --version
           cargo +1.93.0 test --profile ci --locked -p rdh-agent --all-features --target "$RDH_TARGET" --test browser_session -- --ignored --test-threads=1
       - name: Exercise npm launcher with the native executable
-        if: ${{ !endsWith(matrix.target, '-linux-musl') }}
+        if: steps.native_artifacts.outcome == 'success' && !endsWith(matrix.target, '-linux-musl')
         env:
           RDH_TARGET: ${{ matrix.target }}
         run: |
@@ -275,7 +245,7 @@ jobs:
         env:
           RDH_TARGET: ${{ matrix.target }}
         run: |
-          for attempt in {1..10}; do
+          for ((attempt=1; attempt<=${{ needs.plan.outputs.full == 'true' && 10 || 1 }}; attempt++)); do
             printf 'Windows binding lifecycle attempt %s/10\n' "$attempt"
             cargo +1.93.0 test --profile ci --locked -p rdh-agent --all-features --target "$RDH_TARGET" --test windows_pairing native_windows_cli_pairs_and_reuses_private_identity_without_node -- --exact --nocapture
           done
@@ -312,6 +282,7 @@ jobs:
         run: |
           cargo +1.93.0 test --profile ci --locked -p rdh-agent --lib --all-features --target "$RDH_TARGET" native_windows_ -- --ignored --test-threads=1
       - name: Build and inspect the development executable
+        if: needs.plan.outputs.full == 'true'
         env:
           RDH_TARGET: ${{ matrix.target }}
         run: |
@@ -326,7 +297,7 @@ jobs:
         run: |
           cargo +1.93.0 test --profile ci --locked -p rdh-agent --all-features --target "$RDH_TARGET" --test native_bootstrap native_windows_bootstrap_ -- --ignored --test-threads=1
       - name: Retain native development artifacts
-        if: ${{ !cancelled() && steps.native_artifacts.outcome == 'success' && (inputs.release_candidate || github.event_name != 'push' || failure()) }}
+        if: ${{ !cancelled() && steps.native_artifacts.outcome == 'success' && (needs.plan.outputs.full == 'true' || failure()) }}
         uses: actions/upload-artifact@v7
         with:
           name: native-development-${{ matrix.target }}
@@ -337,7 +308,7 @@ jobs:
   semantic-browser:
     name: Native semantic browser (Linux x86_64)
     needs: plan
-    if: needs.plan.outputs.native_required == 'true'
+    if: needs.plan.outputs.browser == 'true'
     # This profile requires unprivileged user/network/PID/mount namespaces.
     # The 24.04 image denies custom helpers through its default host policy.
     # Use a compatible image and verify the prerequisite without changing it.
@@ -354,7 +325,7 @@ jobs:
       - name: Restore Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: semantic-ubuntu-22.04-x86_64
+          shared-key: native-ubuntu-22.04-x86_64-unknown-linux-gnu
           cache-bin: false
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -373,8 +344,8 @@ jobs:
           retention-days: 7
 
   assemble-candidate:
-    if: github.event_name == 'pull_request'
-    needs: [native-target, semantic-browser]
+    if: needs.plan.outputs.full == 'true'
+    needs: [plan, static, native-target, semantic-browser]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -396,5 +367,6 @@ jobs:
         with:
           name: release-candidate-${{ github.sha }}
           path: ${{ runner.temp }}/rdh-assembled/
+          overwrite: true
           if-no-files-found: error
           retention-days: 7
