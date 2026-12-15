@@ -96,7 +96,7 @@ checks do not turn replacement into an in-place edit or preserve hard-link relat
 | Process jobs and captured output | Memory in the running Agent. Output is bounded; Agent restart does not recover jobs or captured output. |
 | Search tasks | Memory with concurrency, traversal, result-size, and expiration limits. Cancellation retains the concurrency slot until worker cleanup completes. |
 | Local audit | Redacted JSONL files on disk, retaining at most 1,000 records per device across restarts, subject to byte and rotation limits. |
-| Executable | `rdh-agent update` replaces the stopped standalone executable. [Online updates](maintenance.md#online-updates) select a worker image under the installed launcher. |
+| Executable | `rdh-agent update` replaces the stopped standalone executable. [Online updates](maintenance.md#online-updates) publish the verified executable after the new worker takes ownership on Core. During a Core outage the Linux CLI can explicitly request local verification and reconnect after publication. |
 
 An ordinary network disconnect retains managed processes and bounded output for up to five minutes. Successful reconnection cancels the offline cleanup timer. Authorization rejection, prolonged disconnection, or explicit shutdown stops managed work. Shutdown stops accepting requests and closes processes, searches, audit handles, and profile ownership; an unresolved cleanup can leave an operation's outcome unknown.
 
@@ -121,4 +121,6 @@ wire contract and policy; OS modules own filesystem handles, process cleanup,
 startup registration and private storage. Platform support is enabled by default
 in a normal build. The `experimental-*` Cargo features select platform backends in reduced builds.
 
-The standalone `rdh-agent update` command requires the Agent to be stopped and holds the binding lock while replacing the executable. The installer writes the single binary to a stable command path. Binding credentials, policy, roots and startup registration are independent of the executable replacement.
+Linux uses directory notifications for update requests and worker commands. Each reader arms its own watch before reading the files and periodically checks for missed events. If the watch is unavailable, the reader falls back to polling. A pending drain retries every 200 ms.
+
+The CLI and device page use a shared installation lock. A stopped update also acquires the launcher and binding locks. The installer writes the single binary to a stable command path. Binding credentials, policy, roots and startup registration are independent of the executable replacement.

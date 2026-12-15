@@ -24,7 +24,7 @@ pub(super) fn instance_process(config: &Path) -> Result<Option<(u32, String)>> {
         .transpose()
 }
 
-pub(super) fn active(config: &Path) -> Result<Option<(u32, Value)>> {
+pub(crate) fn active(config: &Path) -> Result<Option<(u32, Value)>> {
     let Some(raw) = read_optional(&sidecar(config, ".instance.json"))? else {
         return Ok(None);
     };
@@ -54,7 +54,7 @@ pub(crate) struct Running {
 }
 
 #[cfg(target_os = "linux")]
-fn watch_directory(
+pub(crate) fn watch_directory(
     config: &Path,
 ) -> std::io::Result<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
     use std::ffi::CString;
@@ -78,6 +78,8 @@ fn watch_directory(
         | libc::IN_CLOSE_WRITE
         | libc::IN_MOVED_TO
         | libc::IN_ATTRIB
+        | libc::IN_DELETE
+        | libc::IN_MOVED_FROM
         | libc::IN_DELETE_SELF
         | libc::IN_MOVE_SELF;
     // SAFETY: the descriptor and NUL-terminated path remain live throughout the call.

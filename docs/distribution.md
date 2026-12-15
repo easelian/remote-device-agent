@@ -99,7 +99,7 @@ boundary.
 
 ## Executable updates
 
-The device page can request an [online worker update](maintenance.md#online-updates) for supported standalone and npm installations. The following steps apply to local standalone replacement.
+The device page and CLI can request an [online update](maintenance.md#online-updates) for a standalone Agent connected to Core. npm installations use npm. The following steps apply to local standalone replacement.
 
 `rdh-agent update` first checks GitHub for a newer published release, including
 prereleases. It uses a five-second connection timeout and falls back to the

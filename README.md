@@ -125,21 +125,21 @@ for a later pairing.
 
 ### Update
 
-For a supported standalone or npm Agent connected through Core, the device owner can start an online update from the device page. The launcher checks the new worker's Core connection before stopping the old worker. See [online updates](docs/maintenance.md#online-updates).
+For a standalone Agent connected to Core, use the device page or the command below. Both update the running worker and the installed executable. The launcher process keeps its original version until restart. Run `rdh-agent doctor` to compare all three versions.
 
-An online update keeps the installed launcher. If running `rdh-agent` only says the Agent is already running when a startup decision is pending, stop the Agent and update the launcher once to rc.18 or later using the installation method below. Restart it and check the prompt. Keep the existing binding.
+On Linux, a previously paired native `rdh-agent` normally starts in one process. After an update the original process supervises the new worker until restart. If Core disconnects after a successful connection, you can still run `rdh-agent update` while the release source is reachable. Local installation does not confirm reconnection.
 
-The new local command uses the device page’s online update flow for an active Core-managed Agent and waits for the result. This preserves the launcher and npm package, so `--version` can differ from the running version on the device page. To replace the standalone launcher, or when connected directly to a Gateway, finish managed work and stop the Agent before running the same command.
+If you have an older launcher, stop the Agent and update it locally once to enable this behavior. Direct Gateway connections also require a stopped Agent. Keep the existing binding. See [online updates](docs/maintenance.md#online-updates).
 
 ```sh
 rdh-agent update
 ```
 
-The local updater reports the source, progress, average speed and elapsed time. It connects directly by default. With an HTTPS proxy configured, use `RDH_USE_ENV_PROXY=1 rdh-agent update` for this invocation. Online updates use the running launcher’s network settings.
+The CLI reports the download source, progress, average speed and elapsed time. Run the command again to follow an ongoing online update. A CLI timeout leaves the background update running. It connects directly by default. With an HTTPS proxy configured, use `RDH_USE_ENV_PROXY=1 rdh-agent update` for this invocation. Online updates use the running launcher’s network settings.
 
 The updater selects the newest published GitHub release, including prereleases,
 and verifies the candidate before replacing the executable. Binding and startup
-settings are preserved. Run `rdh-agent` after a successful update to reconnect.
+settings are preserved. If the Agent was stopped, run `rdh-agent` to reconnect.
 For an npm installation, check `rdh-agent --version` and
 `npm view @easelian/remote-device-agent dist-tags` before stopping the Agent.
 Choose a newer version on your channel. Use `npm install -g @easelian/remote-device-agent`

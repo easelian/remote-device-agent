@@ -618,7 +618,7 @@ impl Runtime {
         if self.startup.is_some() {
             operations.extend_from_slice(STARTUP_OPERATIONS);
         }
-        if crate::online_update::managed() {
+        if crate::online_update::supports_install() {
             operations.extend_from_slice(&["get_agent_update", "update_agent"]);
         }
         let effective = self.policy.effective_operations(&operations, &self.config);
@@ -668,7 +668,7 @@ impl Runtime {
             "shell":self.config.shell, "file_limit_bytes":1024 * 1024,
             "process_output_limit_chars":256 * 1024,
             "shell_authority":"Agent OS user; file roots do not sandbox shell commands",
-            "capabilities":{"handoff":1,"agent_update":if crate::online_update::managed(){json!({"protocol":1,"version":env!("CARGO_PKG_VERSION")})}else{Value::Null},"operation_receipts":{"version":1,"instance_id":self.receipts.instance_id,
+            "capabilities":{"handoff":1,"agent_update":if crate::online_update::supports_install(){json!({"protocol":1,"version":env!("CARGO_PKG_VERSION")})}else{Value::Null},"operation_receipts":{"version":1,"instance_id":self.receipts.instance_id,
                 "max_records":self.receipts.max_records,"ttl_seconds":self.receipts.ttl.as_secs(),"response_ack":1},
                 "request_budget":1,"chunk_encoding":1,"browser":browser,"process_tree_termination":Processes::TREE_TERMINATION,
                 "operations":operations},
@@ -819,7 +819,7 @@ impl Runtime {
                         )
                         .map_err(|error| Failure::new(error.code, error.code, error.state))
                 }),
-            "get_agent_update" | "update_agent" if crate::online_update::managed() => {
+            "get_agent_update" | "update_agent" if crate::online_update::supports_install() => {
                 if !request.params.as_object().is_some_and(|p| p.is_empty()) {
                     Err(Failure::new(
                         "invalid_request",
@@ -829,8 +829,15 @@ impl Runtime {
                 } else {
                     crate::online_update::update_status(
                         (request.operation == "update_agent").then_some(request.id.as_str()),
+                        request.deadline,
                     )
-                    .map_err(|e| Failure::new("update_unavailable", e.to_string(), "not_sent"))
+                    .map_err(|_| {
+                        Failure::new(
+                            "update_unavailable",
+                            "Agent update unavailable. Check Agent log.",
+                            "not_sent",
+                        )
+                    })
                 }
             }
             "device_info" => Ok(self.info()),

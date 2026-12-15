@@ -87,19 +87,19 @@ Agent 会自动选择节点并在网络中断后重连。短暂中断默认静�
 
 ### 更新
 
-支持在线升级且通过 Core 连接的独立版和 npm 版 Agent，可由所有者在设备页发起升级。启动器确认新版进程接管 Core 连接后才停止原进程。详见[在线升级](docs/native-lifecycle-zhCN.md#在线升级)。
+独立版连接 Core 后，可以从设备页或用下方命令升级。两种方式都会更新运行中的工作进程和本机安装文件。当前启动器进程仍运行原版本，下次启动时使用新版。运行 `rdh-agent doctor` 可核对这三个版本。
 
-在线升级会保留本机启动器。如果有待确认的启动设置，但运行 `rdh-agent` 只显示已在运行，请停止 Agent，按下方对应安装方式将启动器一次性升级到 rc.18 或更高版本，再运行 `rdh-agent` 查看提示。无需解绑。
+Linux 上已绑定 Core 的独立版 `rdh-agent` 通常以单进程启动。升级后，原进程负责管理新版工作进程，下次启动时恢复为单进程。如果本次运行已成功连接 Core，随后断线，只要能访问发布源，仍可尝试本机升级。提示本机安装成功时，设备可能尚未重连。
 
-使用支持在线升级的新版命令时，已连接 Core 的受管 Agent 会通过本机启动器执行与网页相同的升级流程。命令显示进度并等待结果。在线升级保留启动器和 npm 包，`--version` 显示的启动器版本可能与设备页的运行版本不同。需要更新独立版启动器或使用直连 Gateway 时，先结束受管工作并停止 Agent，再执行同一命令。
+如果旧启动器只支持升级工作进程，先停止 Agent，在本机更新一次启动器，再重新启动。直连 Gateway 的设备也需要停机更新。无需解绑。详见[在线升级](docs/native-lifecycle-zhCN.md#在线升级)。
 
 ```sh
 rdh-agent update
 ```
 
-本地更新会显示下载来源、进度、平均速度和耗时。默认直连，已配置 HTTPS 代理时可用 `RDH_USE_ENV_PROXY=1 rdh-agent update` 仅为本次本地更新启用代理。在线升级使用已运行的启动器的网络设置。
+升级命令显示下载来源、进度、平均速度和耗时。在线升级期间再次执行命令可跟踪同一次升级。等待超时不会取消后台任务。默认直连，已配置 HTTPS 代理时可用 `RDH_USE_ENV_PROXY=1 rdh-agent update` 仅为本次本地更新启用代理。在线升级使用已运行的启动器的网络设置。
 
-更新器选择 GitHub 上最新发布的 Release，包括预发布版，验证候选程序后替换可执行文件。绑定和启动设置保持不变。更新成功后运行 `rdh-agent` 重新连接。通过 npm 安装时，先用 `rdh-agent --version` 和 `npm view @easelian/remote-device-agent dist-tags` 比较当前版本和发布版本。确认所选渠道有更新后，停止 Agent。默认渠道（`latest`）执行 `npm install -g @easelian/remote-device-agent`，预发布渠道（`next`）执行 `npm install -g @easelian/remote-device-agent@next`。升级后重新启动 `rdh-agent`。可以用 `rdh-agent doctor` 核对当前命令、自启动路径，并查看 `PATH` 和已知安装目录里的其他入口。失败处理见[维护说明](docs/maintenance.md#update-the-agent)。
+更新器选择 GitHub 上最新发布的 Release，包括预发布版，验证候选程序后替换可执行文件。绑定和启动设置保持不变。停机更新完成后，运行 `rdh-agent` 重新连接。通过 npm 安装时，先用 `rdh-agent --version` 和 `npm view @easelian/remote-device-agent dist-tags` 比较当前版本和发布版本。确认所选渠道有更新后，停止 Agent。默认渠道（`latest`）执行 `npm install -g @easelian/remote-device-agent`，预发布渠道（`next`）执行 `npm install -g @easelian/remote-device-agent@next`。升级后重新启动 `rdh-agent`。可以用 `rdh-agent doctor` 核对当前命令、自启动路径，并查看 `PATH` 和已知安装目录里的其他入口。失败处理见[维护说明](docs/maintenance.md#update-the-agent)。
 
 ## 接入 AI 客户端
 

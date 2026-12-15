@@ -31,8 +31,12 @@ fn npm_package_file(path: &Path) -> bool {
         && package.join("package.json").is_file()
 }
 
+pub(crate) fn npm_managed_at(target: &Path) -> bool {
+    npm_entry().is_some() || npm_package_file(target)
+}
+
 pub(crate) fn npm_managed() -> Result<bool> {
-    Ok(npm_entry().is_some() || npm_package_file(&std::env::current_exe()?.canonicalize()?))
+    Ok(npm_managed_at(&std::env::current_exe()?.canonicalize()?))
 }
 
 fn invocation(executable: &Path) -> Option<PathBuf> {
@@ -202,6 +206,8 @@ pub fn diagnose() -> Result<()> {
     print_other_installations(&entry, &executable)?;
 
     let config = crate::binding::prepare_options(false)?.config;
+    println!("Installed version: {}", env!("CARGO_PKG_VERSION"));
+    crate::online_update::diagnose(&config);
     match crate::startup::diagnostic_binding(&config) {
         Ok(Some(binding)) => {
             println!("Startup registration: {}", binding.name);
