@@ -24,7 +24,7 @@ const digest = (data) => crypto.createHash('sha256').update(data).digest('hex');
 function fixture(temp) {
   const inputs = path.join(temp, 'inputs');
   for (const [target, platform] of Object.entries(targets)) {
-    const base = `rdh-agent-${version}-${platform}`;
+    const base = `rdh-${version}-${platform}`;
     const dir = path.join(inputs, `native-development-${target}`);
     const tree = path.join(dir, 'verified', base);
     const binary = platform.startsWith('win32') ? 'rdh-agent.exe' : 'rdh-agent';
@@ -95,10 +95,21 @@ test('assembles eight checked inputs and rejects tampering or missing targets', 
     ]);
     const current = process.platform === 'linux' && `linux-${process.arch}-${process.report.getReport().header.glibcVersionRuntime ? 'gnu' : 'musl'}`;
     await smokeInstall(out, version, Object.values(targets), current);
-    const channel = JSON.parse(fs.readFileSync(path.join(out, `rdh-agent-${version}.canary.json`)));
+    const channel = JSON.parse(fs.readFileSync(path.join(out, `rdh-${version}.canary.json`)));
     assert.equal(Object.keys(channel.platforms).length, 8);
+    for (const platform of Object.values(targets)) {
+      const executable = platform.startsWith('win32-') ? 'rdh.exe' : 'rdh';
+      const asset = `rdh-${version}-${platform}${executable.endsWith('.exe') ? '.exe' : ''}`;
+      const bytes = fs.readFileSync(path.join(out, asset));
+      assert.ok(records.includes(`${digest(bytes)}  ${asset}`));
+      assert.ok(channel.platforms[platform].url.endsWith('/' + asset));
+      const pkg = path.join(out, `easelian-remote-device-agent-${version}-${platform}.tgz`);
+      const native = spawnSync('tar', ['-xOf', pkg, 'package/' + executable]);
+      assert.equal(native.status, 0);
+      assert.deepEqual(native.stdout, bytes);
+    }
     assert.equal(channel.platforms['linux-x64-gnu'].format, 'native-binary');
-    const tree = path.join(inputs, 'native-development-x86_64-unknown-linux-gnu', 'verified', `rdh-agent-${version}-linux-x64-gnu`);
+    const tree = path.join(inputs, 'native-development-x86_64-unknown-linux-gnu', 'verified', `rdh-${version}-linux-x64-gnu`);
     fs.writeFileSync(path.join(tree, 'rdh-agent'), 'tampered');
     const bad = run(inputs, path.join(temp, 'bad'), temp);
     assert.notEqual(bad.status, 0);

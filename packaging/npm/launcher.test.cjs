@@ -48,7 +48,7 @@ test('selects each supported platform and preserves arguments', () => {
     ['win32', 'x64', false, 'win32-x64'], ['win32', 'arm64', false, 'win32-arm64'],
   ]) {
     const { launched } = launch(os, cpu, glibc);
-    assert.equal(launched.file, path.join('/node_modules/@easelian', `remote-device-agent-${suffix}`, os === 'win32' ? 'rdh-agent.exe' : 'rdh-agent'));
+    assert.equal(launched.file, path.join('/node_modules/@easelian', `remote-device-agent-${suffix}`, os === 'win32' ? 'rdh.exe' : 'rdh'));
     assert.deepEqual(Array.from(launched.args), ['--version', 'a b']);
     assert.equal(launched.options.stdio, 'inherit');
   }

@@ -744,7 +744,7 @@ fn windows_bootstrap_update_replaces_only_executable_and_retains_backup() {
             .collect();
         assert_eq!(backups.len(), 1);
         assert_eq!(fs::read(&backups[0]).unwrap(), old);
-        assert_eq!(fs::read_dir(&prefix).unwrap().count(), 3);
+        assert_eq!(fs::read_dir(&prefix).unwrap().count(), 4);
     }
 }
 
