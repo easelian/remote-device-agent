@@ -12,6 +12,37 @@ use crate::config::{DeviceConfig, same_hub, sha256_hex};
 use crate::error::{Error, Result};
 use crate::{network::Network, random, system};
 
+// Report a failed poll immediately, then at most once per 30 seconds during an outage.
+#[derive(Default)]
+struct PollWarnings {
+    last: Option<Instant>,
+}
+
+impl PollWarnings {
+    fn due(&mut self, now: Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(30))
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+
+    fn failed(&mut self, reason: impl std::fmt::Display) {
+        if self.due(Instant::now()) {
+            eprintln!("Could not check pairing status ({reason}). Retrying automatically.");
+        }
+    }
+
+    fn recovered(&mut self) {
+        if self.last.take().is_some() {
+            eprintln!("Pairing status checks resumed.");
+        }
+    }
+}
+
 struct Pending {
     verification_url: String,
     user_code: String,
@@ -214,19 +245,27 @@ pub(crate) async fn pair(
             browser_opened = true;
         }
         let deadline = Instant::now() + request.expires;
+        let mut warnings = PollWarnings::default();
+        let poll_body = json!({"device_code":request.device_code});
         while Instant::now() < deadline {
             tokio::select! {
                 _ = tokio::time::sleep(request.interval) => {},
                 _ = interrupted(&mut shutdown) => return Err(Error::message("Operation canceled")),
             }
-            let poll_body = json!({"device_code":request.device_code});
             let response = tokio::select! {
-                result = network.post_json(server, "/api/pair/poll", &poll_body) => match result { Ok(value) => value, Err(_) => continue },
+                result = network.post_json(server, "/api/pair/poll", &poll_body) => match result {
+                    Ok(value) => value,
+                    Err(error) => {
+                        warnings.failed(error);
+                        continue;
+                    }
+                },
                 _ = interrupted(&mut shutdown) => return Err(Error::message("Operation canceled")),
             };
             match response.status().as_u16() {
                 200 => {
                     let body = Network::response_json(response).await?;
+                    warnings.recovered();
                     let mut config = body
                         .get("config")
                         .and_then(Value::as_object)
@@ -248,7 +287,10 @@ pub(crate) async fn pair(
                     }
                     return Ok(model);
                 }
-                202 | 429 => continue,
+                202 => warnings.recovered(),
+                status @ (408 | 429 | 500 | 502..=504) => {
+                    warnings.failed(format_args!("HTTP {status}"));
+                }
                 403 | 410 => break,
                 status => {
                     return Err(Error::message(format!(
@@ -268,6 +310,17 @@ pub(crate) async fn pair(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_warnings_are_limited_until_the_next_outage() {
+        let start = Instant::now();
+        let mut warnings = PollWarnings::default();
+        assert!(warnings.due(start));
+        assert!(!warnings.due(start + Duration::from_secs(29)));
+        assert!(warnings.due(start + Duration::from_secs(30)));
+        warnings.recovered();
+        assert!(warnings.due(start + Duration::from_secs(31)));
+    }
 
     fn response(uri: &str) -> Value {
         json!({"verification_uri_complete":uri,"user_code":"ABCD","device_code":"id", "interval":3, "expires_in":600})
