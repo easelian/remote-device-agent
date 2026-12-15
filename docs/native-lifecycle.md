@@ -44,12 +44,11 @@ for completing the lifecycle operation.
 
 Automatic startup is off by default. After pairing, the device owner can turn on **Start automatically at sign-in** in the device overview while the device is online. The Agent reconnects the next time the same OS user signs in. Turning it off keeps the current connection open. Shared members cannot change this setting. System services are managed locally.
 
-An older binding may require local approval. If prompted, run `rdh-agent` (`rdh` on older installations) on the device, approve and refresh the status. The updated Agent remembers approval for this binding until you unbind.
+An older binding may require local approval. If prompted, run `rdh-agent` on the device, approve and refresh the status. The updated Agent remembers approval for this binding until you unbind.
 
 ## Update the executable
 
-`binding::update` rejects an active Agent or pending unbind and holds instance
-locks while `self_update::run` operates. The updater selects a newer published
+`binding::update` rejects pending unbind. With an active Core connection it asks the live launcher to update the worker and follows the request ID. For a stopped native installation it holds instance locks while `self_update::run` operates. The updater selects a newer published
 GitHub release, including prereleases, and verifies the current platform's binary
 size, SHA-256 and reported version before replacement. The binding, shared roots
 and startup settings are not rewritten.

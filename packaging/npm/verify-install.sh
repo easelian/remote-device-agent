@@ -17,10 +17,6 @@ for tag in latest next; do
     --userconfig /dev/null --registry https://registry.npmjs.org/ \
     --prefer-online --no-audit --no-fund --ignore-scripts "$spec"
   command_path="$prefix/bin/rdh-agent"
-  # The other tag may still point to a release from before the rename.
-  if [[ $channel != both && $channel != "$tag" && ! -x $command_path ]]; then
-    command_path="$prefix/bin/rdh"
-  fi
   actual=$("$command_path" --version)
   echo "npm install -g $spec -> $actual"
   if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then

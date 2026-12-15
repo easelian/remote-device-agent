@@ -17,6 +17,8 @@ pub(crate) struct NativeStartup {
     timeout: Duration,
 }
 
+const USER_UNIT: &str = concat!(env!("RDH_COMMAND"), ".service");
+
 impl NativeStartup {
     pub(crate) fn new(config: PathBuf) -> Result<Self> {
         let executable = stable_executable()?;
@@ -66,9 +68,7 @@ impl NativeStartup {
             Ok((status, output)) if status.success() && !output.is_empty() => {
                 unit_executable(&output)
             }
-            _ if binding.mode == Mode::User
-                && matches!(binding.name.as_str(), "rdh-agent.service" | "rdh.service") =>
-            {
+            _ if binding.mode == Mode::User && binding.name == USER_UNIT => {
                 // A non-interactive shell may not have access to the user bus.
                 // Only recognize the unit the Agent writes for this profile.
                 let directory = self.config_base.join("systemd/user");
@@ -237,7 +237,7 @@ impl StartupBackend for NativeStartup {
             shell_quote(executable)
         );
         let mut wrapper_created = Created::write(&wrapper_path, script.as_bytes(), 0o700)?;
-        let unit_path = directory.join("rdh-agent.service");
+        let unit_path = directory.join(USER_UNIT);
         let unit = format!(
             "[Unit]\nDescription=Remote Device Agent\n[Service]\nExecStart=\"{}\"\nRestart=on-failure\nRestartSec=5\n[Install]\nWantedBy=default.target\n",
             unit_quote(wrapper)
@@ -250,7 +250,7 @@ impl StartupBackend for NativeStartup {
         unit_created.retain = true;
         Ok(Binding {
             mode: Mode::User,
-            name: "rdh-agent.service".into(),
+            name: USER_UNIT.into(),
         })
     }
     fn service_authority(&self) -> bool {
@@ -283,7 +283,7 @@ mod tests {
         };
         let binding = Binding {
             mode: Mode::User,
-            name: "rdh-agent.service".into(),
+            name: USER_UNIT.into(),
         };
         backend.set(&binding, true).unwrap();
         let calls = fs::read_to_string(root.join("systemctl.calls")).unwrap();
@@ -396,7 +396,7 @@ esac
             backend.create_user().unwrap(),
             Binding {
                 mode: Mode::User,
-                name: "rdh-agent.service".into()
+                name: USER_UNIT.into()
             }
         );
         let wrapper = PathBuf::from(format!("{}.startup-run", config.display()));

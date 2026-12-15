@@ -24,19 +24,25 @@ pub(super) fn instance_process(config: &Path) -> Result<Option<(u32, String)>> {
         .transpose()
 }
 
-pub(super) fn report_existing(config: &Path) -> Result<bool> {
+pub(super) fn active(config: &Path) -> Result<Option<(u32, Value)>> {
     let Some(raw) = read_optional(&sidecar(config, ".instance.json"))? else {
-        return Ok(false);
+        return Ok(None);
     };
     let value: Instance = serde_json::from_slice(&raw)?;
-    if !crate::process_identity::running(value.pid, &value.started)? {
+    Ok(crate::process_identity::running(value.pid, &value.started)?
+        .then_some((value.pid, value.status)))
+}
+
+pub(super) fn report_existing(config: &Path) -> Result<bool> {
+    let Some((pid, status)) = active(config)? else {
         return Ok(false);
+    };
+    let version = status["version"].as_str().unwrap_or("unknown");
+    let state = status["state"].as_str().unwrap_or("unknown");
+    println!("Agent is already running (PID {pid}, version {version}, {state}).");
+    if crate::cli::verbose() {
+        println!("{}", serde_json::to_string_pretty(&status)?);
     }
-    println!(
-        "Agent is already running (PID {}).\n{}",
-        value.pid,
-        serde_json::to_string_pretty(&value.status)?
-    );
     Ok(true)
 }
 

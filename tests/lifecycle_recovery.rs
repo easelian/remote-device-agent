@@ -181,7 +181,9 @@ async fn crashed_binding_recovers_without_repair_and_unbind_keeps_its_intent() {
         .unwrap()
         .unwrap();
     assert!(duplicate.status.success());
-    assert!(String::from_utf8_lossy(&duplicate.stdout).contains("already running"));
+    let summary = String::from_utf8_lossy(&duplicate.stdout);
+    assert!(summary.contains("already running"));
+    assert!(!summary.contains("instance_id"));
     assert_eq!(
         std::fs::read(sidecar(&config, ".rdh-lock").join("owner.json")).unwrap(),
         before

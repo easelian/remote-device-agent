@@ -8,6 +8,9 @@ const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 
 const { name, targets, platformVersion, tarballName } = require('./npm/packages.cjs');
+const cargo = fs.readFileSync(path.join(__dirname, '..', 'Cargo.toml'), 'utf8');
+const command = cargo.match(/\[\[bin\]\]\s*name = "([a-z][a-z0-9-]*)"/)?.[1];
+if (!command) fail('Missing Cargo binary name');
 const [inputs, output, version, commit, repository] = process.argv.slice(2);
 function fail(message) { throw new Error(message); }
 if (process.argv.length !== 7 || !/^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(version || '') ||
@@ -63,10 +66,10 @@ function pack(directory, manifest) {
 const optionalDependencies = {};
 try {
   for (const [target, platform] of Object.entries(targets)) {
-    const base = `rdh-${version}-${platform}`;
+    const base = `${command}-${version}-${platform}`;
     const dir = path.join(inputs, `native-development-${target}`);
     const tree = path.join(dir, 'verified', base);
-    const binaryName = platform.startsWith('win32-') ? 'rdh-agent.exe' : 'rdh-agent';
+    const binaryName = platform.startsWith('win32-') ? `${command}.exe` : command;
     const rawName = base + (binaryName.endsWith('.exe') ? '.exe' : '');
     const archiveName = base + (binaryName.endsWith('.exe') ? '.zip' : '.tar.gz');
     const raw = path.join(dir, rawName);
@@ -90,10 +93,8 @@ try {
     }
     const dest = path.join(staging, platform);
     fs.mkdirSync(dest);
-    // Existing OS startup registrations point directly into the platform package.
-    const npmBinary = platform.startsWith('win32-') ? 'rdh.exe' : 'rdh';
-    fs.copyFileSync(raw, path.join(dest, npmBinary));
-    if (npmBinary === 'rdh') fs.chmodSync(path.join(dest, npmBinary), 0o755);
+    fs.copyFileSync(raw, path.join(dest, binaryName));
+    if (!binaryName.endsWith('.exe')) fs.chmodSync(path.join(dest, binaryName), 0o755);
     fs.cpSync(path.join(tree, 'licenses'), path.join(dest, 'licenses'), { recursive: true, errorOnExist: true });
     fs.copyFileSync(path.join(tree, 'PROJECT_LICENSE'), path.join(dest, 'LICENSE'));
     equal(sha(path.join(tree, 'PROJECT_LICENSE')), sha(path.resolve(__dirname, '..', 'LICENSE')), `${platform}: project license differs`);
@@ -102,24 +103,24 @@ try {
     pack(dest, {
       version: nativeVersion, os: [os], cpu: [cpu],
       ...(linuxAbi && { libc: [linuxAbi === 'gnu' ? 'glibc' : linuxAbi] }),
-      files: [npmBinary, 'licenses', 'LICENSE'],
+      files: [binaryName, 'licenses', 'LICENSE'],
     });
     optionalDependencies[`${name}-${platform}`] = `npm:${name}@${nativeVersion}`;
     channels[platform] = { format: 'native-binary', url: `https://github.com/${repository}/releases/download/v${version}/${rawName}`, sha256: rawHash, bytes: fs.statSync(raw).size };
   }
   const root = path.resolve(__dirname, '..');
   fs.copyFileSync(path.join(root, 'LICENSE'), path.join(staging, 'LICENSE'));
-  fs.copyFileSync(path.join(__dirname, 'npm', 'rdh.cjs'), path.join(staging, 'rdh.cjs'));
+  fs.copyFileSync(path.join(__dirname, 'npm', 'launcher.cjs'), path.join(staging, 'launcher.cjs'));
   pack(staging, {
     version, engines: { node: '>=22.14.0' },
-    bin: { 'rdh-agent': 'rdh.cjs', rdh: 'rdh.cjs', 'remote-device-agent': 'rdh.cjs', 'remote-device-hub': 'rdh.cjs' },
-    files: ['rdh.cjs', 'LICENSE'], optionalDependencies,
+    bin: { [command]: 'launcher.cjs' },
+    files: ['launcher.cjs', 'LICENSE'], optionalDependencies,
   });
   for (const name of ['install.sh', 'install.ps1']) {
     fs.copyFileSync(path.join(__dirname, name), path.join(output, name), fs.constants.COPYFILE_EXCL);
     assets.push(name);
   }
-  const indexName = `rdh-${version}.canary.json`;
+  const indexName = `${command}-${version}.canary.json`;
   fs.writeFileSync(path.join(output, indexName), `${JSON.stringify({schema: 2, channel: 'canary', version, rollout: {percent: 100}, platforms: channels}, null, 2)}\n`);
   assets.push(indexName);
   const sorted = assets.sort();

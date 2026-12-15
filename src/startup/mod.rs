@@ -66,7 +66,7 @@ pub(crate) fn disable_for_unbind(config: &Path) -> Result<()> {
     let backend = Arc::new(native::NativeStartup::new(path.clone())?);
     let startup = Startup::with_backend(path, backend.clone(), Arc::new(grant::managed_grant));
     startup.set(Mode::None, true, Instant::now() + Duration::from_secs(30), &AtomicBool::new(false))
-        .map_err(|error| Error::message(format!("{} ({}); disable this registration with the required OS permissions and retry rdh-agent unbind", error.message, error.code)))?;
+        .map_err(|error| Error::message(format!(concat!("{} ({}); disable this registration with the required OS permissions and retry ", env!("RDH_COMMAND"), " unbind"), error.message, error.code)))?;
     #[cfg(target_os = "linux")]
     if let Some(binding) = startup
         .read()
@@ -554,7 +554,7 @@ impl Startup {
             self.write(&state)?;
             let pending = state.pending.unwrap();
             Ok(json!({"status":"pending_local_approval", "request_id":pending.request_id,
-                "mode":pending.mode,"expires_at":pending.expires_at,"current_connection":"unchanged","local_action":"Run rdh-agent in a local interactive terminal to review this request"}))
+                "mode":pending.mode,"expires_at":pending.expires_at,"current_connection":"unchanged","local_action":concat!("Run ", env!("RDH_COMMAND"), " in a local interactive terminal to review this request")}))
         })
     }
     pub fn approve(
@@ -679,7 +679,7 @@ mod tests {
             self.calls.lock().unwrap().push("create".into());
             Ok(Binding {
                 mode: Mode::User,
-                name: "rdh-agent.service".into(),
+                name: concat!(env!("RDH_COMMAND"), ".service").into(),
             })
         }
         fn service_authority(&self) -> bool {

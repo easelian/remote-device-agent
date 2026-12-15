@@ -16,7 +16,15 @@ startup settings.
 | `win32-x64` | `x86_64-pc-windows-msvc` | `.zip` |
 | `win32-arm64` | `aarch64-pc-windows-msvc` | `.zip` |
 
-Raw assets are named `rdh-VERSION-PLATFORM`, followed by `.exe` on Windows. The
+To rename the executable, run `python3 packaging/rename-command.py NEW_NAME`
+with Python 3.11 or later. The command reads the current name from Cargo's
+`[[bin]]` target and updates the standalone installers, CLI, release assets,
+npm, CI, tests and documentation together. Pass `--server ../remote-device-server`
+to update the website copy in the same run. The Cargo package, npm package and
+transport headers keep their identities. The mirror reads the command from the
+release channel index filename.
+
+Raw assets are named `rdh-agent-VERSION-PLATFORM`, followed by `.exe` on Windows. The
 release includes `SHA256SUMS`. A matching OS, CPU and libc are required; the
 existence of a cross-compiled artifact does not establish native runtime support.
 
@@ -70,7 +78,7 @@ For Linux x64 musl:
 
 ```sh
 RDH_INSTALL_DIR=/absolute/new-bin sh packaging/install.sh \
-  --offline /absolute/artifacts/rdh-VERSION-linux-x64-musl --no-start
+  --offline /absolute/artifacts/rdh-agent-VERSION-linux-x64-musl --no-start
 ```
 
 For a GNU Linux binary, add `--libc gnu`. On macOS use the matching `darwin`
@@ -78,7 +86,7 @@ filename. For Windows x64:
 
 ```powershell
 $env:RDH_INSTALL_DIR = 'C:\Path\NewInstall'
-.\packaging\install.ps1 -Offline 'C:\Artifacts\rdh-VERSION-win32-x64.exe' -NoStart
+.\packaging\install.ps1 -Offline 'C:\Artifacts\rdh-agent-VERSION-win32-x64.exe' -NoStart
 ```
 
 For an HTTPS mirror, use `--version VERSION --base HTTPS_URL` or
@@ -117,7 +125,7 @@ Use `npm install -g @easelian/remote-device-agent@next` for prereleases. The mai
 package contains a Node launcher. npm installs the optional native build for
 the current operating system and CPU, with separate glibc and musl builds on
 Linux. The Linux GNU builds for x64 and ARM64 target glibc 2.35 or later.
-The public command is `rdh-agent`. The npm launcher also accepts `rdh` and keeps the internal platform executable at `rdh` or `rdh.exe` so existing startup registrations still resolve. Release download names keep the `rdh-` prefix for older updaters.
+The only public command is `rdh-agent`. Platform packages contain `rdh-agent` or `rdh-agent.exe`. Older updaters that request `rdh-VERSION-PLATFORM` cannot install these releases. Reinstall with the new installer and update any startup registrations.
 
 The npm package requires Node 22.14 or later. The native binaries and
 bootstrap installers run independently of Node and npm. Run `rdh-agent` in an
@@ -167,5 +175,5 @@ and configuration files remain in place. See [maintenance](maintenance.md#recove
 for the online recovery command. Offline recovery uses the same checks:
 
 ```powershell
-.\packaging\install.ps1 -Offline 'C:\Artifacts\rdh-VERSION-win32-x64.exe' -Update -NoStart
+.\packaging\install.ps1 -Offline 'C:\Artifacts\rdh-agent-VERSION-win32-x64.exe' -Update -NoStart
 ```

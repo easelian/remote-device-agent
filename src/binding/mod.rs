@@ -111,7 +111,8 @@ pub fn prepare_options(choose_directory: bool) -> Result<Options> {
             Ok(()) => options.roots = roots,
             Err(error) if pending.is_some() => {
                 return Err(Error::message(format!(
-                    "{error} Run rdh-agent unbind to cancel the pending binding before choosing different roots."
+                    "{error} Run {command} unbind to cancel the pending binding before choosing different roots.",
+                    command = crate::COMMAND
                 )));
             }
             Err(error) => eprintln!("The previously selected directory cannot be reused: {error}"),
@@ -133,9 +134,11 @@ pub fn prepare_options(choose_directory: bool) -> Result<Options> {
 
 fn prompt_roots(config: &Path) -> Result<BTreeMap<String, String>> {
     if !std::io::stdin().is_terminal() {
-        return Err(Error::message(
-            "Run rdh-agent once in an interactive terminal to choose the directory to share",
-        ));
+        return Err(Error::message(concat!(
+            "Run ",
+            env!("RDH_COMMAND"),
+            " once in an interactive terminal to choose the directory to share"
+        )));
     }
     println!(
         "Choose the directory this device may expose. File tools stay within this directory; shell access, if approved, uses your OS account permissions."
@@ -156,9 +159,11 @@ fn prompt_roots(config: &Path) -> Result<BTreeMap<String, String>> {
         return if offer_default {
             Ok(default)
         } else {
-            Err(Error::message(
-                "No directory selected. Run rdh-agent again and enter an existing project directory separate from Agent private state.",
-            ))
+            Err(Error::message(concat!(
+                "No directory selected. Run ",
+                env!("RDH_COMMAND"),
+                " again and enter an existing project directory separate from Agent private state."
+            )))
         };
     }
     local_roots(&[format!("work={}", line.trim())])
@@ -214,21 +219,32 @@ pub(crate) async fn finish_pending(config: &Path, paths: &[PathBuf]) -> Result<(
 }
 
 pub async fn update() -> Result<()> {
-    if crate::installation::npm_managed()? {
+    let options = prepare_options(false)?;
+    let active = local::active(&options.config)?;
+    if active.is_none() && crate::installation::npm_managed()? {
         return Err(Error::message(
             "This Agent is managed by npm. Run npm install -g @easelian/remote-device-agent to upgrade.",
         ));
     }
-    let options = prepare_options(false)?;
-    if report_existing(&options.config)? {
-        return Err(Error::message(
-            "Stop the running Agent before updating; its binding and automatic startup settings will be preserved",
-        ));
-    }
     if pending_unbind(&options.config)? {
-        return Err(Error::message(
-            "Finish the pending unbind with rdh-agent unbind before updating",
-        ));
+        return Err(Error::message(concat!(
+            "Finish the pending unbind with ",
+            env!("RDH_COMMAND"),
+            " unbind before updating"
+        )));
+    }
+    if let Some((_, status)) = active {
+        if status["state"] != "active" {
+            return Err(Error::message(
+                "Agent is not connected yet. Retry once it is active.",
+            ));
+        }
+        if !status["connection"].is_object() {
+            return Err(Error::message(
+                "This connection has no online update launcher. Stop the Agent before updating the installation.",
+            ));
+        }
+        return crate::online_update::request_local(&options.config).await;
     }
     let _locks = acquire(std::slice::from_ref(&options.config))?;
     crate::self_update::run().await

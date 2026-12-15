@@ -77,6 +77,9 @@ pub(crate) fn managed() -> bool {
 pub(crate) fn update_status(id: Option<&str>) -> Result<Value> {
     let dir =
         slot()?.ok_or_else(|| Error::message("Online updates require the managed launcher"))?;
+    slot_status(&dir, id)
+}
+fn slot_status(dir: &Path, id: Option<&str>) -> Result<Value> {
     let root = dir.parent().unwrap();
     let failure = read(&dir.join("failed"))?;
     let status = if let Some(last) = failure {
@@ -107,6 +110,124 @@ pub(crate) fn update_status(id: Option<&str>) -> Result<Value> {
         return Ok(json!({"state":"queued","id":read(&file)?.unwrap_or(json!(id))}));
     }
     Ok(status)
+}
+
+// Older launchers already publish a private directory per worker. Do not
+// guess from the newest entry: a crashed worker can leave its slot behind.
+fn active_slot(root: &Path) -> Result<PathBuf> {
+    storage::private_metadata(root, true)?;
+    let mut found = None;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !name
+            .to_str()
+            .is_some_and(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+            || !entry.file_type()?.is_dir()
+        {
+            continue;
+        }
+        let dir = entry.path();
+        storage::private_metadata(&dir, true)?;
+        if read(&dir.join("state"))?.as_ref().and_then(Value::as_str) != Some("active") {
+            continue;
+        }
+        let Some(parent) = read(&dir.join("parent"))? else {
+            continue;
+        };
+        let (Some(pid), Some(birth)) = (
+            parent["pid"].as_u64().and_then(|n| u32::try_from(n).ok()),
+            parent["birth"].as_str(),
+        ) else {
+            continue;
+        };
+        if !crate::process_identity::running(pid, birth)? {
+            continue;
+        }
+        if found.replace(dir).is_some() {
+            return Err(Error::message(
+                "Multiple active Agent workers. Retry after handover.",
+            ));
+        }
+    }
+    found.ok_or_else(|| {
+        Error::message(
+            "No active update launcher. Reconnect or stop the Agent to update the installation.",
+        )
+    })
+}
+
+pub(crate) async fn request_local(config: &Path) -> Result<()> {
+    let root = binding::sidecar(config, ".updates");
+    let dir = active_slot(&root)?;
+    let id = crate::random::hex_token::<16>()?;
+    let initial = slot_status(&dir, Some(&id))?;
+    // A web or second CLI request may already own the pending update.
+    let request = initial["id"]
+        .as_str()
+        .ok_or_else(|| Error::message("Missing Agent update ID"))?;
+    let mut last = String::new();
+    let mut missing_since = None;
+    let mut status = initial.clone();
+    let until = tokio::time::Instant::now() + Duration::from_secs(300);
+    loop {
+        let state = status["state"].as_str().unwrap_or("");
+        if state != last {
+            let version = status["version"].as_str().unwrap_or("unknown");
+            match state {
+                "queued" => println!("Requested online Agent update."),
+                "downloading" => {
+                    println!("Checking for a newer Agent and downloading if available...")
+                }
+                "checking" => println!("Verifying Agent {version} with Core..."),
+                "switching" => println!("Waiting for Agent {version} to take over..."),
+                "current" => {
+                    println!("Running Agent {version} is up to date.");
+                    return Ok(());
+                }
+                "updated" => {
+                    println!(
+                        "Running Agent updated to {version}. The installed launcher is unchanged."
+                    );
+                    return Ok(());
+                }
+                "failed" | "interrupted" => {
+                    return Err(Error::message(format!(
+                        "Online Agent update {state}. Check the running Agent log."
+                    )));
+                }
+                _ => return Err(Error::message("Unknown Agent update state")),
+            }
+            last = state.to_owned();
+        }
+        if tokio::time::Instant::now() >= until {
+            return Err(Error::message(
+                "Timed out waiting for the launcher. The update may still finish. Check the device page.",
+            ));
+        }
+        sleep(TICK).await;
+        // The old worker directory is removed on successful handover.
+        // Only the status with the accepted request ID can confirm completion.
+        let latest = slot_status(&dir, None)?;
+        if latest["id"] == request {
+            status = latest;
+            continue;
+        }
+        // Consuming the request and publishing "downloading" are two
+        // separate filesystem operations. Allow a brief gap between them.
+        if last == "queued" {
+            if dir.join("request").exists() {
+                continue;
+            }
+            let since = missing_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < Duration::from_secs(2) {
+                continue;
+            }
+        }
+        return Err(Error::message(
+            "The update status changed. Check the device page for the running version.",
+        ));
+    }
 }
 
 struct Worker {
@@ -352,7 +473,9 @@ fn selected(root: &Path) -> Result<(PathBuf, String)> {
         .as_str()
         .ok_or_else(|| Error::message("Invalid installed update"))?;
     let path = Path::new(name);
-    if path.file_name() != Some(path.as_os_str()) || !name.starts_with(&format!("rdh-{version}-")) {
+    if path.file_name() != Some(path.as_os_str())
+        || !name.starts_with(&format!("{}-{version}-", crate::COMMAND))
+    {
         return Err(Error::message("Invalid installed image name"));
     }
     let image = root.join(name);
@@ -377,7 +500,7 @@ fn prune_images(root: &Path, current: &Path, previous: &Path) -> Result<()> {
         let Some((version, nonce)) = path
             .file_name()
             .and_then(|n| n.to_str())
-            .and_then(|n| n.strip_prefix("rdh-"))
+            .and_then(|n| n.strip_prefix(concat!(env!("RDH_COMMAND"), "-")))
             .and_then(|n| n.strip_suffix(std::env::consts::EXE_SUFFIX))
             .and_then(|n| n.rsplit_once('-'))
         else {
@@ -625,6 +748,66 @@ pub async fn launch_with_trace(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn local_update_follows_the_launcher_across_handover() {
+        let config = std::env::temp_dir().join(format!(
+            "rdh-local-{}",
+            crate::random::hex_token::<12>().unwrap()
+        ));
+        let root = binding::sidecar(&config, ".updates");
+        directory(&root).unwrap();
+        let dir = root.join("a".repeat(32));
+        directory(&dir).unwrap();
+        put(&dir.join("state"), &json!("active")).unwrap();
+        put(
+            &dir.join("parent"),
+            &json!({"pid":std::process::id(),"birth":"old"}),
+        )
+        .unwrap();
+        assert!(active_slot(&root).is_err());
+        put(
+            &dir.join("parent"),
+            &json!({"pid":std::process::id(),"birth":crate::process_identity::current().unwrap()}),
+        )
+        .unwrap();
+        put(
+            &root.join("status"),
+            &json!({"id":"old","state":"updated","version":"1.0.0"}),
+        )
+        .unwrap();
+        let launcher = async {
+            let file = dir.join("request");
+            let id = loop {
+                if let Some(id) = read(&file).unwrap() {
+                    break id;
+                }
+                sleep(Duration::from_millis(10)).await;
+            };
+            assert_ne!(id, "old");
+            assert_eq!(slot_status(&dir, Some("concurrent")).unwrap()["id"], id);
+            binding::remove_private(&file).unwrap();
+            put(
+                &root.join("status"),
+                &json!({"id":id,"state":"switching","version":"2.0.0"}),
+            )
+            .unwrap();
+            sleep(TICK * 2).await;
+            fs::remove_dir_all(&dir).unwrap();
+            put(
+                &root.join("status"),
+                &json!({"id":id,"state":"updated","version":"2.0.0"}),
+            )
+            .unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let (result, ()) = tokio::join!(request_local(&config), launcher);
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn image_retention_keeps_current_previous_and_unrelated_files() {
         let root = std::env::temp_dir().join(format!(
@@ -632,11 +815,11 @@ mod tests {
             crate::random::hex_token::<12>().unwrap()
         ));
         directory(&root).unwrap();
-        let old = root.join("rdh-1.0.0-0000000000000001");
-        let previous = root.join("rdh-1.0.1-rc.2-0000000000000002");
-        let current = root.join("rdh-1.0.2-0000000000000003");
-        let other = root.join("rdh-1.0.0-not-an-image");
-        let link = root.join("rdh-1.0.0-0000000000000004");
+        let old = root.join("rdh-agent-1.0.0-0000000000000001");
+        let previous = root.join("rdh-agent-1.0.1-rc.2-0000000000000002");
+        let current = root.join("rdh-agent-1.0.2-0000000000000003");
+        let other = root.join("rdh-agent-1.0.0-not-an-image");
+        let link = root.join("rdh-agent-1.0.0-0000000000000004");
         for path in [&old, &previous, &current, &other] {
             put(path, &json!("fixture")).unwrap();
         }

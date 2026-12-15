@@ -395,6 +395,17 @@ impl Network {
         limit: usize,
         timeout: Duration,
     ) -> Result<Vec<u8>> {
+        self.get_update_reporting(initial, limit, timeout, |_, _| {})
+            .await
+    }
+
+    pub(crate) async fn get_update_reporting(
+        &self,
+        initial: &Url,
+        limit: usize,
+        timeout: Duration,
+        mut progress: impl FnMut(usize, Option<u64>),
+    ) -> Result<Vec<u8>> {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut url = initial.clone();
         let mut was_https = false;
@@ -415,6 +426,12 @@ impl Network {
                 .send()
                 .await
                 .map_err(|error| {
+                    if error.is_timeout() {
+                        return Error::message(format!(
+                            "Native update request timed out ({}s limit)",
+                            timeout.as_secs()
+                        ));
+                    }
                     Error::message(format!(
                         "Native update download failed: {}",
                         error.without_url()
@@ -448,8 +465,16 @@ impl Network {
                     "Native update download exceeds its size limit",
                 ));
             }
+            let total = response.content_length();
+            progress(0, total);
             let mut bytes = Vec::new();
             while let Some(chunk) = response.chunk().await.map_err(|error| {
+                if error.is_timeout() {
+                    return Error::message(format!(
+                        "Native update download timed out ({}s limit)",
+                        timeout.as_secs()
+                    ));
+                }
                 Error::message(format!(
                     "Native update download failed: {}",
                     error.without_url()
@@ -461,6 +486,7 @@ impl Network {
                     ));
                 }
                 bytes.extend_from_slice(&chunk);
+                progress(bytes.len(), total);
             }
             return Ok(bytes);
         }

@@ -2,7 +2,7 @@
 //! The caller must hold the profile lock and ensure the Agent is stopped.
 use std::{
     fs,
-    io::Write,
+    io::{IsTerminal, Write},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -99,7 +99,90 @@ impl ReleaseSource<'_> {
         timeout: Duration,
     ) -> Result<Vec<u8>> {
         let url = Url::parse(&format!("{}/v{version}/{file}", self.base)).unwrap();
-        network.get_update(&url, limit, timeout).await
+        let source = url.host_str().unwrap_or("release server");
+        if file == "SHA256SUMS" {
+            eprintln!("Fetching checksums for {version} from {source}...");
+            return network.get_update(&url, limit, timeout).await;
+        }
+        eprintln!(
+            "Downloading {file} from {source} ({}s limit)...",
+            timeout.as_secs()
+        );
+        download_progress(network, &url, limit, timeout).await
+    }
+}
+
+fn progress_line(bytes: usize, total: usize, elapsed: Duration) -> String {
+    let mib = bytes as f64 / 1048576.0;
+    let secs = elapsed.as_secs_f64();
+    let rate = mib / secs.max(0.001);
+    let amount = if total > 0 {
+        let percent = (100u64 * bytes as u64 / total as u64).min(100);
+        let bar = "#".repeat(percent as usize / 5);
+        format!(
+            "[{bar:<20}] {percent:3}%  {mib:.2}/{:.2} MiB",
+            total as f64 / 1048576.0
+        )
+    } else if bytes == 0 {
+        "Waiting for data".to_owned()
+    } else {
+        format!("{mib:.2} MiB")
+    };
+    if rate > 0.0 && rate < 0.1 {
+        format!("{amount}  {:.1} KiB/s  {secs:.1}s", rate * 1024.0)
+    } else {
+        format!("{amount}  {rate:.2} MiB/s  {secs:.1}s")
+    }
+}
+
+// The timer also ticks while DNS, redirects or a stalled body are pending.
+// The HTTP read loop only updates counters. Formatting is rate-limited.
+async fn download_progress(
+    network: &Network,
+    url: &Url,
+    limit: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let tty = std::io::stderr().is_terminal();
+    let period = if tty {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(10)
+    };
+    let started = tokio::time::Instant::now();
+    let mut timer = tokio::time::interval_at(started + period, period);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let received = AtomicUsize::new(0);
+    let total = AtomicUsize::new(0);
+    let transfer = network.get_update_reporting(url, limit, timeout, |n, len| {
+        if n == 0 {
+            total.store(len.unwrap_or(0) as usize, Relaxed);
+        }
+        received.store(n, Relaxed);
+    });
+    tokio::pin!(transfer);
+    loop {
+        let result = tokio::select! {
+            result=&mut transfer=>Some(result),
+            _=timer.tick()=>None,
+        };
+        let line = progress_line(
+            received.load(Relaxed),
+            total.load(Relaxed),
+            started.elapsed(),
+        );
+        if tty {
+            eprint!("\r{line:<76}");
+            if result.is_some() {
+                eprintln!();
+            }
+        } else {
+            eprintln!("{line}");
+        }
+        if let Some(result) = result {
+            return result;
+        }
     }
 }
 
@@ -462,7 +545,17 @@ struct PreparedUpdate {
 }
 
 async fn prepare(target: PathBuf, current: &str) -> Result<Option<PreparedUpdate>> {
+    eprintln!("Checking GitHub for updates (current {current})...");
     let platform = platform()?;
+    if std::env::var_os("RDH_USE_ENV_PROXY").is_none_or(|v| v != "1")
+        && ["https_proxy", "HTTPS_PROXY"]
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+    {
+        eprintln!(
+            "Direct connection. Set RDH_USE_ENV_PROXY=1 to enable the configured HTTPS proxy."
+        );
+    }
     let network = Network::for_update()?;
     let github = ReleaseSource {
         index: RELEASE_API,
@@ -482,11 +575,13 @@ async fn prepare(target: PathBuf, current: &str) -> Result<Option<PreparedUpdate
         return Ok(None);
     }
     let name = format!(
-        "rdh-{version}-{platform}{}",
+        "{}-{version}-{platform}{}",
+        crate::COMMAND,
         if cfg!(windows) { ".exe" } else { "" }
     );
     let (bytes, expected) =
         download_release(&network, &github, &mirror, &version, &name, use_mirror).await?;
+    eprintln!("Verifying SHA-256 and Agent version {version}...");
     let candidate = stage(&target, &bytes, &expected)?;
     validate_version(&candidate.0, &version, &bytes).await?;
     Ok(Some(PreparedUpdate {
@@ -506,7 +601,8 @@ pub(crate) async fn prepare_online(
         return Ok(None);
     };
     let image = root.join(format!(
-        "rdh-{}-{}{}",
+        "{}-{}-{}{}",
+        crate::COMMAND,
         update.version,
         crate::random::hex_token::<8>()?,
         std::env::consts::EXE_SUFFIX
@@ -519,18 +615,25 @@ pub(crate) async fn prepare_online(
 
 /// Install a verified release when invoked by the stopped-Agent CLI.
 pub async fn run() -> Result<()> {
-    let Some(update) = prepare(
-        std::env::current_exe()?.canonicalize()?,
-        env!("CARGO_PKG_VERSION"),
-    )
-    .await?
-    else {
+    let target = std::env::current_exe()?.canonicalize()?;
+    let required = if cfg!(windows) {
+        concat!(env!("RDH_COMMAND"), ".exe")
+    } else {
+        crate::COMMAND
+    };
+    if target.file_name() != Some(std::ffi::OsStr::new(required)) {
+        return Err(Error::message(format!(
+            "Install the executable as {required} before updating"
+        )));
+    }
+    let Some(update) = prepare(target, env!("CARGO_PKG_VERSION")).await? else {
         println!(
             "Already running {}; no update needed.",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
     };
+    eprintln!("Installing Agent {}...", update.version);
     replace(&update.candidate.0, &update.target)?;
     println!(
         "Updated to {}. Run {} to start the Agent.",
@@ -543,6 +646,18 @@ pub async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_handles_unknown_and_known_download_sizes() {
+        let second = Duration::from_secs(1);
+        assert!(progress_line(0, 0, second).contains("Waiting for data"));
+        assert_eq!(
+            progress_line(1048576, 0, second),
+            "1.00 MiB  1.00 MiB/s  1.0s"
+        );
+        assert!(progress_line(1048576, 2097152, second).contains("50%  1.00/2.00 MiB"));
+        assert!(progress_line(1, 1, Duration::ZERO).contains("100%"));
+    }
 
     #[test]
     fn release_and_checksum_validation() {
@@ -593,11 +708,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn download_progress_preserves_partial_chunks() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/agent", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            for n in 0..4 {
+                if n > 0 {
+                    tokio::time::sleep(Duration::from_millis(375)).await;
+                }
+                stream.write_all(&vec![n; 262144]).await.unwrap();
+            }
+        });
+        let network = Network::new(None, None, "", None).unwrap();
+        let data = download_progress(&network, &url, 1048576, Duration::from_secs(6))
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(data.len(), 1048576);
+        for (n, chunk) in data.chunks_exact(262144).enumerate() {
+            assert!(chunk.iter().all(|&byte| byte == n as u8));
+        }
+    }
+
+    #[tokio::test]
     async fn update_mirror_recovers_discovery_and_pins_the_selected_version() {
-        let name = "rdh-0.9.0-rc.11-linux-x64-gnu";
+        let name = "rdh-agent-0.9.0-rc.11-linux-x64-gnu";
         let binary = b"fixture update";
         let digest = format!("{:x}", Sha256::digest(binary));
-        let file = "/mirror/v0.9.0-rc.11/rdh-0.9.0-rc.11-linux-x64-gnu";
+        let file = "/mirror/v0.9.0-rc.11/rdh-agent-0.9.0-rc.11-linux-x64-gnu";
         let (url, server) = update_fixture(vec![
             ("/github/index", 503, Vec::new()),
             (
@@ -635,7 +785,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_mirror_requires_the_github_checksum_after_a_binary_failure() {
-        let name = "rdh-0.9.0-rc.11-linux-x64-gnu";
+        let name = "rdh-agent-0.9.0-rc.11-linux-x64-gnu";
         let binary = b"fixture update";
         let digest = format!("{:x}", Sha256::digest(binary));
         for matching in [true, false] {
@@ -651,7 +801,7 @@ mod tests {
                     format!("{digest}  {name}\n").into_bytes(),
                 ),
                 (
-                    "/github/v0.9.0-rc.11/rdh-0.9.0-rc.11-linux-x64-gnu",
+                    "/github/v0.9.0-rc.11/rdh-agent-0.9.0-rc.11-linux-x64-gnu",
                     504,
                     Vec::new(),
                 ),
@@ -663,7 +813,7 @@ mod tests {
             ];
             if matching {
                 responses.push((
-                    "/mirror/v0.9.0-rc.11/rdh-0.9.0-rc.11-linux-x64-gnu",
+                    "/mirror/v0.9.0-rc.11/rdh-agent-0.9.0-rc.11-linux-x64-gnu",
                     200,
                     binary.to_vec(),
                 ));

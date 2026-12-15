@@ -1,3 +1,5 @@
+pub(crate) const COMMAND: &str = env!("RDH_COMMAND");
+
 pub mod app;
 pub mod audit;
 pub mod binding;

@@ -6,7 +6,7 @@
 
 ## 安装与运行
 
-新安装使用 `rdh-agent`。旧版独立安装执行 `rdh update` 时会原位更新，请继续用原路径下的 `rdh`，保留已有的启动注册和设备绑定。新建的 Linux 用户服务名为 `rdh-agent.service`。npm 安装仍可使用 `rdh` 别名。
+独立安装和 npm 安装统一使用 `rdh-agent`。旧版 `rdh` 用户需重新安装，并将自启动命令改为 `rdh-agent`。Linux 用户服务名为 `rdh-agent.service`。
 
 ### 脚本直装
 
@@ -52,7 +52,7 @@ rdh-agent
 | --- | --- |
 | `rdh-agent` | 启动 Agent；未绑定时请求浏览器批准。 |
 | `rdh-agent unbind` | 停止 Agent 和受管工作，撤销绑定，并取消已记录的自动启动。 |
-| `rdh-agent update` | 在 Agent 停止后更新原生安装。 |
+| `rdh-agent update` | 在线升级受管 Agent，或在停止后更新独立版启动器。 |
 | `rdh-agent --quiet` | 关闭实时操作展示，保留启动和连接提示。 |
 | `rdh-agent --verbose` | 逐条显示轮询、更多操作字段和连接诊断。 |
 | `rdh-agent --debug` | 额外显示请求时间预算、回执和集群标记、执行耗时。 |
@@ -87,11 +87,13 @@ Agent 会自动选择节点并在网络中断后重连。短暂中断默认静�
 
 在线升级会保留本机启动器。如果有待确认的启动设置，但运行 `rdh-agent` 只显示已在运行，请停止 Agent，按下方对应安装方式将启动器一次性升级到 rc.18 或更高版本，再运行 `rdh-agent` 查看提示。无需解绑。
 
-在本机更新独立版时，先结束受管工作并停止 Agent，再执行以下命令。
+使用支持在线升级的新版命令时，已连接 Core 的受管 Agent 会通过本机启动器执行与网页相同的升级流程。命令显示进度并等待结果。在线升级保留启动器和 npm 包，`--version` 显示的启动器版本可能与设备页的运行版本不同。需要更新独立版启动器或使用直连 Gateway 时，先结束受管工作并停止 Agent，再执行同一命令。
 
 ```sh
 rdh-agent update
 ```
+
+本地更新会显示下载来源、进度、平均速度和耗时。默认直连，已配置 HTTPS 代理时可用 `RDH_USE_ENV_PROXY=1 rdh-agent update` 仅为本次本地更新启用代理。在线升级使用已运行的启动器的网络设置。
 
 更新器选择 GitHub 上最新发布的 Release，包括预发布版，验证候选程序后替换可执行文件。绑定和启动设置保持不变。更新成功后运行 `rdh-agent` 重新连接。通过 npm 安装时，先用 `rdh-agent --version` 和 `npm view @easelian/remote-device-agent dist-tags` 比较当前版本和发布版本。确认所选渠道有更新后，停止 Agent。默认渠道（`latest`）执行 `npm install -g @easelian/remote-device-agent`，预发布渠道（`next`）执行 `npm install -g @easelian/remote-device-agent@next`。升级后重新启动 `rdh-agent`。可以用 `rdh-agent doctor` 核对当前命令、自启动路径，并查看 `PATH` 和已知安装目录里的其他入口。失败处理见[维护说明](docs/maintenance.md#update-the-agent)。
 
@@ -130,7 +132,7 @@ https://rdh.easelian.com/mcp
 
 自动启动默认关闭。首次配对后，设备所有者可在设备在线时打开「设备概览」中的「登录时自动启动」。下次登录同一个系统账号时，Agent 会自动连接。关闭开关不会断开当前连接。共享成员无法修改此设置，系统级服务仍由本机管理员管理。
 
-旧绑定首次开启时可能需要本机确认。按页面提示在设备终端运行 `rdh-agent`（旧版本使用 `rdh`），确认后刷新状态。新版 Agent 会记住该绑定的授权，解绑后授权失效。Windows 自动启动使用标准 `LOCALAPPDATA` 配置目录。解绑会取消为该绑定记录的启动项。公开 CLI 仅包含上表中的命令。
+旧绑定首次开启时可能需要本机确认。按页面提示在设备终端运行 `rdh-agent`，确认后刷新状态。新版 Agent 会记住该绑定的授权，解绑后授权失效。Windows 自动启动使用标准 `LOCALAPPDATA` 配置目录。解绑会取消为该绑定记录的启动项。公开 CLI 仅包含上表中的命令。
 
 配置目录通常为 POSIX 上的 `~/.config/remote-device-hub`，以及 Windows 上的 `%LOCALAPPDATA%\remote-device-hub`。POSIX 遵循 `XDG_CONFIG_HOME`。目录保存私有绑定状态和 `settings.json`，使用前会检查权限。凭据和未完成的生命周期记录应保持私有。
 
