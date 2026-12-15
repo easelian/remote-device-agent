@@ -29,7 +29,22 @@ curl -fsSL https://raw.githubusercontent.com/easelian/remote-device-agent/main/p
 irm https://raw.githubusercontent.com/easelian/remote-device-agent/main/packaging/install.ps1 | iex
 ```
 
-If GitHub is unavailable, use the RDH mirror for [Linux and macOS](https://rdh.easelian.com/agent/release/install.sh) or [Windows](https://rdh.easelian.com/agent/release/install.ps1).
+<details>
+<summary>If GitHub is unavailable, install from the RDH mirror</summary>
+
+**[Linux and macOS](https://rdh.easelian.com/agent/release/install.sh)**
+
+```sh
+curl -fsSL https://rdh.easelian.com/agent/release/install.sh | sh
+```
+
+**[Windows (PowerShell)](https://rdh.easelian.com/agent/release/install.ps1)**
+
+```powershell
+irm https://rdh.easelian.com/agent/release/install.ps1 | iex
+```
+
+</details>
 
 The scripts select the newest published GitHub release, including prereleases,
 verify the platform binary's SHA-256 and reported version, and install one file:
