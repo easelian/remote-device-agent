@@ -336,7 +336,8 @@ fn build(target: &str, output_dir: &Path, all_features: bool, candidate: bool) -
     let stage =
         Staging(output_dir.join(format!(".rdh-native-stage-{}-{nonce}", std::process::id())));
     fs::create_dir(&stage.0)?;
-    let basename = format!("{executable}-{}-{platform}", env!("CARGO_PKG_VERSION"));
+    // Older updaters construct this release key without consulting the CLI name.
+    let basename = format!("rdh-{}-{platform}", env!("CARGO_PKG_VERSION"));
     let tree = stage.0.join(&basename);
     fs::create_dir(&tree)?;
     fs::copy(&binary, tree.join(binary_name))?;

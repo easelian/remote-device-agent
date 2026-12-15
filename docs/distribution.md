@@ -18,11 +18,12 @@ startup settings.
 
 To rename the executable, run `python3 packaging/rename-command.py NEW_NAME`
 with Python 3.11 or later. The command reads the current name from Cargo's
-`[[bin]]` target and updates the standalone installers, CLI, release assets,
+`[[bin]]` target and updates the standalone installers, CLI, executable inside archives,
 npm, CI, tests and documentation together. Pass `--server ../remote-device-server`
 to update the website copy in the same run. The Cargo package, npm package and
-transport headers keep their identities. The mirror reads the command from the
-release channel index filename.
+transport headers keep their identities. Keep the release index and downloads
+under the stable `rdh-` prefix for existing updaters. Inside npm platform
+packages, retain `rdh` or `rdh.exe` for existing OS startup registrations.
 
 Raw assets are named `rdh-VERSION-PLATFORM`, followed by `.exe` on Windows. The
 release includes `SHA256SUMS`. A matching OS, CPU and libc are required; the

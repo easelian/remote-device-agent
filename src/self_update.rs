@@ -575,8 +575,7 @@ async fn prepare(target: PathBuf, current: &str) -> Result<Option<PreparedUpdate
         return Ok(None);
     }
     let name = format!(
-        "{}-{version}-{platform}{}",
-        crate::COMMAND,
+        "rdh-{version}-{platform}{}",
         if cfg!(windows) { ".exe" } else { "" }
     );
     let (bytes, expected) =
@@ -601,8 +600,7 @@ pub(crate) async fn prepare_online(
         return Ok(None);
     };
     let image = root.join(format!(
-        "{}-{}-{}{}",
-        crate::COMMAND,
+        "rdh-{}-{}{}",
         update.version,
         crate::random::hex_token::<8>()?,
         std::env::consts::EXE_SUFFIX
@@ -744,10 +742,10 @@ mod tests {
 
     #[tokio::test]
     async fn update_mirror_recovers_discovery_and_pins_the_selected_version() {
-        let name = "rdh-agent-0.9.0-rc.11-linux-x64-gnu";
+        let name = "rdh-0.9.0-rc.11-linux-x64-gnu";
         let binary = b"fixture update";
         let digest = format!("{:x}", Sha256::digest(binary));
-        let file = "/mirror/v0.9.0-rc.11/rdh-agent-0.9.0-rc.11-linux-x64-gnu";
+        let file = "/mirror/v0.9.0-rc.11/rdh-0.9.0-rc.11-linux-x64-gnu";
         let (url, server) = update_fixture(vec![
             ("/github/index", 503, Vec::new()),
             (
@@ -785,7 +783,7 @@ mod tests {
 
     #[tokio::test]
     async fn update_mirror_requires_the_github_checksum_after_a_binary_failure() {
-        let name = "rdh-agent-0.9.0-rc.11-linux-x64-gnu";
+        let name = "rdh-0.9.0-rc.11-linux-x64-gnu";
         let binary = b"fixture update";
         let digest = format!("{:x}", Sha256::digest(binary));
         for matching in [true, false] {
@@ -801,7 +799,7 @@ mod tests {
                     format!("{digest}  {name}\n").into_bytes(),
                 ),
                 (
-                    "/github/v0.9.0-rc.11/rdh-agent-0.9.0-rc.11-linux-x64-gnu",
+                    "/github/v0.9.0-rc.11/rdh-0.9.0-rc.11-linux-x64-gnu",
                     504,
                     Vec::new(),
                 ),
@@ -813,7 +811,7 @@ mod tests {
             ];
             if matching {
                 responses.push((
-                    "/mirror/v0.9.0-rc.11/rdh-agent-0.9.0-rc.11-linux-x64-gnu",
+                    "/mirror/v0.9.0-rc.11/rdh-0.9.0-rc.11-linux-x64-gnu",
                     200,
                     binary.to_vec(),
                 ));

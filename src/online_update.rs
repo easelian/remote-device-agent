@@ -473,9 +473,7 @@ fn selected(root: &Path) -> Result<(PathBuf, String)> {
         .as_str()
         .ok_or_else(|| Error::message("Invalid installed update"))?;
     let path = Path::new(name);
-    if path.file_name() != Some(path.as_os_str())
-        || !name.starts_with(&format!("{}-{version}-", crate::COMMAND))
-    {
+    if path.file_name() != Some(path.as_os_str()) || !name.starts_with(&format!("rdh-{version}-")) {
         return Err(Error::message("Invalid installed image name"));
     }
     let image = root.join(name);
@@ -500,7 +498,7 @@ fn prune_images(root: &Path, current: &Path, previous: &Path) -> Result<()> {
         let Some((version, nonce)) = path
             .file_name()
             .and_then(|n| n.to_str())
-            .and_then(|n| n.strip_prefix(concat!(env!("RDH_COMMAND"), "-")))
+            .and_then(|n| n.strip_prefix("rdh-"))
             .and_then(|n| n.strip_suffix(std::env::consts::EXE_SUFFIX))
             .and_then(|n| n.rsplit_once('-'))
         else {
@@ -815,11 +813,11 @@ mod tests {
             crate::random::hex_token::<12>().unwrap()
         ));
         directory(&root).unwrap();
-        let old = root.join("rdh-agent-1.0.0-0000000000000001");
-        let previous = root.join("rdh-agent-1.0.1-rc.2-0000000000000002");
-        let current = root.join("rdh-agent-1.0.2-0000000000000003");
-        let other = root.join("rdh-agent-1.0.0-not-an-image");
-        let link = root.join("rdh-agent-1.0.0-0000000000000004");
+        let old = root.join("rdh-1.0.0-0000000000000001");
+        let previous = root.join("rdh-1.0.1-rc.2-0000000000000002");
+        let current = root.join("rdh-1.0.2-0000000000000003");
+        let other = root.join("rdh-1.0.0-not-an-image");
+        let link = root.join("rdh-1.0.0-0000000000000004");
         for path in [&old, &previous, &current, &other] {
             put(path, &json!("fixture")).unwrap();
         }
