@@ -27,13 +27,13 @@ irm https://raw.githubusercontent.com/easelian/remote-device-agent/main/packagin
 <details>
 <summary>如果无法访问 GitHub，可使用 RDH 镜像安装</summary>
 
-**[Linux 和 macOS](https://rdh.easelian.com/agent/release/install.sh)**
+**Linux 和 macOS**
 
 ```sh
 curl -fsSL https://rdh.easelian.com/agent/release/install.sh | sh
 ```
 
-**[Windows（PowerShell）](https://rdh.easelian.com/agent/release/install.ps1)**
+**Windows（PowerShell）**
 
 ```powershell
 irm https://rdh.easelian.com/agent/release/install.ps1 | iex
