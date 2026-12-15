@@ -66,7 +66,7 @@ function pack(directory, manifest) {
 const optionalDependencies = {};
 try {
   for (const [target, platform] of Object.entries(targets)) {
-    const base = `${command}-${version}-${platform}`;
+    const base = `rdh-${version}-${platform}`;
     const dir = path.join(inputs, `native-development-${target}`);
     const tree = path.join(dir, 'verified', base);
     const binaryName = platform.startsWith('win32-') ? `${command}.exe` : command;
@@ -93,8 +93,10 @@ try {
     }
     const dest = path.join(staging, platform);
     fs.mkdirSync(dest);
-    fs.copyFileSync(raw, path.join(dest, binaryName));
-    if (!binaryName.endsWith('.exe')) fs.chmodSync(path.join(dest, binaryName), 0o755);
+    // OS startup entries created by published launchers use this private path.
+    const npmBinary = platform.startsWith('win32-') ? 'rdh.exe' : 'rdh';
+    fs.copyFileSync(raw, path.join(dest, npmBinary));
+    if (!npmBinary.endsWith('.exe')) fs.chmodSync(path.join(dest, npmBinary), 0o755);
     fs.cpSync(path.join(tree, 'licenses'), path.join(dest, 'licenses'), { recursive: true, errorOnExist: true });
     fs.copyFileSync(path.join(tree, 'PROJECT_LICENSE'), path.join(dest, 'LICENSE'));
     equal(sha(path.join(tree, 'PROJECT_LICENSE')), sha(path.resolve(__dirname, '..', 'LICENSE')), `${platform}: project license differs`);
@@ -103,7 +105,7 @@ try {
     pack(dest, {
       version: nativeVersion, os: [os], cpu: [cpu],
       ...(linuxAbi && { libc: [linuxAbi === 'gnu' ? 'glibc' : linuxAbi] }),
-      files: [binaryName, 'licenses', 'LICENSE'],
+      files: [npmBinary, 'licenses', 'LICENSE'],
     });
     optionalDependencies[`${name}-${platform}`] = `npm:${name}@${nativeVersion}`;
     channels[platform] = { format: 'native-binary', url: `https://github.com/${repository}/releases/download/v${version}/${rawName}`, sha256: rawHash, bytes: fs.statSync(raw).size };
@@ -120,7 +122,7 @@ try {
     fs.copyFileSync(path.join(__dirname, name), path.join(output, name), fs.constants.COPYFILE_EXCL);
     assets.push(name);
   }
-  const indexName = `${command}-${version}.canary.json`;
+  const indexName = `rdh-${version}.canary.json`;
   fs.writeFileSync(path.join(output, indexName), `${JSON.stringify({schema: 2, channel: 'canary', version, rollout: {percent: 100}, platforms: channels}, null, 2)}\n`);
   assets.push(indexName);
   const sorted = assets.sort();
