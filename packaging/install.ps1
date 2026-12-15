@@ -111,7 +111,7 @@ $Version = $Version -replace '^v', ''
 if ($Offline) {
     if (![IO.Path]::IsPathRooted($Offline)) { throw '-Offline requires an absolute path.' }
     $rdhName = [IO.Path]::GetFileName($Offline)
-    $rdhMatch = [regex]::Match($rdhName, ('^rdh-agent-(.+)-' + [regex]::Escape($rdhPlatform) + '\.exe$'))
+    $rdhMatch = [regex]::Match($rdhName, ('^rdh-(.+)-' + [regex]::Escape($rdhPlatform) + '\.exe$'))
     if (!$rdhMatch.Success) { throw 'Offline binary name does not match this platform.' }
     $rdhDetected = $rdhMatch.Groups[1].Value
     if ($Version -and $Version -ne $rdhDetected) { throw 'Offline version differs from -Version.' }
@@ -182,7 +182,7 @@ if (!$Base) {
         $rdhPrimary = $true
     }
 }
-$rdhName = "rdh-agent-$Version-$rdhPlatform.exe"
+$rdhName = "rdh-$Version-$rdhPlatform.exe"
 $rdhTemporary = Join-Path ([IO.Path]::GetTempPath()) ('rdh-install-' + [Guid]::NewGuid().ToString('N'))
 $rdhIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $rdhAcl = [Security.AccessControl.DirectorySecurity]::new()

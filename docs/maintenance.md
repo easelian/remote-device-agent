@@ -165,7 +165,7 @@ separate from checksums and build provenance.
 Stop the Agent and use the current installer independently of the old updater:
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/easelian/remote-device-agent/main/packaging/install.ps1))) -Update -NoStart
+& ([scriptblock]::Create((irm https://rdh.easelian.com/agent/release/install.ps1))) -Update -NoStart
 rdh-agent --version
 rdh-agent
 ```

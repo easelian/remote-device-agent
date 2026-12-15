@@ -61,9 +61,9 @@ esac
 if [ -n "$rdh_offline" ]; then
     case $rdh_offline in /*) ;; *) die '--offline requires an absolute path' ;; esac
     rdh_name=${rdh_offline##*/}
-    rdh_detected=${rdh_name#rdh-agent-}
+    rdh_detected=${rdh_name#rdh-}
     rdh_detected=${rdh_detected%-$rdh_platform}
-    [ "$rdh_name" = "rdh-agent-$rdh_detected-$rdh_platform" ] || die 'offline binary name does not match this platform'
+    [ "$rdh_name" = "rdh-$rdh_detected-$rdh_platform" ] || die 'offline binary name does not match this platform'
     [ -z "$rdh_version" ] || [ "$rdh_version" = "$rdh_detected" ] || die 'offline binary version differs from --version'
     rdh_version=$rdh_detected
 fi
@@ -110,7 +110,7 @@ if [ -z "$rdh_base" ]; then
         rdh_primary=1
     fi
 fi
-rdh_name=rdh-agent-$rdh_version-$rdh_platform
+rdh_name=rdh-$rdh_version-$rdh_platform
 rdh_temporary=$(mktemp -d "${TMPDIR:-/tmp}/rdh-install.XXXXXXXX") || die 'cannot create temporary directory'
 trap 'if [ -n "$rdh_temporary" ]; then rm -rf "$rdh_temporary"; fi' 0
 trap 'exit 130' INT
