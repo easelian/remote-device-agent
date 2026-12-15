@@ -49,19 +49,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v6
-        with:
-          node-version: '24'
-          package-manager-cache: false
       - uses: actions/download-artifact@v8
         with:
-          pattern: native-development-*
-          path: ${{ runner.temp }}/native-inputs
-      - name: Assemble verified release assets
-        env:
-          RDH_VERSION: ${{ needs.preflight.outputs.version }}
+          name: release-candidate-${{ github.sha }}
+          path: ${{ runner.temp }}/rdh-release
+      - name: Check the exact npm and native assets tested by CI
         run: |
-          node packaging/prepare-release.cjs "$RUNNER_TEMP/native-inputs" "$RUNNER_TEMP/rdh-release" "$RDH_VERSION" "$GITHUB_SHA" "$GITHUB_REPOSITORY"
           cd "$RUNNER_TEMP/rdh-release"
           sha256sum --check SHA256SUMS
       - name: Attest release assets

@@ -132,8 +132,17 @@ The npm package requires Node 22.14 or later. The native binaries and
 bootstrap installers run independently of Node and npm. Run `rdh-agent` in an
 interactive terminal to pair the device after installation.
 
+Daily pushes and PRs select Linux plus affected native platforms. Browser
+changes include semantic fixtures. Installation and update changes include
+the archive round trip. Scheduled (18:17 UTC), manual, release, shared build
+and unclassified changes run full regression. Pushes compare with the last
+successful main push so cancelling a superseded run preserves its coverage.
+
 The [release workflow](../.github/workflows/release.yml) checks the tag against the
-workspace version, invokes native CI, assembles and attests artifacts, then creates
+workspace version and invokes [Agent CI](../.github/workflows/ci.yml). Full runs
+validate eight native targets, Chrome and Firefox, assemble the candidate once
+and smoke-test its npm installation. The release job downloads that same
+candidate, checks its SHA256SUMS, attests the assets and creates
 a draft release. Review the actual native test results, artifacts and version
 before publication. The manifest's `release_ready: false` field does not indicate
 publication status.
