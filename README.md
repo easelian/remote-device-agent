@@ -11,7 +11,7 @@ connection to the assigned Core. See [Terminology](docs/terminology.md).
 
 ## Install and run
 
-New installs use `rdh-agent`. An existing native `rdh update` replaces the executable in place. Keep using `rdh` at that path and leave the existing startup registration and device binding intact. New Linux user units use `rdh-agent.service`. The npm package also accepts `rdh`.
+Native and npm installations use `rdh-agent`. If you previously used `rdh`, reinstall the Agent and update any startup commands to use `rdh-agent`. The Linux user unit is `rdh-agent.service`.
 
 ### Install with a script
 
@@ -84,7 +84,7 @@ The public commands are:
 | --- | --- |
 | `rdh-agent` | Start the Agent; request browser approval when unbound. |
 | `rdh-agent unbind` | Stop the Agent and managed work, revoke the binding, and cancel recorded automatic startup. |
-| `rdh-agent update` | Update a native installation after the Agent has stopped. |
+| `rdh-agent update` | Update the active managed Agent or the stopped native launcher. |
 | `rdh-agent --quiet` | Hide live activity. Startup and connection notices remain visible. |
 | `rdh-agent --verbose` | Show each poll, extra activity fields and connection diagnostics. |
 | `rdh-agent --debug` | Also show request budgets, receipt and cluster flags, and execution time. |
@@ -125,11 +125,13 @@ For a supported standalone or npm Agent connected through Core, the device owner
 
 An online update keeps the installed launcher. If running `rdh-agent` only says the Agent is already running when a startup decision is pending, stop the Agent and update the launcher once to rc.18 or later using the installation method below. Restart it and check the prompt. Keep the existing binding.
 
-For a local update, finish managed work and stop the Agent. For a standalone installation, run the updater.
+The new local command uses the device page’s online update flow for an active Core-managed Agent and waits for the result. This preserves the launcher and npm package, so `--version` can differ from the running version on the device page. To replace the standalone launcher, or when connected directly to a Gateway, finish managed work and stop the Agent before running the same command.
 
 ```sh
 rdh-agent update
 ```
+
+The local updater reports the source, progress, average speed and elapsed time. It connects directly by default. With an HTTPS proxy configured, use `RDH_USE_ENV_PROXY=1 rdh-agent update` for this invocation. Online updates use the running launcher’s network settings.
 
 The updater selects the newest published GitHub release, including prereleases,
 and verifies the candidate before replacing the executable. Binding and startup
@@ -193,7 +195,7 @@ process outcomes before retrying.
 
 Automatic startup is off by default. After pairing, the device owner can turn on **Start automatically at sign-in** in the device overview while the device is online. The Agent reconnects the next time the same OS user signs in. Turning it off keeps the current connection open. Shared members cannot change this setting. System services are managed locally.
 
-An older binding may require local approval. If prompted, run `rdh-agent` (`rdh` on older installations) on the device, approve and refresh the status. The updated Agent remembers approval for this binding until you unbind. Windows automatic startup uses the standard `LOCALAPPDATA` configuration directory.
+An older binding may require local approval. If prompted, run `rdh-agent` on the device, approve and refresh the status. The updated Agent remembers approval for this binding until you unbind. Windows automatic startup uses the standard `LOCALAPPDATA` configuration directory.
 Unbinding cancels startup registrations recorded for the binding. The public CLI
 contains only the commands listed above.
 

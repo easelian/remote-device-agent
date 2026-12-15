@@ -26,9 +26,11 @@ async fn revoke(network: &crate::network::Network, config: &DeviceConfig) -> Res
 pub async fn unbind() -> Result<()> {
     let options = prepare_options(false)?;
     complete(&options.config, std::slice::from_ref(&options.config)).await?;
-    println!(
-        "Device unbound. Automatic startup is disabled and the Agent has stopped. Run rdh-agent to bind again."
-    );
+    println!(concat!(
+        "Device unbound. Automatic startup is disabled and the Agent has stopped. Run ",
+        env!("RDH_COMMAND"),
+        " to bind again."
+    ));
     Ok(())
 }
 
@@ -132,7 +134,11 @@ pub(super) async fn complete(config: &Path, paths: &[PathBuf]) -> Result<()> {
 
 fn pending_error(errors: &[String]) -> Error {
     Error::message(format!(
-        "Unbind is pending: {}. Run rdh-agent unbind again after resolving these errors; the old binding will not restart.",
+        concat!(
+            "Unbind is pending: {}. Run ",
+            env!("RDH_COMMAND"),
+            " unbind again after resolving these errors; the old binding will not restart."
+        ),
         errors.join("; ")
     ))
 }

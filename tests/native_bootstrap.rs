@@ -57,7 +57,7 @@ fn artifact_name(version: &str) -> String {
     let platform = format!("darwin-{arch}");
     #[cfg(windows)]
     let platform = format!("win32-{arch}.exe");
-    format!("rdh-{version}-{platform}")
+    format!("rdh-agent-{version}-{platform}")
 }
 
 fn artifact(directory: &Path, version: &str, bytes: &[u8]) -> PathBuf {
@@ -714,14 +714,9 @@ fn windows_bootstrap_update_replaces_only_executable_and_retains_backup() {
     for option in ["-Update", "-Force"] {
         let prefix = fixture.0.join(format!("existing {option} ' 雪"));
         success(bootstrap(&fixture.0, version, &prefix, false));
-        let installed = prefix.join("rdh-agent.exe");
-        let target = if option == "-Force" {
-            let legacy = prefix.join("rdh.exe");
-            fs::rename(installed, &legacy).unwrap();
-            legacy
-        } else {
-            installed
-        };
+        let target = prefix.join("rdh-agent.exe");
+        let unrelated = prefix.join("rdh.exe");
+        fs::write(&unrelated, b"unrelated").unwrap();
         // Distinguish the old image from the replacement, without executing it.
         let old = [bytes.as_slice(), b"old installation marker"].concat();
         fs::write(&target, &old).unwrap();
@@ -732,6 +727,7 @@ fn windows_bootstrap_update_replaces_only_executable_and_retains_backup() {
         assert!(String::from_utf8_lossy(&output.stdout).contains("Previous executable retained"));
         success(output);
         assert_eq!(fs::read(&target).unwrap(), bytes);
+        assert_eq!(fs::read(&unrelated).unwrap(), b"unrelated");
         assert_eq!(
             fs::read(prefix.join("settings.json")).unwrap(),
             b"preserve binding fixture"

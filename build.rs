@@ -10,6 +10,15 @@
 use std::{env, fs, path::Path};
 
 fn main() {
+    // Cargo supplies CARGO_BIN_NAME only when compiling the binary, not its library.
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    let command = include_str!("Cargo.toml")
+        .split_once("[[bin]]")
+        .and_then(|(_, bin)| bin.trim_start().strip_prefix("name = \""))
+        .and_then(|name| name.split_once('"'))
+        .map(|(name, _)| name)
+        .expect("expected a named [[bin]] target");
+    println!("cargo:rustc-env=RDH_COMMAND={command}");
     let out = env::var("OUT_DIR").expect("cargo sets OUT_DIR");
     for name in ["program.js", "evidence.js"] {
         let path = Path::new("src/browser/semantic").join(name);

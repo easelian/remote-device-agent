@@ -24,7 +24,7 @@ const digest = (data) => crypto.createHash('sha256').update(data).digest('hex');
 function fixture(temp) {
   const inputs = path.join(temp, 'inputs');
   for (const [target, platform] of Object.entries(targets)) {
-    const base = `rdh-${version}-${platform}`;
+    const base = `rdh-agent-${version}-${platform}`;
     const dir = path.join(inputs, `native-development-${target}`);
     const tree = path.join(dir, 'verified', base);
     const binary = platform.startsWith('win32') ? 'rdh-agent.exe' : 'rdh-agent';
@@ -84,22 +84,21 @@ test('assembles eight checked inputs and rejects tampering or missing targets', 
     assert.equal(packageJson.status, 0, packageJson.stderr);
     const launcher = JSON.parse(packageJson.stdout);
     assert.equal(launcher.license, 'Apache-2.0');
-    assert.equal(launcher.bin['rdh-agent'], 'rdh.cjs');
-    assert.equal(launcher.bin.rdh, 'rdh.cjs');
+    assert.deepEqual(launcher.bin, { 'rdh-agent': 'launcher.cjs' });
     const packageLicense = spawnSync('tar', ['-xOf', tarball, 'package/LICENSE']);
     assert.equal(packageLicense.status, 0, packageLicense.stderr.toString());
     assert.deepEqual(packageLicense.stdout, fs.readFileSync(path.join(root, 'LICENSE')));
     const mainFiles = spawnSync('tar', ['-tf', tarball], {encoding: 'utf8'});
     assert.equal(mainFiles.status, 0, mainFiles.stderr);
     assert.deepEqual(mainFiles.stdout.trimEnd().split('\n').sort(), [
-      'package/LICENSE', 'package/package.json', 'package/rdh.cjs',
+      'package/LICENSE', 'package/launcher.cjs', 'package/package.json',
     ]);
     const current = process.platform === 'linux' && `linux-${process.arch}-${process.report.getReport().header.glibcVersionRuntime ? 'gnu' : 'musl'}`;
     await smokeInstall(out, version, Object.values(targets), current);
-    const channel = JSON.parse(fs.readFileSync(path.join(out, `rdh-${version}.canary.json`)));
+    const channel = JSON.parse(fs.readFileSync(path.join(out, `rdh-agent-${version}.canary.json`)));
     assert.equal(Object.keys(channel.platforms).length, 8);
     assert.equal(channel.platforms['linux-x64-gnu'].format, 'native-binary');
-    const tree = path.join(inputs, 'native-development-x86_64-unknown-linux-gnu', 'verified', `rdh-${version}-linux-x64-gnu`);
+    const tree = path.join(inputs, 'native-development-x86_64-unknown-linux-gnu', 'verified', `rdh-agent-${version}-linux-x64-gnu`);
     fs.writeFileSync(path.join(tree, 'rdh-agent'), 'tampered');
     const bad = run(inputs, path.join(temp, 'bad'), temp);
     assert.notEqual(bad.status, 0);

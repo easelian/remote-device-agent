@@ -23,7 +23,7 @@ for the same release. RDH_INSTALL_DIR overrides the absolute installation direct
 RDH_VERSION and RDH_BASE override release defaults. RDH_NO_START=1 disables launch;
 RDH_NO_MODIFY_PATH=1 leaves PATH unchanged. Existing rdh-agent.exe files are preserved
 unless -Update (alias -Force) or RDH_UPDATE=1 is specified. Stop the Agent first.
-Updates preserve the existing filename (including legacy rdh.exe) and retain the old executable
+Updates replace rdh-agent.exe and retain the previous executable
 under a unique .rdh-previous-*.exe name. Binding and configuration are preserved.
 The update option also supports reinstalling the same version.
 '@
@@ -46,10 +46,6 @@ if (![IO.Path]::IsPathRooted($rdhInstallPrefix)) { throw 'RDH_INSTALL_DIR must b
 $rdhInstallPrefix = [IO.Path]::GetFullPath($rdhInstallPrefix).TrimEnd('\', '/')
 if (!$NoModifyPath -and $rdhInstallPrefix.Contains(';')) { throw 'The installation path cannot contain a semicolon when updating PATH.' }
 $rdhTarget = [IO.Path]::Combine($rdhInstallPrefix, 'rdh-agent.exe')
-if ($Update -and !(Test-Path -LiteralPath $rdhTarget)) {
-    $rdhLegacyTarget = [IO.Path]::Combine($rdhInstallPrefix, 'rdh.exe')
-    if (Test-Path -LiteralPath $rdhLegacyTarget) { $rdhTarget = $rdhLegacyTarget }
-}
 $rdhUpdating = Test-Path -LiteralPath $rdhTarget
 if ($rdhUpdating -and !$Update) { throw 'Command path already exists; use rdh-agent update or rerun this installer with -Update (-Force).' }
 function Assert-UpdateTarget {
@@ -115,7 +111,7 @@ $Version = $Version -replace '^v', ''
 if ($Offline) {
     if (![IO.Path]::IsPathRooted($Offline)) { throw '-Offline requires an absolute path.' }
     $rdhName = [IO.Path]::GetFileName($Offline)
-    $rdhMatch = [regex]::Match($rdhName, ('^rdh-(.+)-' + [regex]::Escape($rdhPlatform) + '\.exe$'))
+    $rdhMatch = [regex]::Match($rdhName, ('^rdh-agent-(.+)-' + [regex]::Escape($rdhPlatform) + '\.exe$'))
     if (!$rdhMatch.Success) { throw 'Offline binary name does not match this platform.' }
     $rdhDetected = $rdhMatch.Groups[1].Value
     if ($Version -and $Version -ne $rdhDetected) { throw 'Offline version differs from -Version.' }
@@ -186,7 +182,7 @@ if (!$Base) {
         $rdhPrimary = $true
     }
 }
-$rdhName = "rdh-$Version-$rdhPlatform.exe"
+$rdhName = "rdh-agent-$Version-$rdhPlatform.exe"
 $rdhTemporary = Join-Path ([IO.Path]::GetTempPath()) ('rdh-install-' + [Guid]::NewGuid().ToString('N'))
 $rdhIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $rdhAcl = [Security.AccessControl.DirectorySecurity]::new()

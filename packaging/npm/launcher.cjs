@@ -30,7 +30,8 @@ try {
   console.error(`Missing the Agent binary for ${platform}. Reinstall with optional dependencies enabled: npm install -g @easelian/remote-device-agent@${version} --include=optional`);
   process.exit(1);
 }
-const executable = join(dirname(nativeManifest), process.platform === 'win32' ? 'rdh.exe' : 'rdh');
+const [command] = Object.keys(require('./package.json').bin);
+const executable = join(dirname(nativeManifest), process.platform === 'win32' ? `${command}.exe` : command);
 const args = process.argv.slice(2);
 const options = { stdio: 'inherit', windowsHide: false };
 if (args.length === 1 && ['doctor', 'update'].includes(args[0])) {

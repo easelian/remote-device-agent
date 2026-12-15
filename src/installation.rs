@@ -50,19 +50,14 @@ fn invocation(executable: &Path) -> Option<PathBuf> {
 
 #[cfg(windows)]
 const COMMAND_NAMES: &[&str] = &[
-    "rdh-agent.exe",
-    "rdh-agent.cmd",
-    "rdh-agent.bat",
-    "rdh-agent.com",
-    "rdh-agent.ps1",
-    "rdh.exe",
-    "rdh.cmd",
-    "rdh.bat",
-    "rdh.com",
-    "rdh.ps1",
+    concat!(env!("RDH_COMMAND"), ".exe"),
+    concat!(env!("RDH_COMMAND"), ".cmd"),
+    concat!(env!("RDH_COMMAND"), ".bat"),
+    concat!(env!("RDH_COMMAND"), ".com"),
+    concat!(env!("RDH_COMMAND"), ".ps1"),
 ];
 #[cfg(not(windows))]
-const COMMAND_NAMES: &[&str] = &["rdh-agent", "rdh"];
+const COMMAND_NAMES: &[&str] = &[crate::COMMAND];
 
 fn extra_directories() -> Vec<PathBuf> {
     let mut dirs: Vec<_> = std::env::var_os("RDH_INSTALL_DIR")
@@ -104,7 +99,7 @@ fn npm_shim_target(entry: &Path) -> Option<PathBuf> {
     } else {
         directory.join("node_modules")
     };
-    let launcher = modules.join("@easelian/remote-device-agent/rdh.cjs");
+    let launcher = modules.join("@easelian/remote-device-agent/launcher.cjs");
     if !launcher.is_file() {
         return None;
     }
@@ -117,7 +112,7 @@ fn npm_shim_target(entry: &Path) -> Option<PathBuf> {
     prefix
         .replace('\\', "/")
         .to_ascii_lowercase()
-        .contains("@easelian/remote-device-agent/rdh.cjs")
+        .contains("@easelian/remote-device-agent/launcher.cjs")
         .then_some(launcher)
 }
 
@@ -144,7 +139,7 @@ fn installation_key(target: &Path) -> PathBuf {
     if npm_package_file(target)
         && let Some(launcher) = target
             .ancestors()
-            .map(|ancestor| ancestor.join("rdh.cjs"))
+            .map(|ancestor| ancestor.join("launcher.cjs"))
             .find(|launcher| npm_package_file(launcher) && launcher.is_file())
     {
         return launcher;
@@ -168,7 +163,7 @@ fn print_other_installations(entry: &Path, executable: &Path) -> Result<()> {
                 && seen.insert(installation_key(&target))
             {
                 if !found {
-                    println!("Other rdh-agent installations:");
+                    println!(concat!("Other ", env!("RDH_COMMAND"), " installations:"));
                     found = true;
                 }
                 let source = if npm_package_file(&target) {
@@ -181,7 +176,11 @@ fn print_other_installations(entry: &Path, executable: &Path) -> Result<()> {
         }
     }
     if !found {
-        println!("Other rdh-agent installations: none found");
+        println!(concat!(
+            "Other ",
+            env!("RDH_COMMAND"),
+            " installations: none found"
+        ));
     }
     Ok(())
 }

@@ -296,11 +296,24 @@ fn build(target: &str, output_dir: &Path, all_features: bool, candidate: bool) -
     if !status.success() {
         return Err("Agent release build failed".into());
     }
-    let binary_name = if target.contains("windows") {
-        "rdh-agent.exe"
-    } else {
-        "rdh-agent"
-    };
+    let executable = metadata["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|package| package["name"] == "rdh-agent")
+        .and_then(|package| package["targets"].as_array())
+        .and_then(|targets| targets.iter().find(|target| target["kind"][0] == "bin"))
+        .and_then(|target| target["name"].as_str())
+        .ok_or("Agent binary target is missing")?;
+    let filename = format!(
+        "{executable}{}",
+        if target.contains("windows") {
+            ".exe"
+        } else {
+            ""
+        }
+    );
+    let binary_name = filename.as_str();
     let binary = target_dir.join(target).join("release").join(binary_name);
     validate_binary(&binary, target)?;
     let mut runtime_check = false;
@@ -323,7 +336,7 @@ fn build(target: &str, output_dir: &Path, all_features: bool, candidate: bool) -
     let stage =
         Staging(output_dir.join(format!(".rdh-native-stage-{}-{nonce}", std::process::id())));
     fs::create_dir(&stage.0)?;
-    let basename = format!("rdh-{}-{platform}", env!("CARGO_PKG_VERSION"));
+    let basename = format!("{executable}-{}-{platform}", env!("CARGO_PKG_VERSION"));
     let tree = stage.0.join(&basename);
     fs::create_dir(&tree)?;
     fs::copy(&binary, tree.join(binary_name))?;

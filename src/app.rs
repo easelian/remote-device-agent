@@ -35,7 +35,11 @@ pub(crate) async fn launch_with_trace(
     let targets = std::slice::from_ref(path);
     if binding::pending_unbind(path)? {
         binding::finish_pending(path, targets).await?;
-        println!("Pending unbind completed. Run rdh-agent again to bind this device.");
+        println!(concat!(
+            "Pending unbind completed. Run ",
+            env!("RDH_COMMAND"),
+            " again to bind this device."
+        ));
         return Ok(());
     }
     crate::startup::confirm_pending(path)?;
@@ -208,9 +212,11 @@ pub(crate) async fn launch_with_trace(
         binding::remove_private(path)?;
         binding::remove_private(&binding::sidecar(path, ".pairing.json"))?;
         binding::remove_private(&binding::sidecar(path, ".unbind.json"))?;
-        println!(
-            "The Hub revoked this binding. Automatic startup is disabled. Run rdh-agent to bind again."
-        );
+        println!(concat!(
+            "The Hub revoked this binding. Automatic startup is disabled. Run ",
+            env!("RDH_COMMAND"),
+            " to bind again."
+        ));
     } else if !binding::pending_unbind(path)? {
         outcome?;
     }
