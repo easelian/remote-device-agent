@@ -15,17 +15,21 @@ Native and npm installations use `rdh-agent`. If you previously used `rdh`, rein
 
 ### Install with a script
 
+Remote Device Agent is [open source on GitHub](https://github.com/easelian/remote-device-agent) under the [Apache 2.0 license](LICENSE). Review the [shell script](packaging/install.sh) or [PowerShell script](packaging/install.ps1) before running it.
+
 **Linux and macOS** require `curl` and either `sha256sum` or `shasum`:
 
 ```sh
-curl -fsSL https://rdh.easelian.com/agent/release/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/easelian/remote-device-agent/main/packaging/install.sh | sh
 ```
 
 **Windows** uses PowerShell:
 
 ```powershell
-irm https://rdh.easelian.com/agent/release/install.ps1 | iex
+irm https://raw.githubusercontent.com/easelian/remote-device-agent/main/packaging/install.ps1 | iex
 ```
+
+If GitHub is unavailable, use the RDH mirror for [Linux and macOS](https://rdh.easelian.com/agent/release/install.sh) or [Windows](https://rdh.easelian.com/agent/release/install.ps1).
 
 The scripts select the newest published GitHub release, including prereleases,
 verify the platform binary's SHA-256 and reported version, and install one file:
@@ -45,7 +49,7 @@ If an older Windows `rdh-agent update` fails, stop the Agent and run the install
 executable and retains a backup; binding and settings are preserved:
 
 ```powershell
-& ([scriptblock]::Create((irm https://rdh.easelian.com/agent/release/install.ps1))) -Update -NoStart
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/easelian/remote-device-agent/main/packaging/install.ps1))) -Update -NoStart
 rdh-agent --version
 rdh-agent
 ```

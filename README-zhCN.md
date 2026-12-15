@@ -10,17 +10,21 @@
 
 ### 脚本直装
 
+Remote Device Agent 在 [GitHub](https://github.com/easelian/remote-device-agent) 上以 [Apache 2.0 许可证](LICENSE) 开源。运行前可查看 [Shell 脚本](packaging/install.sh)或 [PowerShell 脚本](packaging/install.ps1)的源码。
+
 **Linux 和 macOS** 需要 `curl`，以及 `sha256sum` 或 `shasum`：
 
 ```sh
-curl -fsSL https://rdh.easelian.com/agent/release/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/easelian/remote-device-agent/main/packaging/install.sh | sh
 ```
 
 **Windows** 使用 PowerShell：
 
 ```powershell
-irm https://rdh.easelian.com/agent/release/install.ps1 | iex
+irm https://raw.githubusercontent.com/easelian/remote-device-agent/main/packaging/install.ps1 | iex
 ```
+
+如果无法访问 GitHub，可从 RDH 镜像下载 [Linux 和 macOS 安装脚本](https://rdh.easelian.com/agent/release/install.sh)或 [Windows 安装脚本](https://rdh.easelian.com/agent/release/install.ps1)。
 
 脚本选择 GitHub 上最新发布的 Release，包括预发布版，校验对应平台程序的 SHA-256 和版本后安装单个文件：Linux/macOS 为 `~/.local/bin/rdh-agent`，Windows 为 `%LOCALAPPDATA%\RemoteDeviceAgent\rdh-agent.exe`。Linux 默认使用 musl 构建，支持的 CPU 架构为 x86_64 和 ARM64。
 
@@ -29,7 +33,7 @@ irm https://rdh.easelian.com/agent/release/install.ps1 | iex
 如果旧版 Windows `rdh-agent update` 失败，先停止 Agent，再执行安装脚本的 `-Update`（也可写成 `-Force`）。脚本验证下载文件后只替换可执行文件，并保留旧程序备份；绑定和配置保持不变：
 
 ```powershell
-& ([scriptblock]::Create((irm https://rdh.easelian.com/agent/release/install.ps1))) -Update -NoStart
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/easelian/remote-device-agent/main/packaging/install.ps1))) -Update -NoStart
 rdh-agent --version
 rdh-agent
 ```
