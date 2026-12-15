@@ -60,7 +60,7 @@ fn doctor_and_npm_update_keep_binding_and_startup_files_untouched() {
     let registration = PathBuf::from(format!("{}.startup.json", config.display()));
     let wrapper = PathBuf::from(format!("{}.startup-run", config.display()));
     let pending_unbind = PathBuf::from(format!("{}.unbind.json", config.display()));
-    let unit_path = fixture.0.join("systemd/user/rdh.service");
+    let unit_path = fixture.0.join("systemd/user/rdh-agent.service");
     fs::create_dir_all(unit_path.parent().unwrap()).unwrap();
     let startup_path = fixture.0.join("persistent Agent's bin/rdh-agent");
     let script = format!(
@@ -76,7 +76,7 @@ fn doctor_and_npm_update_keep_binding_and_startup_files_untouched() {
         ),
         (
             &registration,
-            r#"{"version":1,"binding":{"mode":"user","name":"rdh.service"},"pending":null}"#,
+            r#"{"version":1,"binding":{"mode":"user","name":"rdh-agent.service"},"pending":null}"#,
             0o600,
         ),
         (&wrapper, script.as_str(), 0o700),
@@ -140,7 +140,7 @@ fn doctor_lists_shadowed_and_off_path_installations_once() {
     let npm_package = fixture
         .0
         .join("npm/lib/node_modules/@easelian/remote-device-agent");
-    let launcher = npm_package.join("rdh.cjs");
+    let launcher = npm_package.join("launcher.cjs");
     let custom_dir = fixture.0.join("off-path");
     let custom = custom_dir.join("rdh-agent");
     for dir in [&native_dir, &alias_dir, &npm_bin, &npm_package, &custom_dir] {

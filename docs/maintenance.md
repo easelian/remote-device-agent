@@ -91,15 +91,16 @@ The [launcher](../src/online_update.rs) probes the candidate's connection before
 
 Run `rdh-agent doctor` to see which executable you invoked and the startup executable
 for the selected profile. It also lists other commands found on `PATH` and in
-known installer directories, without running them. Finish managed work and stop
-the Agent before updating
-a native installation with `rdh-agent update`.
+known installer directories, without running them. An active Core-managed Agent
+uses the same online update request as the device page. The command follows
+the request for up to five minutes. A timeout does not cancel it. To update
+the installed native launcher, finish managed work and stop the Agent first.
 
 ```sh
 rdh-agent update
 ```
 
-An active Agent or pending unbind prevents the update. The updater uses the
+Pending unbind blocks both paths. Direct Gateway connections require a stopped Agent. The native installer update uses the
 newest published GitHub release, including prereleases, and proceeds only when
 its version is newer. It selects the current OS, CPU and Linux libc, bounds the
 download, checks SHA256SUMS, and executes the candidate's version check before

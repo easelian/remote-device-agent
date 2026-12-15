@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
-const source = fs.readFileSync(path.join(__dirname, 'rdh.cjs'), 'utf8');
+const source = fs.readFileSync(path.join(__dirname, 'launcher.cjs'), 'utf8');
 
 function launch(platform, arch, glibc, withReport = true, installed = true, args = ['--version', 'a b']) {
   const events = new EventEmitter();
@@ -25,7 +25,7 @@ function launch(platform, arch, glibc, withReport = true, installed = true, args
   function mockRequire(name) {
     if (name === 'node:child_process') return { spawn: (file, args, options) => { launched = { file, args, options }; return child; } };
     if (name === 'node:path') return path;
-    if (name === './package.json') return { version: '1.2.3' };
+    if (name === './package.json') return { version: '1.2.3', bin: { 'rdh-agent': 'launcher.cjs' } };
     throw new Error(`unexpected import ${name}`);
   }
   mockRequire.resolve = (name) => {
@@ -48,7 +48,7 @@ test('selects each supported platform and preserves arguments', () => {
     ['win32', 'x64', false, 'win32-x64'], ['win32', 'arm64', false, 'win32-arm64'],
   ]) {
     const { launched } = launch(os, cpu, glibc);
-    assert.equal(launched.file, path.join('/node_modules/@easelian', `remote-device-agent-${suffix}`, os === 'win32' ? 'rdh.exe' : 'rdh'));
+    assert.equal(launched.file, path.join('/node_modules/@easelian', `remote-device-agent-${suffix}`, os === 'win32' ? 'rdh-agent.exe' : 'rdh-agent'));
     assert.deepEqual(Array.from(launched.args), ['--version', 'a b']);
     assert.equal(launched.options.stdio, 'inherit');
   }
