@@ -83,9 +83,15 @@ Update the [implementation guide](browser-implementation-zhCN.md) when capabilit
 
 ### Online updates
 
-The device owner can request an update from the device page for a managed Core connection. Both standalone and npm installations need a launcher that supports handover. Install one locally if the device page asks for it. Direct Gateway connections use local updates.
+The device owner can update a standalone Agent connected to Core through the device page or `rdh-agent update`. Both use the same launcher request. If the device still has a worker-only launcher, stop it and update the installed executable locally once. npm installations use npm. Direct Gateway connections require a stopped Agent.
 
-The [launcher](../src/online_update.rs) probes the candidate's connection before pausing the serving worker. It checks the active worker's PID, process start time, version and Core connection identity before saving the selection and stopping the old worker. If the switch fails after pausing, it requests that the old worker resume. Check the connected version and run a read on the device to confirm recovery. The online update selects a worker image and leaves the installed launcher and npm package in place.
+On Linux, a previously paired standalone `rdh-agent` normally starts in one process. First pairing, tracing and a newer selected worker use a child process. After handover the foreground PID supervises the new worker until restart.
+
+If Core disconnects after a successful connection in this run, the Linux CLI can request an update while the release source is reachable. The request expires on reconnection. Active work or unacknowledged operation receipts block handover. The candidate must acquire the instance lock and pass local identity and version checks. The `installed-local` result confirms installation only. The worker continues trying to reconnect. Device-page requests and updates started while connected always require Core confirmation.
+
+The [launcher](../src/online_update.rs) verifies the download and probes Core before it pauses the idle worker. The candidate waits before dispatching new calls. The launcher checks its PID, process start time, device, version, Core connection and executable digest. It then replaces the installed executable under an installation lock. A failure before publication stops the candidate and requests that the old worker resume.
+
+The installed file determines the next launch. A legacy selected worker newer than the installation can still start. Updating to that same release verifies its digest and installs the matching file without disconnecting it. After a successful online update, `rdh-agent doctor` shows matching installed and running versions. The original launcher process keeps its version until restart. If acknowledgement fails after publication, check the installed and running versions before retrying.
 
 ### Local updates
 
@@ -93,8 +99,9 @@ Run `rdh-agent doctor` to see which executable you invoked and the startup execu
 for the selected profile. It also lists other commands found on `PATH` and in
 known installer directories, without running them. An active Core-managed Agent
 uses the same online update request as the device page. The command follows
-the request for up to five minutes. A timeout does not cancel it. To update
-the installed native launcher, finish managed work and stop the Agent first.
+the request for up to 15 minutes. After 30 seconds without a phase or byte-count change, it prints a notice. Download progress includes source, bytes and average rate. A timeout stops the local wait only. Run the command again to follow an ongoing update of this installation. The launcher keeps the eight most recent results in private storage.
+
+A failed handover reports whether the old worker resumed. If the executable was installed but activation could not be confirmed, use `rdh-agent doctor` to compare installed and running versions before retrying. A successful online update requires no manual restart.
 
 ```sh
 rdh-agent update
@@ -105,7 +112,7 @@ newest published GitHub release, including prereleases, and proceeds only when
 its version is newer. It selects the current OS, CPU and Linux libc, bounds the
 download, checks SHA256SUMS, and executes the candidate's version check before
 replacement. The binding, shared-directory settings and startup configuration
-are retained. After success, run `rdh-agent --version`, then `rdh-agent`, and confirm the
+are retained. After a stopped update, run `rdh-agent --version`, then `rdh-agent`, and confirm the
 expected device reconnects.
 
 Upgrade an npm installation with `npm install -g @easelian/remote-device-agent`.

@@ -10,8 +10,8 @@
 2. [binding/mod.rs](../src/binding/mod.rs) 解析默认绑定和 `settings.json`，提示选择共享目录，并协调实例锁。
 3. [app.rs](../src/app.rs) 组装配对、权限、审计、启动管理和连接运行时。
 4. [binding/unbind.rs](../src/binding/unbind.rs) 持久保存撤销意图，完成本地与 Hub 清理。[binding/local.rs](../src/binding/local.rs) 负责与运行中的实例协调。
-5. [self_update.rs](../src/self_update.rs) 获取并验证 Release，然后替换独立可执行文件。本机替换程序时须停止 Agent 并持有实例锁。
-6. [online_update.rs](../src/online_update.rs) 管理工作进程，核对 Core 接管状态并记录选用的程序。
+5. [self_update.rs](../src/self_update.rs) 获取并验证 Release，然后替换独立可执行文件。在线和停机更新共用安装锁。
+6. [online_update.rs](../src/online_update.rs) 管理工作进程，核对 Core 接管状态后提交安装。 [online_update](../src/online_update/) 子模块负责文件通知、工作进程与任务管理以及 Linux 断线期间的本机升级。
 
 直接运行 `rdh-agent` 启动。CLI 还接受 `unbind`、`update`、`doctor`、`--help` 和 `--version`。运行参数由本地状态解析。`system::open_browser` 处理各平台的浏览器启动；浏览器无法打开时，配对流程仍会输出验证链接。
 

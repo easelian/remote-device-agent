@@ -22,7 +22,7 @@ pub async fn launch(
     shutdown: watch::Receiver<bool>,
     stop: watch::Sender<bool>,
 ) -> Result<()> {
-    launch_with_trace(options, shutdown, stop, None).await
+    launch_with_trace(options, shutdown, stop, None, None).await
 }
 
 pub(crate) async fn launch_with_trace(
@@ -30,10 +30,14 @@ pub(crate) async fn launch_with_trace(
     shutdown: watch::Receiver<bool>,
     stop: watch::Sender<bool>,
     trace: Option<crate::trace::Trace>,
+    expected_binding: Option<&str>,
 ) -> Result<()> {
     let path = &options.config;
     let targets = std::slice::from_ref(path);
     if binding::pending_unbind(path)? {
+        if expected_binding.is_some() {
+            return Ok(());
+        }
         binding::finish_pending(path, targets).await?;
         println!(concat!(
             "Pending unbind completed. Run ",
@@ -51,6 +55,11 @@ pub(crate) async fn launch_with_trace(
     if binding::pending_unbind(path)? {
         return Ok(());
     }
+    if let Some(fingerprint) = expected_binding
+        && !crate::online_update::binding_matches(path, fingerprint)
+    {
+        return Ok(());
+    }
     let running = Arc::new(binding::Running::start(path, stop)?);
     let network = Network::from_env()?;
     let mut new_pairing = false;
@@ -66,7 +75,9 @@ pub(crate) async fn launch_with_trace(
             println!("Using saved binding: {}", config.device_id);
             config
         }
-        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(Error::Io(error))
+            if expected_binding.is_none() && error.kind() == std::io::ErrorKind::NotFound =>
+        {
             if options.roots.is_empty() {
                 return Err(Error::message("Choose a local directory before binding"));
             }
@@ -185,6 +196,8 @@ pub(crate) async fn launch_with_trace(
         );
     }
     running.status(json!({"state":"bound","device_id":config.device_id}))?;
+    crate::online_update::offline::before_connect(&running, &config, &runtime, shutdown.clone())
+        .await?;
     println!("Connecting to the Hub. Keep this terminal open; press Ctrl+C to stop.");
     let outcome = session::run_with_status(
         &network,

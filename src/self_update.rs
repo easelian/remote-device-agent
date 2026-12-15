@@ -1,5 +1,5 @@
 //! Replace the standalone executable without changing binding or startup settings.
-//! The caller must hold the profile lock and ensure the Agent is stopped.
+//! Both stopped and managed updates serialize on the canonical installation.
 use std::{
     fs,
     io::{IsTerminal, Write},
@@ -79,6 +79,7 @@ fn mirror_version(bytes: &[u8]) -> Result<String> {
 }
 
 struct ReleaseSource<'a> {
+    progress: Option<&'a crate::online_update::Progress<'a>>,
     index: &'a str,
     base: &'a str,
 }
@@ -101,6 +102,9 @@ impl ReleaseSource<'_> {
         let url = Url::parse(&format!("{}/v{version}/{file}", self.base)).unwrap();
         let source = url.host_str().unwrap_or("release server");
         if file == "SHA256SUMS" {
+            if let Some(p) = self.progress {
+                p.report("checksum", source, version, None);
+            }
             eprintln!("Fetching checksums for {version} from {source}...");
             return network.get_update(&url, limit, timeout).await;
         }
@@ -108,11 +112,18 @@ impl ReleaseSource<'_> {
             "Downloading {file} from {source} ({}s limit)...",
             timeout.as_secs()
         );
-        download_progress(network, &url, limit, timeout).await
+        download_progress(
+            network,
+            &url,
+            limit,
+            timeout,
+            self.progress.map(|p| (p, source, version)),
+        )
+        .await
     }
 }
 
-fn progress_line(bytes: usize, total: usize, elapsed: Duration) -> String {
+pub(crate) fn progress_line(bytes: usize, total: usize, elapsed: Duration) -> String {
     let mib = bytes as f64 / 1048576.0;
     let secs = elapsed.as_secs_f64();
     let rate = mib / secs.max(0.001);
@@ -142,15 +153,21 @@ async fn download_progress(
     url: &Url,
     limit: usize,
     timeout: Duration,
+    report: Option<(&crate::online_update::Progress<'_>, &str, &str)>,
 ) -> Result<Vec<u8>> {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let tty = std::io::stderr().is_terminal();
-    let period = if tty {
+    let period = if report.is_some() {
+        Duration::from_secs(1)
+    } else if tty {
         Duration::from_millis(500)
     } else {
         Duration::from_secs(10)
     };
     let started = tokio::time::Instant::now();
+    if let Some((p, source, version)) = report {
+        p.report("download", source, version, Some((0, 0, Duration::ZERO)));
+    }
     let mut timer = tokio::time::interval_at(started + period, period);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let received = AtomicUsize::new(0);
@@ -167,6 +184,26 @@ async fn download_progress(
             result=&mut transfer=>Some(result),
             _=timer.tick()=>None,
         };
+        if let Some((p, source, version)) = report {
+            if let Some(Ok(bytes)) = &result {
+                let line = progress_line(bytes.len(), bytes.len(), started.elapsed());
+                let _ = p.summary.set(format!("{source}  {version}  {line}"));
+            } else {
+                p.report(
+                    "download",
+                    source,
+                    version,
+                    Some((
+                        received.load(Relaxed),
+                        total.load(Relaxed),
+                        started.elapsed(),
+                    )),
+                );
+            }
+            if !tty && result.is_none() && !started.elapsed().as_secs().is_multiple_of(10) {
+                continue;
+            }
+        }
         let line = progress_line(
             received.load(Relaxed),
             total.load(Relaxed),
@@ -199,6 +236,9 @@ async fn select_release(
         Ok(version) => Ok((version, false)),
         Err(error) => {
             eprintln!("GitHub release lookup failed ({error}). Checking the Easelian mirror.");
+            if let Some(p) = mirror.progress {
+                p.report("lookup", "Easelian mirror", "", None);
+            }
             let bytes = mirror.index(network).await?;
             Ok((mirror_version(&bytes)?, true))
         }
@@ -291,7 +331,12 @@ impl Drop for Candidate {
     }
 }
 
-fn stage(target: &Path, bytes: &[u8], expected: &str) -> Result<Candidate> {
+fn stage_with(
+    target: &Path,
+    bytes: &[u8],
+    expected: &str,
+    create: impl FnOnce(&Path) -> Result<fs::File>,
+) -> Result<Candidate> {
     if bytes.is_empty() || bytes.len() as u64 > MAX_BINARY_BYTES {
         return Err(Error::message("Update executable has an invalid size"));
     }
@@ -306,18 +351,37 @@ fn stage(target: &Path, bytes: &[u8], expected: &str) -> Result<Candidate> {
         crate::random::hex_token::<16>()?,
         if cfg!(windows) { ".exe" } else { "" }
     ));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o700);
-    }
-    let mut file = options.open(&path)?;
+    let mut file = create(&path)?;
     let candidate = Candidate(path);
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    // Private Windows handles deny sharing, including deletion on error.
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    written?;
     Ok(candidate)
+}
+
+fn stage(target: &Path, bytes: &[u8], expected: &str) -> Result<Candidate> {
+    stage_with(target, bytes, expected, |path| {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o700);
+        }
+        Ok(options.open(path)?)
+    })
+}
+
+fn publish_worker(image: &Path, bytes: &[u8], expected: &str) -> Result<()> {
+    // A worker lives in private storage. On Windows an inherited ACL
+    // cannot satisfy the protected DACL check used before launching it.
+    #[cfg(windows)]
+    let copy = stage_with(image, bytes, expected, crate::storage::create_private_file)?;
+    #[cfg(not(windows))]
+    let copy = stage(image, bytes, expected)?;
+    fs::rename(&copy.0, image)?;
+    Ok(())
 }
 
 #[cfg(all(windows, feature = "experimental-windows-processes"))]
@@ -391,7 +455,9 @@ async fn validate_version(candidate: &Path, version: &str, bytes: &[u8]) -> Resu
         .map_err(|_| Error::message("Update executable self-check timed out"))?
 }
 
-fn replace(candidate: &Path, target: &Path) -> Result<()> {
+#[cfg(all(windows, feature = "experimental-windows-private-storage"))]
+mod backups;
+fn replace(candidate: &Path, target: &Path, _update: Option<&PreparedUpdate>) -> Result<()> {
     // Never replace a directory or follow a newly substituted symlink.
     if !fs::symlink_metadata(target)?.file_type().is_file() {
         return Err(Error::message(
@@ -401,7 +467,7 @@ fn replace(candidate: &Path, target: &Path) -> Result<()> {
     #[cfg(unix)]
     replace_unix(candidate, target, crate::storage::sync_directory)?;
     #[cfg(windows)]
-    replace_windows(candidate, target)?;
+    replace_windows(candidate, target, _update)?;
     #[cfg(not(any(unix, windows)))]
     return Err(Error::message("Executable replacement is unsupported"));
     Ok(())
@@ -480,7 +546,11 @@ fn restore_windows_backup(backup: &Path, target: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn replace_windows(candidate: &Path, target: &Path) -> Result<()> {
+fn replace_windows(
+    candidate: &Path,
+    target: &Path,
+    _update: Option<&PreparedUpdate>,
+) -> Result<()> {
     use windows_sys::Win32::{
         Foundation::ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, Storage::FileSystem::ReplaceFileW,
     };
@@ -527,6 +597,18 @@ fn replace_windows(candidate: &Path, target: &Path) -> Result<()> {
         return Err(Error::message(message));
     }
     if let Err(error) = fs::remove_file(&backup) {
+        #[cfg(feature = "experimental-windows-private-storage")]
+        if let Some(update) = _update {
+            match backups::record(update, &directory) {
+                Ok(()) => {
+                    eprintln!(
+                        "Previous executable is in use. Cleanup will be retried on the next update."
+                    );
+                    return Ok(());
+                }
+                Err(e) => eprintln!("Could not schedule backup cleanup: {e}"),
+            }
+        }
         eprintln!(
             "Updated executable installed; previous executable is retained at {} and may be removed after this command exits: {error}",
             backup.display()
@@ -538,13 +620,96 @@ fn replace_windows(candidate: &Path, target: &Path) -> Result<()> {
 
 // Preparing a replacement must leave both the running image and the installed
 // entry point intact. Dropping a prepared update removes only the candidate.
-struct PreparedUpdate {
+pub(crate) struct PreparedUpdate {
     candidate: Candidate,
     target: PathBuf,
-    version: String,
+    config: PathBuf,
+    original: String,
+    _lock: crate::profile_lock::ProfileLocks,
+    pub(crate) version: String,
+    pub(crate) digest: String,
 }
 
-async fn prepare(target: PathBuf, current: &str) -> Result<Option<PreparedUpdate>> {
+pub(crate) fn digest(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn verify_target(config: &Path, target: &Path, original: &str) -> Result<()> {
+    let required = if cfg!(windows) {
+        concat!(env!("RDH_COMMAND"), ".exe")
+    } else {
+        crate::COMMAND
+    };
+    if crate::installation::npm_managed_at(target) {
+        return Err(Error::message(
+            "This Agent is managed by npm. Run npm install -g @easelian/remote-device-agent to upgrade.",
+        ));
+    }
+    if target.file_name() != Some(std::ffi::OsStr::new(required)) {
+        return Err(Error::message(format!(
+            "Install the executable as {required} before updating"
+        )));
+    }
+    if target.canonicalize()? != target || digest(target)? != original {
+        return Err(Error::message(
+            "Agent installation changed. Restart before updating.",
+        ));
+    }
+    if let Some(binding) = crate::startup::diagnostic_binding(config)?
+        && crate::startup::diagnostic_executable(config, &binding)?.canonicalize()? != target
+    {
+        return Err(Error::message(
+            "Automatic startup uses another installation. Check doctor before updating.",
+        ));
+    }
+    if crate::binding::pending_unbind(config)? {
+        return Err(Error::message("Cannot update while unbind is pending"));
+    }
+    Ok(())
+}
+
+impl PreparedUpdate {
+    // Run a private copy. The verified staging file remains beside the real
+    // executable, even when the profile is on another filesystem.
+    pub(crate) fn worker_image(&self, root: &Path) -> Result<PathBuf> {
+        let image = root.join(format!(
+            "rdh-{}-{}{}",
+            self.version,
+            crate::random::hex_token::<8>()?,
+            std::env::consts::EXE_SUFFIX
+        ));
+        publish_worker(&image, &fs::read(&self.candidate.0)?, &self.digest)?;
+        Ok(image)
+    }
+
+    pub(crate) fn commit(&self, check: impl FnOnce() -> Result<()>) -> Result<()> {
+        let _intent =
+            crate::binding::acquire(&[crate::binding::sidecar(&self.config, ".unbind-command")])?;
+        verify_target(&self.config, &self.target, &self.original)?;
+        if digest(&self.candidate.0)? != self.digest {
+            return Err(Error::message("Staged Agent changed before installation"));
+        }
+        check()?;
+        replace(&self.candidate.0, &self.target, Some(self))
+    }
+}
+
+pub(crate) async fn prepare(
+    config: &Path,
+    target: &Path,
+    original: &str,
+    current: &str,
+    progress: Option<&crate::online_update::Progress<'_>>,
+) -> Result<Option<PreparedUpdate>> {
+    let lock = crate::binding::acquire(&[target.to_owned()])?;
+    verify_target(config, target, original)?;
+    #[cfg(all(windows, feature = "experimental-windows-private-storage"))]
+    if let Err(e) = backups::cleanup(config, target) {
+        eprintln!("Cannot clean previous executables: {e}");
+    }
     eprintln!("Checking GitHub for updates (current {current})...");
     let platform = platform()?;
     if std::env::var_os("RDH_USE_ENV_PROXY").is_none_or(|v| v != "1")
@@ -558,6 +723,7 @@ async fn prepare(target: PathBuf, current: &str) -> Result<Option<PreparedUpdate
     }
     let network = Network::for_update()?;
     let github = ReleaseSource {
+        progress,
         index: RELEASE_API,
         base: RELEASE_BASE,
     };
@@ -567,6 +733,7 @@ async fn prepare(target: PathBuf, current: &str) -> Result<Option<PreparedUpdate
     );
     let mirror_index = format!("{mirror_base}/latest.json");
     let mirror = ReleaseSource {
+        progress,
         index: &mirror_index,
         base: &mirror_base,
     };
@@ -580,59 +747,59 @@ async fn prepare(target: PathBuf, current: &str) -> Result<Option<PreparedUpdate
     );
     let (bytes, expected) =
         download_release(&network, &github, &mirror, &version, &name, use_mirror).await?;
+    if let Some(p) = progress {
+        p.report(
+            "verification",
+            if use_mirror { "mirror" } else { "release" },
+            &version,
+            None,
+        );
+    }
     eprintln!("Verifying SHA-256 and Agent version {version}...");
-    let candidate = stage(&target, &bytes, &expected)?;
+    let candidate = stage(target, &bytes, &expected)?;
     validate_version(&candidate.0, &version, &bytes).await?;
     Ok(Some(PreparedUpdate {
         candidate,
-        target,
+        target: target.to_owned(),
         version,
+        digest: expected,
+        config: config.to_owned(),
+        original: original.to_owned(),
+        _lock: lock,
     }))
-}
-
-/// Keep managed installations intact; the supervisor selects a verified image
-/// in private device storage only after its first Core activation.
-pub(crate) async fn prepare_online(
-    root: &Path,
-    current: &str,
-) -> Result<Option<(String, PathBuf)>> {
-    let Some(update) = prepare(root.join("worker"), current).await? else {
-        return Ok(None);
-    };
-    let image = root.join(format!(
-        "rdh-{}-{}{}",
-        update.version,
-        crate::random::hex_token::<8>()?,
-        std::env::consts::EXE_SUFFIX
-    ));
-    fs::rename(&update.candidate.0, &image)?;
-    #[cfg(unix)]
-    crate::storage::sync_directory(&fs::File::open(root)?)?;
-    Ok(Some((update.version, image)))
 }
 
 /// Install a verified release when invoked by the stopped-Agent CLI.
 pub async fn run() -> Result<()> {
+    let config = crate::binding::prepare_options(false)?.config;
     let target = std::env::current_exe()?.canonicalize()?;
-    let required = if cfg!(windows) {
-        concat!(env!("RDH_COMMAND"), ".exe")
-    } else {
-        crate::COMMAND
-    };
-    if target.file_name() != Some(std::ffi::OsStr::new(required)) {
-        return Err(Error::message(format!(
-            "Install the executable as {required} before updating"
-        )));
-    }
-    let Some(update) = prepare(target, env!("CARGO_PKG_VERSION")).await? else {
+    let original = digest(&target)?;
+    let (selected, floor) =
+        crate::online_update::selected(&crate::binding::sidecar(&config, ".updates"))?;
+    let Some(update) =
+        prepare(&config, &target, &original, env!("CARGO_PKG_VERSION"), None).await?
+    else {
+        if selected != target {
+            return Err(Error::message(
+                "A newer worker is selected. The release source cannot update this installation yet.",
+            ));
+        }
         println!(
             "Already running {}; no update needed.",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
     };
+    if selected != target
+        && (compare_versions(&update.version, &floor)?.is_lt()
+            || (update.version == floor && digest(&selected)? != update.digest))
+    {
+        return Err(Error::message(
+            "The release is older than or differs from the selected Agent",
+        ));
+    }
     eprintln!("Installing Agent {}...", update.version);
-    replace(&update.candidate.0, &update.target)?;
+    update.commit(|| Ok(()))?;
     println!(
         "Updated to {}. Run {} to start the Agent.",
         update.version,
@@ -644,6 +811,48 @@ pub async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn install_guard_rejects_intervening_changes_and_failed_activation() {
+        let root = std::env::temp_dir().join(format!(
+            "rdh-install-{}",
+            crate::random::hex_token::<12>().unwrap()
+        ));
+        crate::storage::create_private_dir(&root).unwrap();
+        let target = root.join(crate::COMMAND);
+        let config = root.join("device.json");
+        fs::write(&target, b"old").unwrap();
+        let expected = format!("{:x}", Sha256::digest(b"next"));
+        let update = PreparedUpdate {
+            candidate: stage(&target, b"next", &expected).unwrap(),
+            target: target.clone(),
+            config: config.clone(),
+            version: "1.0.1".into(),
+            original: digest(&target).unwrap(),
+            digest: expected,
+            _lock: crate::binding::acquire(std::slice::from_ref(&target)).unwrap(),
+        };
+        assert!(crate::binding::acquire(std::slice::from_ref(&target)).is_err());
+        assert!(
+            update
+                .commit(|| Err(Error::message("candidate unavailable")))
+                .is_err()
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        fs::write(&target, b"external").unwrap();
+        assert!(update.commit(|| Ok(())).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"external");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&update.candidate.0, b"changed").unwrap();
+        assert!(update.commit(|| Ok(())).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        fs::write(&update.candidate.0, b"next").unwrap();
+        update.commit(|| Ok(())).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"next");
+        drop(update);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn progress_handles_unknown_and_known_download_sizes() {
@@ -730,7 +939,7 @@ mod tests {
             }
         });
         let network = Network::new(None, None, "", None).unwrap();
-        let data = download_progress(&network, &url, 1048576, Duration::from_secs(6))
+        let data = download_progress(&network, &url, 1048576, Duration::from_secs(6), None)
             .await
             .unwrap();
         server.await.unwrap();
@@ -762,10 +971,12 @@ mod tests {
         ])
         .await;
         let github = ReleaseSource {
+            progress: None,
             index: &format!("{url}/github/index"),
             base: &format!("{url}/github"),
         };
         let mirror = ReleaseSource {
+            progress: None,
             index: &format!("{url}/mirror/latest.json"),
             base: &format!("{url}/mirror"),
         };
@@ -818,10 +1029,12 @@ mod tests {
             }
             let (url, server) = update_fixture(responses).await;
             let github = ReleaseSource {
+                progress: None,
                 index: "",
                 base: &format!("{url}/github"),
             };
             let mirror = ReleaseSource {
+                progress: None,
                 index: "",
                 base: &format!("{url}/mirror"),
             };
@@ -862,7 +1075,7 @@ mod tests {
         drop(candidate);
         assert_eq!(fs::read(&target).unwrap(), b"original");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-        assert!(replace(&dir.join("missing"), &target).is_err());
+        assert!(replace(&dir.join("missing"), &target, None).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"original");
         fs::remove_dir_all(dir).unwrap();
     }
@@ -878,7 +1091,7 @@ mod tests {
         fs::write(&target, b"original").unwrap();
         let bytes = b"replacement";
         let candidate = stage(&target, bytes, &format!("{:x}", Sha256::digest(bytes))).unwrap();
-        replace(&candidate.0, &target).unwrap();
+        replace(&candidate.0, &target, None).unwrap();
         assert_eq!(fs::read(&target).unwrap(), bytes);
         drop(candidate);
         fs::remove_dir_all(dir).unwrap();
@@ -997,6 +1210,31 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(all(windows, feature = "experimental-windows-private-storage"))]
+    #[test]
+    fn published_worker_has_private_permissions_and_runs() {
+        let root = std::env::temp_dir().join(format!(
+            "rdh-worker-{}",
+            crate::random::hex_token::<12>().unwrap()
+        ));
+        crate::storage::create_private_dir(&root).unwrap();
+        let image = root.join("worker.exe");
+        let bytes = fs::read(std::env::current_exe().unwrap()).unwrap();
+        let expected = format!("{:x}", Sha256::digest(&bytes));
+        publish_worker(&image, &bytes, &expected).unwrap();
+        crate::storage::private_metadata(&image, false).unwrap();
+        assert_eq!(digest(&image).unwrap(), expected);
+        assert!(
+            std::process::Command::new(&image)
+                .arg("--list")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        clean_windows_fixture(&root);
+    }
+
     #[cfg(windows)]
     #[test]
     fn denied_windows_replacement_preserves_original_and_settings() {
@@ -1018,7 +1256,7 @@ mod tests {
             .unwrap();
         let bytes = b"replacement";
         let candidate = stage(&target, bytes, &format!("{:x}", Sha256::digest(bytes))).unwrap();
-        assert!(replace(&candidate.0, &target).is_err());
+        assert!(replace(&candidate.0, &target, None).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"original");
         assert_eq!(fs::read(dir.join("binding.json")).unwrap(), b"binding");
         assert_eq!(fs::read(dir.join("startup")).unwrap(), b"startup");
@@ -1085,7 +1323,32 @@ mod tests {
                 .status
                 .success()
         );
-        fs::remove_dir_all(dir).unwrap();
+        clean_windows_fixture(&dir);
+    }
+
+    #[cfg(windows)]
+    fn clean_windows_fixture(dir: &Path) {
+        // Windows can briefly deny deletion even after a copy exits.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut delay = Duration::from_millis(50);
+        for attempt in 1.. {
+            match fs::remove_dir_all(dir) {
+                Ok(()) => break,
+                Err(error)
+                    if matches!(error.raw_os_error(), Some(5 | 32 | 145))
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(
+                        delay.min(deadline.saturating_duration_since(std::time::Instant::now())),
+                    );
+                    delay = (delay * 2).min(Duration::from_millis(500));
+                }
+                Err(error) => panic!(
+                    "Cannot clean {} after {attempt} attempts: {error}",
+                    dir.display()
+                ),
+            }
+        }
     }
 
     #[cfg(windows)]
@@ -1105,7 +1368,7 @@ mod tests {
         // the replacement from the image that is currently running.
         bytes.extend_from_slice(b"\nrdh-updated-image-fixture\n");
         let candidate = stage(&target, &bytes, &format!("{:x}", Sha256::digest(&bytes))).unwrap();
-        replace(&candidate.0, &target).unwrap();
+        replace(&candidate.0, &target, None).unwrap();
         assert_eq!(fs::read(&target).unwrap(), bytes);
         fs::write(
             target.parent().unwrap().join("replacement-confirmed"),
