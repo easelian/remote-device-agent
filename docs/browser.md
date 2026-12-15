@@ -1,25 +1,24 @@
-# Browser tasks on a remote device
+# Browser tasks and tools
 
-English | [简体中文](browser-zhCN.md)
+English | [简体中文](browser-zhCN.md) · [README](../README.md)
 
-Use a connected AI client to read and interact with websites from a supported Linux x86_64 device, sign in through the same remote browser, and retrieve supported files. This preview feature is disabled by default. This guide applies to Agent builds reporting `capabilities.browser.version = 1` and the matching Gate, Core and Business web builds. The [implementation guide](browser-implementation-zhCN.md) maps the implementation to its source modules.
+[Setup](#enable-browser-sessions) · [Site policy](#choose-which-sites-may-be-opened) · [Human control](#sign-in-and-return-to-the-ai) · [Files](#keep-a-login-or-transfer-a-file) · [Tool reference](#browser-tools)
 
-For Server operators, set Core's `http.browser_user_url` to the user website's
-origin, allow `browser:control` in Gate's web actions, and apply the matching Auth
-application-access contract with the `device-browser` purpose. The Server example
-configurations contain these settings. The Agent release does not deploy the
-matching services.
+Use a remote browser to read websites, sign in yourself and let an AI client continue in the same session. This preview is off by default.
 
-Only the device owner with an active Pro pass or subscription can use the browser. Enable it on the device page and in the local policy. Shared members have no browser access. A session requires a Linux x86_64 Agent built with `experimental-browser-bidi`. Setting `browser.capability_v2` to `false` disables sessions. Other builds report `platform_or_build_unsupported`.
+- Only the device owner with an active Pro pass or subscription can use the browser. Shared members cannot.
+- Use an official Linux x86_64 release or build with `experimental-browser-bidi` on Linux x86_64. Default Cargo builds omit this feature. Check `device_info.capabilities.browser.available` and `reason`. A capability version of 1 alone does not establish availability.
+- Unsupported builds report `platform_or_build_unsupported`. Setting `browser.capability_v2` to `false` disables sessions.
 
 ## Enable browser sessions
 
 Install Chromium or configure a Firefox executable on the supported Linux device. The Agent launches the selected browser with a private profile.
 
 1. Run `rdh-agent` normally and complete device binding if needed. Its terminal output shows `AI browser sessions` and the exact `Local browser policy` path. A bound device keeps its existing identity.
-2. Stop the Agent. Edit or create the policy file owned by the Agent user with mode `0600`. Preserve other settings and add the `browser` object below. See [Hardening](hardening.md#policy-file).
-3. Set `executable` to an absolute Chromium path or use automatic detection. Set `firefox_executable` for Firefox. The first session checks whether the browser can launch. Configure [browser proxy settings](browser-ai-interface-zhCN.md#经代理上网的设备) locally if needed.
-4. Start the same `rdh-agent` again. In the device page, the browser status explains whether it is disabled, unsupported, missing or enabled. Your AI client can also check `device_info.capabilities.browser`. File and shell permissions are separate; browser use does not require enabling shell or general file writes.
+2. Stop the Agent. Edit or create the policy file owned by the Agent user with mode `0600`. Preserve other settings and add the `browser` object below. See [Hardening](configuration.md#policy-file).
+3. Set `executable` to an absolute Chromium path or use automatic detection. Set `firefox_executable` for Firefox. The first session checks whether the browser can launch. See [Browser proxy](#browser-proxy) if needed.
+4. Restart `rdh-agent`. As the owner, enable browser access on the [device page](https://rdh.easelian.com/devices).
+5. Check `device_info.capabilities.browser.available`. If false, check `reason` and `v2.backends` for each browser. You do not need general file write or Shell permission.
 
 This is a complete policy only when no other local settings are needed. The three optional features are disabled here; change each to `true` only when you want it:
 
@@ -43,7 +42,30 @@ Automatic detection checks these locations in order; an explicit `executable` mu
 
 The Agent does not install a browser. Browser traffic uses the device network. Shared file roots do not restrict reachable websites.
 
+## Browser proxy
+
+Only Chromium uses this setting. For a device that requires a proxy, merge the `proxy` field into the existing `browser` object in the local version 1 policy. The browser does not use the Agent’s environment proxy settings.
+
+```json
+{
+  "version": 1,
+  "browser": {
+    "enabled": true,
+    "proxy": {
+      "server": "http://10.0.0.1:3128",
+      "bypass": [".corp.example", "10.0.0.0/8"]
+    }
+  }
+}
+```
+
+Use an HTTP or SOCKS5 proxy with a host and port. Credentials are unsupported. `bypass` accepts up to 64 hosts, suffixes, addresses or ranges. Localhost always connects directly. Configure only a trusted proxy on the device, as browser traffic passes through it. Restart the Agent after editing.
+
+Site checks still apply before navigation. If local resolution fails, the proxy can resolve names outside `bypass`. Direct destinations must resolve locally. Chromium can report `net::ERR_PROXY_CONNECTION_FAILED` if it cannot reach the proxy.
+
 ## Choose which sites may be opened
+
+**Setting `private_networks` to `deny` currently disables all browser sessions (`browser_policy_unsupported`).**
 
 By default a browser session opens any public site, sites on your private network and sites on the device itself. Addresses of cloud metadata services and link-local addresses (`169.254.0.0/16`, `fe80::/10`) are refused: a page has no ordinary reason to open them, and some clouds hand out credentials there. To change this, add a `sites` object to `browser` in the policy file:
 
@@ -90,32 +112,20 @@ Shell permission and browser sessions are separate switches. When a device has b
 | Value | Meaning |
 | --- | --- |
 | `allow` (default) | Shell and browser access can coexist. |
-| `sandboxed_only` | Browser sessions are offered beside a shell only while shell commands run in the [sandbox](hardening.md#shell-sandbox). The sandbox hides the browser's storage and the policy file from them. |
+| `sandboxed_only` | Browser sessions are offered beside a shell only while shell commands run in the [sandbox](configuration.md#shell-sandbox). The sandbox hides the browser's storage and the policy file from them. |
 | `deny` | Browser sessions are not offered while the device has a shell. |
 
 When a shell conflicts with this policy, it remains available and the browser reports `shell_not_sandboxed` or `shell_enabled`. Devices without a shell are unaffected.
 
 When the Agent starts with both enabled, it prints what that means. `device_info.capabilities.browser.shell` reports whether a shell is enabled, whether it is sandboxed, and the value in effect.
 
-Know its limits. With `allow`, nothing stops a misled AI from running a command. `sandboxed_only` keeps commands away from the browser's storage and the policy; with `sandbox.network` set to `true`, a command can still reach your network.
+With `allow`, site policy does not restrict Shell commands. `sandboxed_only` keeps commands away from the browser's storage and the policy; with `sandbox.network` set to `true`, a command can still reach your network.
 
 ## Start and verify a task
 
-Ask your connected AI client to use the specific device and website, for example: “On my test device, open the development site, read the pending records, and report which pages you covered.” Identify the device first if its name is ambiguous.
+Ask the assistant to name the device, open a site and report what it read. Check how much of the page was covered before concluding that a record is missing. For an ambiguous target, read the candidates first. For uncertain input, check the receipt and page before retrying.
 
-`browser_do` executes page steps in order. `browser_read` reads a page, tabs, sessions or diagnostics. `browser_see` returns a screenshot. `browser_files` lists downloads and one-use upload approvals. See the [browser tool reference](browser-ai-interface-zhCN.md).
-
-When restricting `allowed_operations`, enable `browser_read` alongside `browser_do`. Include `browser_human` for human takeover and file approvals.
-
-Normal text fields, native single-select controls, checkboxes, links, buttons, page scrolling, tabs and supported frames are available. A date, a time, a colour and a slider are filled with a value in the form that field holds, such as `2026-03-04`, `09:30`, `#ff8800` or `7`. The AI cannot fill a password field: the step fails with `browser_sensitive_input` and the text is not sent to the page. Enter passwords and verification codes on the human page, not in AI tool arguments.
-
-A step names its element, for example "`Approve` in the row of `Order C1`". When the description fits several elements, the reply lists the candidates and the step is not carried out. The reply to each step says which part of the page changed. After a failed step the following steps are not carried out. When the outcome of a step is unknown, the reply says so and the page may have received the input: check the page with `browser_read` before doing anything else, and do not simply repeat the step.
-
-A read can cover part of a page: `find` returns the places that hold a text, and `filter` limits the read to controls. When a long page was not read to its end, the reply says how to read on; an incomplete read does not prove that a record is absent. A page can change while it is read, and the reader does not freeze a site that keeps changing into one moment.
-
-For a canvas or closed shadow component, take a screenshot with `browser_see` and use `{"at":[x,y]}` once while the frame remains unchanged. If the target is uncertain, hand control to the user.
-
-`browser_do` is a write and needs an operation receipt. Integrations can reserve and save an ID with `prepare_operation` before the call, so that the same operation can be queried if the response is lost. Core prepares one when the ID is omitted. After the browser acknowledges input, the result on the site still has to be checked.
+If using `allowed_operations`, allow `browser_read` with `browser_do`, and `browser_human` for takeover and file approvals. Enter passwords and verification codes yourself during takeover.
 
 ## Sign in and return to the AI
 
@@ -129,7 +139,7 @@ If an input result is uncertain, the page stops further input. Use **Check brows
 
 ## Keep a login or transfer a file
 
-Sessions use temporary profiles by default. With `browser.persistent_profiles` enabled, supply `"profile":"work"` on an `open` step to create or reuse a named profile. Use `browser_read` with `"what":"profiles"` to list profiles and `{"delete_profile":"work"}` to remove an unused profile.
+Sessions use temporary profiles by default. With `browser.persistent_profiles` enabled, supply `"profile":"work"` on an `open` step that creates a session to create or reuse a named profile. Use `browser_read` with `"what":"profiles"` to list profiles and `{"delete_profile":"work"}` to remove an unused profile.
 
 With `downloads` enabled, supported HTTP document attachments appear in `browser_files` and **Browser files**. Save them from the authenticated page. Each download must have an explicit length, status 200 and no content compression. Blob and streaming downloads without a length are unsupported. File bytes are not returned to the AI.
 
@@ -138,10 +148,105 @@ With `uploads` enabled and `file_authorization` version 1 available, use `files_
 ## Limits and cleanup
 
 - At most two sessions and eight tabs per session. Sessions close after ten idle minutes; disconnected sessions pause and close after the Agent's five-minute offline grace.
-- Temporary browser profiles are removed when their owned processes stop. Named profiles persist until explicitly deleted; at most sixteen are stored per device binding. Profile/cache disk usage and browser memory do not have a hard quota.
+- Temporary browser profiles are removed when their owned processes stop. Named profiles persist until explicitly deleted; each device binding stores up to 16 for Chromium and 16 for Firefox. Profile/cache disk usage and browser memory do not have a hard quota.
 - File staging allows 32 MiB per file, 128 MiB in total and sixteen entries shared by uploads and downloads. Completed downloads expire after 24 hours. Consumed upload copies expire no later than 24 hours after creation. Closing a session does not remove completed downloads.
 - Confirmed unbinding removes this binding's private browser profiles and artifacts after owned work stops. If cleanup cannot be confirmed, unbinding remains pending and retains the binding record for retry. Other bindings and local downloads are unaffected.
 - Restarting the Agent discards unfinished downloads and staged uploads. Sessions and website actions are not replayed. If cleanup is pending, verify that the owned browser processes have exited before reusing a profile.
 - `.rdh-browser` is private Agent storage, excluded from file reads, writes, listings, searches and configured roots. Matching ignores case; Windows also checks normalized directory paths to reject short-name aliases. Shell permission still grants the Agent OS user's authority; this exclusion is not a shell sandbox or a boundary against that same OS account.
 
-See the [implementation guide](browser-implementation-zhCN.md) for source ownership. Validate image rendering, task continuation, performance and usability with the intended AI host, operating system and browser. First-use permission configuration and browser installation are currently local steps; the web page reports readiness and recovers existing sessions.
+## Browser tools
+
+All four tools require `device_id` from `list_devices`. Start with this `browser_read` call. Replace the ID before use.
+
+```json
+{"device_id":"YOUR_DEVICE_ID","what":"sessions"}
+```
+
+### Run steps with `browser_do`
+
+The following examples omit `device_id`. To recover a write later, reserve an `operation_id` with `prepare_operation` before the call and check `get_operation_status` if the reply is lost.
+
+```json
+{"steps": [
+  {"open": "https://shop.example/orders"},
+  {"click": {"name": "Next page"}},
+  {"click": {"name": "Approve", "in": "Order P07"}}
+]}
+```
+
+A call runs up to 16 steps in order. The first failure stops the remaining steps.
+
+| Parameter | Meaning |
+| --- | --- |
+| `steps` | Required list of steps |
+| `session` | Session ID prefix. Omit for a single session or use `"new"` to create another with `open`. See [Sessions and tabs](#sessions-and-tabs) |
+| `tab` | Switch to this tab before running the steps. See [Sessions and tabs](#sessions-and-tabs) |
+| `read` | `changes` by default, `page` or `none`. See [Replies](#replies) |
+
+### Step reference
+
+Use one verb per step. Replace example addresses and references with actual values.
+
+| Task | Step |
+| --- | --- |
+| Navigate | `{"open":"https://example.org"}`. Add `profile` or `browser` only when opening a session |
+| Pointer | `click`, `hover` or `drag` with a target. Add `to` for drag. Click accepts `count: 2` or `button: "right"` separately |
+| Form | `fill` or `paste` with `text`, `select` with `value`, `check` with optional `on`, `upload` with `grant` |
+| Keyboard | `{"press":"Enter","on":"r41886"}`. Optional `modifiers` also work with click |
+| Scroll or wait | `{"scroll":500}` with optional `in`, `{"wait":{"text":"Saved"}}` or `{"wait":{"url":"orders"}}` |
+| Dialog or tab | `dialog` accepts `accept` or `dismiss`. `tab` accepts `new`, `close` or a tab ID |
+| Control | `{"pause":true}`, `{"resume":true}` after handback, or `{"close":true}` |
+| Remove saved profile | `{"delete_profile":"work"}`. Add `"browser":"firefox"` for Firefox |
+
+### Targets
+
+Use the reference from the previous reply, such as `"r41886"`, a screenshot position or a description.
+
+A position `{"at":[x,y]}` with optional `"frame":"vfrm_…"` is single-use after `browser_see`. Only canvas or closed shadow components accept coordinate click, hover or drag. The frame must be at most 30 seconds old with unchanged viewport, scroll, image digest and visual revision. Use names or references on ordinary DOM controls.
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Control name or current value of an unnamed control. Omit with a unique role |
+| `in` | Text in the same record, such as an order number |
+| `role` | For example `button`, `link`, `textbox` or `text` for the text itself |
+| `nth` | One-based position among remaining matches |
+
+Match names exactly first, then ignore case, then try substrings. Use `in` or `role` to distinguish candidates. After a redraw, a reference must still identify a unique element with the same kind, name and record. Read again on `browser_stale_reference`.
+
+### Replies
+
+`changed:` shows new references. `(no visible change)` means the browser accepted the action without visible changes. Check the site before repeating it. A ✗ marks the failing step. A dialog stops later steps until `dialog` or `close`. For `unknown`, check the receipt and page. For `browser_sensitive_input`, pause for the user.
+
+### Sessions and tabs
+
+Without a session, `open` creates one. Otherwise it navigates the current tab. For separate logins pass `"session":"new"` at the call level. Each session has a separate browser process and window. With multiple sessions select one or expect `browser_session_ambiguous`. `browser_read` with `what: "sessions"` or `what: "tabs"` can list across sessions.
+
+A new tab becomes active. Use its ID or unique prefix to switch. `browser_read` and `browser_see` can inspect another tab without switching. Switching tabs or returning from human control resets diagnostics.
+
+### `browser_read` page and diagnostics
+
+```json
+{"find": "Order G1500"}
+```
+
+| Parameter | Meaning |
+| --- | --- |
+| `what` | `page` by default, `tabs`, `sessions`, `profiles`, `console`, `network`, `styles` or `performance` |
+| `find` | Keep matching text |
+| `filter` | `interactive` for controls, `viewport` for the visible area, `text` with `find` for controls and the smallest matching text elements with refs. `changes` shows added and removed lines since the last complete read of this tab or `(unchanged since last read)`. Diagnostics accept `errors` for console or `failed` for network |
+| `more` | Continue from the previous `more:` value |
+| `max_chars` | MCP accepts 500–64,000. Pages default to 20,000 with a floor of 1,024. Console and network default to 4,000 |
+| `session` | As for `browser_do`, except `"new"` |
+| `tab` | Read a page without switching. Diagnostics use only the active tab |
+
+The first line is the title and address. If more content remains, use the continuation on the last line, for example `more: <value> (42% read)`.
+
+Use `console` or `network` and pass an entry ID in `find` to inspect errors. Use `styles` with `find` to check a covered element and `performance` to inspect load timing. Diagnostics may include private URLs and error text.
+
+### `browser_see` screenshots
+
+Use optional `session` and `tab` to capture a viewport for canvas or visual tasks.
+
+### `browser_files` and approval
+
+List downloads and one-use approvals. Signed-in users can read or delete files and cancel downloads on the file page. Supply the approved `file_grant_id` as `grant` on `upload`. Selection alone may send content. See [File transfer](#keep-a-login-or-transfer-a-file).

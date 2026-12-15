@@ -1,21 +1,24 @@
-# 在远程设备上操作网页
+# 浏览器任务与工具
 
-[English](browser.md) | 简体中文
+[English](browser.md) | 简体中文 · [README](../README-zhCN.md)
 
-通过已连接 RDH 的 AI 客户端，可以在受支持且已绑定的 Linux x86_64 设备上读取和操作网页，在同一个浏览器中人工登录，并取得受支持的文件。浏览器能力为预览功能，默认关闭。本指南适用于报告 `capabilities.browser.version = 1` 的 Agent，以及配套的 Gate、Core 和 Business 网页构建。模块职责和源码位置见[浏览器实现与维护](browser-implementation-zhCN.md)。
+[启用浏览器](#启用浏览器) · [站点策略](#限定可以打开的站点) · [人工接管](#人工登录与交回-ai) · [文件传输](#保留登录与传输文件) · [工具参考](#浏览器工具)
 
-服务端需将 Core 的 `http.browser_user_url` 设为用户网站的 origin，在 Gate 的网页登录动作列表允许 `browser:control`，并应用包含 `device-browser` 用途的配套 Auth application-access 契约。Server 示例配置已包含这些设置；发布 Agent 不会部署配套服务。
+在远程设备上打开网页，需要登录时由你接管，再让 AI 客户端在同一会话中继续。此预览功能默认关闭。
 
-远程浏览器仅供有效 Pro 期内的设备所有者使用，单次购买和订阅均可。所有者须在设备页和本地策略中开启浏览器。共享成员无权使用。会话需要启用 `experimental-browser-bidi` 的 Linux x86_64 Agent。将 `browser.capability_v2` 设为 `false` 会关闭会话。其他平台或构建报告 `platform_or_build_unsupported`。
+- 仅有效 Pro 期内的设备所有者可用，单次购买和订阅均可。共享成员无权使用。
+- 使用官方 Linux x86_64 发布版，或在 Linux x86_64 构建时启用 `experimental-browser-bidi`。Cargo 默认构建不含此功能。核对 `device_info.capabilities.browser.available` 和 `reason`，仅凭能力版本为 1 无法判断是否可用。
+- 不支持的构建会报告 `platform_or_build_unsupported`。将 `browser.capability_v2` 设为 `false` 会禁用会话。
 
 ## 启用浏览器
 
 在受支持的 Linux 设备上安装 Chromium，或配置 Firefox 可执行文件。Agent 使用独立的浏览器资料目录启动选定的浏览器。
 
 1. 正常运行 `rdh-agent`，按需完成设备绑定。终端会显示 `AI browser sessions` 和确切的 `Local browser policy` 路径；已绑定设备继续使用原身份。
-2. 停止 Agent，编辑或新建策略文件。文件归 Agent 用户所有，权限设为 `0600`。保留其他设置，添加下方的 `browser` 对象。详见[本地策略文件](hardening.md#policy-file)。
-3. 用 `executable` 指定 Chromium 的绝对路径，或按下表自动查找。Firefox 路径用 `firefox_executable` 指定。首次创建会话时检查浏览器能否启动。需要代理时设置[浏览器代理](browser-ai-interface-zhCN.md#经代理上网的设备)。
-4. 重新运行同一个 `rdh-agent`。设备页面会显示浏览器未启用、不支持、未安装或已启用；AI 也可以读取 `device_info.capabilities.browser`。浏览器权限独立于文件和 shell 权限，不需要为此开启 shell 或通用文件写入。
+2. 停止 Agent，编辑或新建策略文件。文件归 Agent 用户所有，权限设为 `0600`。保留其他设置，添加下方的 `browser` 对象。详见[本地策略文件](configuration-zhCN.md#策略文件)。
+3. 用 `executable` 指定 Chromium 的绝对路径，或按下表自动查找。Firefox 路径用 `firefox_executable` 指定。首次创建会话时检查浏览器能否启动。需要代理时见[浏览器代理](#浏览器代理)。
+4. 重新启动 `rdh-agent`。以所有者身份在[设备页](https://rdh.easelian.com/devices)开启浏览器权限。
+5. 检查 `device_info.capabilities.browser.available`。若为 false，查看 `reason` 与 `v2.backends` 中各浏览器的状态。浏览器操作不需要通用文件写入或 Shell 权限。
 
 下面的完整策略适用于没有其他本地设置的情况。三个可选功能均关闭，需要时分别改为 `true`；已有策略文件只合并 `browser` 字段，不覆盖其他设置。
 
@@ -39,7 +42,30 @@
 
 Agent 不会自动安装浏览器。浏览器请求使用远程设备的网络，共享文件目录不限制可访问的网站。
 
+## 浏览器代理
+
+仅 Chromium 使用此设置。设备需要代理时，请把 `proxy` 字段合并到本地版本 1 策略已有的 `browser` 对象中。浏览器不使用 Agent 的环境代理设置。
+
+```json
+{
+  "version": 1,
+  "browser": {
+    "enabled": true,
+    "proxy": {
+      "server": "http://10.0.0.1:3128",
+      "bypass": [".corp.example", "10.0.0.0/8"]
+    }
+  }
+}
+```
+
+使用含主机和端口的 HTTP 或 SOCKS5 代理，不支持认证。`bypass` 最多接受 64 项主机、后缀、地址或网段。本机地址始终直连。代理可能接触浏览器的网络流量，请在本机设置可信代理，修改后重启 Agent。
+
+导航前仍会执行站点检查。本机解析失败时，代理可解析 `bypass` 之外的主机。直连目标必须能在本地解析。代理不可达时 Chromium 可能返回 `net::ERR_PROXY_CONNECTION_FAILED`。
+
 ## 限定可以打开的站点
+
+**当前将 `private_networks` 设为 `deny` 会关闭所有浏览器会话（`browser_policy_unsupported`）。**
 
 默认情况下，浏览器会话可以打开任何公网站点、内网站点和设备本机上的站点。云元数据服务的地址和链路本地地址（`169.254.0.0/16`、`fe80::/10`）会被拒绝：网页没有正常理由去打开它们，而有些云会在那里发放凭证。要改变这些规则，在策略文件的 `browser` 下加一个 `sites` 对象：
 
@@ -75,7 +101,7 @@ Agent 不会自动安装浏览器。浏览器请求使用远程设备的网络�
 
 - 导航策略不覆盖页面自行发起的图片、脚本和 `fetch` 请求。
 - Agent 按本机解析到的地址判断。浏览器再次解析主机名时可能得到不同的地址。
-- 默认设置下，被网页误导的 AI 仍然到得了你的内网。设备开了 shell 权限时，AI 不经过浏览器也到得了。
+- 默认设置下，被网页误导的 AI 仍可访问内网。设备开了 shell 权限时，AI 也可以通过 Shell 访问内网。
 
 ## 决定 shell 与浏览器能否同时提供
 
@@ -86,32 +112,20 @@ shell 权限和浏览器会话是两个独立的开关。设备两者都开时�
 | 取值 | 含义 |
 | --- | --- |
 | `allow`（默认） | shell 和浏览器会话可以同时使用。 |
-| `sandboxed_only` | 只有 shell 命令运行在[沙箱](hardening.md#shell-sandbox)里时，才在有 shell 的设备上提供浏览器会话。沙箱会对命令隐藏浏览器的存储和策略文件。 |
+| `sandboxed_only` | 只有 shell 命令运行在[沙箱](configuration-zhCN.md#shell-沙箱)里时，才在有 shell 的设备上提供浏览器会话。沙箱会对命令隐藏浏览器的存储和策略文件。 |
 | `deny` | 设备有 shell 时不提供浏览器会话。 |
 
 条件不满足时，shell 照常可用，浏览器报告 `shell_not_sandboxed` 或 `shell_enabled`。没有 shell 的设备不受影响。
 
 两者都开时，Agent 启动会打印这意味着什么。`device_info.capabilities.browser.shell` 报告 shell 是否开着、是否在沙箱里，以及当前生效的取值。
 
-要了解它的限度。取 `allow` 时，没有任何东西阻止被误导的 AI 执行命令。`sandboxed_only` 让命令够不到浏览器的存储和策略；`sandbox.network` 为 `true` 时，命令仍然能访问你的网络。
+取 `allow` 时，站点策略无法阻止 AI 通过 Shell 执行命令。`sandboxed_only` 隔离命令与浏览器的存储和策略文件；`sandbox.network` 为 `true` 时，命令仍然能访问你的网络。
 
 ## 开始任务并核对结果
 
-向 AI 指明设备、网站和任务，例如：“在测试设备上打开开发站点，读取待处理记录，并说明覆盖了哪些页面。”设备名称不唯一时，先确定目标设备。
+可以让 AI “在测试设备上打开开发站点，列出待处理记录，并说明读到了哪一页”。未读完整页时不能断定某条记录不存在。目标不明确时先查看候选，输入结果不明时先核对回执和页面。
 
-`browser_do` 按顺序执行页面步骤。`browser_read` 读取页面、标签页、会话或诊断信息。`browser_see` 返回截图。`browser_files` 列出下载和一次性上传批准。详见[浏览器工具](browser-ai-interface-zhCN.md)。
-
-使用 `allowed_operations` 限制本地操作时，允许 `browser_do` 还需同时允许 `browser_read`。人工接管与文件批准需要 `browser_human`。
-
-当前支持普通文本框、原生单选下拉框、复选框、链接、按钮、页面滚动、标签页及受支持的 frame。日期、时间、颜色和滑块按值填写，值须符合该字段自身的格式，例如 `2026-03-04`、`09:30`、`#ff8800`、`7`。密码框不能由 AI 填写：这一步以 `browser_sensitive_input` 失败，文本不会发到页面。密码和验证码应在人工网页输入，不放进 AI 工具参数。
-
-步骤按名称指定元素，例如“`Order C1` 那一行的 `Approve`”。描述对应多个元素时，回复列出候选，这一步不执行。每一步的回复说明页面的哪一部分发生了变化；某一步失败后，其后的步骤不再执行。一步的结果不明时，回复会标明，页面可能已经收到输入：先用 `browser_read` 确认页面状态，不要直接重复这一步。
-
-读取可以只取页面的一部分，用 `find` 查找含有某段文字的各处，或用 `filter` 只读控件。长页面没有读完时，回复给出继续读取的方法；没有读全不能证明记录不存在。页面可能在读取期间发生变化，读取器不会把持续变化的网站冻结为同一时刻的快照。
-
-画布或封闭 Shadow DOM 组件可先用 `browser_see` 截图，画面未变化时可使用一次 `{"at":[x,y]}` 定位。无法确认目标时请用户接管。
-
-`browser_do` 是写操作，需要操作回执。集成客户端可在调用前用 `prepare_operation` 预留并保存操作 ID，以便响应丢失时查询同一次操作。省略 ID 时 Core 会自动准备。浏览器确认收到输入后，仍需检查网站上的业务结果。
+配置 `allowed_operations` 时，`browser_do` 需要同时允许 `browser_read`。人工接管和文件批准需要 `browser_human`。密码和验证码请在接管后自行输入。
 
 ## 人工登录与交回 AI
 
@@ -134,10 +148,109 @@ shell 权限和浏览器会话是两个独立的开关。设备两者都开时�
 ## 限制与清理
 
 - 最多两个会话，每个会话最多八个标签页。十分钟无活动后关闭；设备断连后暂停，超过 Agent 的五分钟离线宽限后关闭。
-- 临时资料在所属浏览器进程退出后清理。命名资料保留到明确删除，每个设备绑定最多十六份；浏览器资料、缓存与内存没有硬配额。
+- 临时资料在所属浏览器进程退出后清理。命名资料保留到明确删除，每个设备绑定下 Chromium 和 Firefox 各最多 16 份；浏览器资料、缓存与内存没有硬配额。
 - 上传和下载共用暂存预算：单文件 32 MiB、合计 128 MiB、最多十六份。完成的下载保留 24 小时；已经使用的上传副本最迟保留到创建后 24 小时。关闭会话不删除已完成下载。
 - 解绑确认后，待所属工作停止，再删除这个绑定的私有浏览器资料和暂存文件。无法确认清理时保留绑定记录及待处理状态，供重试；不影响其他绑定或已经保存到本地的文件。
 - Agent 重启会丢弃未完成的下载和暂存的上传文件，不恢复会话或重放网站操作。清理待完成时，先确认所属浏览器进程已退出再复用资料。
 - `.rdh-browser` 是 Agent 私有存储，文件读取、写入、列表、搜索和共享根配置均排除这个目录。名称匹配忽略大小写，Windows 还核对规范目录路径，拒绝短文件名别名。Shell 权限仍代表 Agent 所属操作系统账号的权限，这项排除不是 shell 沙箱，也不能隔离同一系统账号的直接访问。
 
-源码职责见[浏览器实现与维护](browser-implementation-zhCN.md)。图片展示、任务续接、性能和人工体验需在目标 AI 客户端、操作系统及浏览器组合中分别验证。首次权限配置和浏览器安装目前需要在远程设备本地完成；网页已提供状态说明和已有会话入口。
+## 浏览器工具
+
+四个工具都需要 `list_devices` 返回的 `device_id`。先用 `browser_read` 查看会话，请将示例中的设备 ID 替换为实际值。
+
+```json
+{"device_id":"YOUR_DEVICE_ID","what":"sessions"}
+```
+
+### 用 `browser_do` 执行步骤
+
+下文示例省略 `device_id`。需要追踪写操作时，调用前用 `prepare_operation` 预留 `operation_id`。响应丢失时用 `get_operation_status` 查询。
+
+```json
+{"steps": [
+  {"open": "https://shop.example/orders"},
+  {"click": {"name": "Next page"}},
+  {"click": {"name": "Approve", "in": "Order P07"}}
+]}
+```
+
+步骤按顺序执行，某一步失败后，其后的步骤不再执行。一次调用最多 16 步。
+
+| 参数 | 含义 |
+|---|---|
+| `steps` | 必填，步骤列表 |
+| `session` | 会话 ID 的开头几位。只有一个会话时省略。`"new"` 让 `open` 步骤在已有会话之外再开一个，见[会话与标签页](#会话与标签页) |
+| `tab` | 标签页 ID。步骤在这个标签页里执行，它不是当前标签页时先切换过去，见[会话与标签页](#会话与标签页) |
+| `read` | `changes`（默认）、`page` 或 `none`，见[回复](#回复) |
+
+### 步骤
+
+每步使用一个动词。引用和地址请替换为实际值。
+
+| 任务 | 步骤 |
+| --- | --- |
+| 导航 | `{"open":"https://example.org"}`。仅新建会话时可加 `profile` 或 `browser` |
+| 指针 | `click`、`hover` 或 `drag` 指定目标。拖动时用 `to` 指定终点。点击可选 `count: 2` 或 `button: "right"`，二者不能同时用 |
+| 表单 | `fill` 或 `paste` 配合 `text`，`select` 配合 `value`，`check` 可加 `on`，`upload` 配合 `grant` |
+| 键盘 | `{"press":"Enter","on":"r41886"}`。可选 `modifiers` 也适用于点击 |
+| 滚动或等待 | `{"scroll":500}` 可加 `in`，等待使用 `{"wait":{"text":"Saved"}}` 或 `{"wait":{"url":"orders"}}` |
+| 对话框或标签页 | `dialog` 取 `accept` 或 `dismiss`。`tab` 取 `new`、`close` 或标签页 ID |
+| 控制 | `{"pause":true}` 暂停，用户交还后用 `{"resume":true}` 恢复，`{"close":true}` 关闭 |
+| 删除命名资料 | `{"delete_profile":"work"}`。Firefox 资料加 `"browser":"firefox"` |
+
+### 目标
+
+目标有三种写法。
+
+**引用**是字符串，取自上一次回复中方括号里的内容，例如 `"r41886"`。
+
+**截图坐标**是对象 `{"at": [x, y]}`（可选 `"frame": "vfrm_…"`），在调用 `browser_see` 取得截图后使用一次，仅对 `<canvas>` 或闭合 Shadow DOM 组件放行 `click`、`hover` 或 `drag`。帧在 30 秒内且视口、滚动位置、截图摘要和视觉修订号均未变化时有效；普通 DOM 控件拒绝坐标点击并提示改用名称或引用。
+
+**描述**是对象：
+
+| 字段 | 含义 |
+|---|---|
+| `name` | 控件的名称，即回复中冒号后面的文字。写了 `role` 时可以省略：页面上只有一个这种角色的元素时直接取它，否则列出候选。控件没有名称时，用它当前的值，例如没有标签的编辑区里已有的文字 |
+| `in` | 控件所在记录中的文字，例如表格行里的订单号 |
+| `role` | 角色，例如 `button`、`link`、`textbox`。`text` 表示要的是页面上的这段文字本身，而不是同名的控件，例如双击待办事项的文字来编辑它 |
+| `nth` | 仍有多个匹配时取第几个，从 1 开始 |
+
+名称按完全相同、忽略大小写、包含的顺序匹配。用 `in` 或 `role` 区分候选。重绘后，引用必须仍能按类型、名称和所在记录唯一定位。出现 `browser_stale_reference` 时重新读取页面。
+
+### 回复
+
+`changed:` 给出新引用。`(no visible change)` 表示动作已送达但没有可见变化，重试前先核对网站结果。✗ 标出失败步骤。弹出对话框会中止后续步骤，先执行 `dialog` 或 `close`。结果为 `unknown` 时核对回执和页面。出现 `browser_sensitive_input` 时暂停并请求人工接管。
+
+### 会话与标签页
+
+`open` 步骤在没有会话时打开一个会话，已有会话时在当前标签页打开地址。任务需要两套互不相干的登录状态时，给调用加上 `"session": "new"`，`open` 会另开一个会话。此后有多个会话，每次调用都要用 `session` 指明其中一个，否则以 `browser_session_ambiguous` 失败。`browser_read` 的 `what: "sessions"` 列出所有会话，`what: "tabs"` 不带 `session` 时列出所有会话的标签页，这两种读取都不需要指明会话。每个会话是一个独立的浏览器进程，有自己的窗口。
+
+新标签页自动成为当前页，可用 ID 或唯一前缀切换。`browser_read` 和 `browser_see` 可读取其他标签页而不切换。切换标签页或用户交回控制权后，诊断记录重新开始。
+
+### `browser_read`：读页面
+
+```json
+{"find": "Order G1500"}
+```
+
+| 参数 | 含义 |
+|---|---|
+| `what` | `page`（默认）、`tabs`、`sessions`、`profiles`、`console`、`network`、`styles` 或 `performance` |
+| `find` | 只读包含这段文字的部分 |
+| `filter` | 读页面时：`interactive` 只列可操作的控件，`viewport` 只列视口内的内容，`text` 与 `find` 同用，除控件外还列出包含这段文字的最小元素并给出引用，`changes` 只返回相对该标签页上一次完整读取增删的行（保留新元素的引用，未变化时返回 `(unchanged since last read)`）。读控制台时：`errors`。读网络时：`failed` |
+| `more` | 上一次回复末尾 `more:` 后面的值，接着读下一页 |
+| `max_chars` | MCP 范围为 500～64,000。页面默认 20,000，小于 1,024 时按 1,024 处理。控制台和网络默认 4,000 |
+| `session` | 同 `browser_do`，但不接受 `"new"` |
+| `tab` | 读这个标签页而不切换过去。只对读页面有效：控制台、网络、样式和页面加载只有当前标签页的 |
+
+回复的第一行是标题和地址，之后是页面内容。内容没有读完时，最后一行是 `more: <值> (42% read)`。
+
+用 `console` 或 `network` 配合 `find` 中的条目 ID 查看错误。用 `styles` 和 `find` 检查控件遮挡，用 `performance` 查看加载耗时。诊断可能包含私有网址和错误原文。
+
+### `browser_see`：截图
+
+可选参数有 `session` 和 `tab`。返回当前标签页或 `tab` 指定的标签页的截图，用于画布和只能靠视觉判断的内容。
+
+### `browser_files` 与文件授权
+
+`browser_files` 列出可用下载和一次性上传批准。登录用户在文件页面读取或删除文件、取消下载。`upload` 步骤的 `grant` 参数填写用户批准的 `file_grant_id`，选择文件时站点就可能收到内容。详见[文件传输](#保留登录与传输文件)。

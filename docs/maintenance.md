@@ -1,13 +1,12 @@
-# Agent maintenance
+# Agent development
 
-Use this guide to build the Agent, update its executable, and complete a binding
-removal. The user commands are `rdh-agent`, `rdh-agent unbind`, `rdh-agent update`, `rdh-agent doctor`,
-`rdh-agent --help` and `rdh-agent --version`. Local state is resolved by the Agent.
+English | [简体中文](maintenance-zhCN.md) · [README](../README.md)
+
+[Build](#build-and-validate) · [Architecture](#architecture) · [Updates](#updates) · [Release](#prepare-a-release)
 
 ## Build and validate
 
-Use Rust 1.93.0, the checked-in `Cargo.lock`, and the target platform's linker and
-SDK. Run from the repository root:
+Run from the repository root using Cargo from rustup, Rust 1.93.0 with rustfmt and clippy, the checked-in `Cargo.lock` and the platform linker and SDK.
 
 ```sh
 cargo +1.93.0 fmt --all -- --check
@@ -25,12 +24,6 @@ Release builds use full LTO. The Agent package uses `opt-level = "z"` and
 one codegen unit. Dependencies use their normal release settings. Release
 artifacts retain symbol names for diagnostics. The `ci` profile uses 16 Agent
 codegen units, `opt-level = "s"` and disables LTO for iteration.
-
-Build both sides of a size comparison with identical profile settings. Save
-each `cargo build --release --bin rdh-agent` executable and its hash before building
-tests. Cargo can relink the CLI with development dependency features when it
-builds integration tests. Use `cargo test --release --lib --no-run` to build
-the native browser measurement harness separately.
 
 Focused lifecycle and bootstrap checks are:
 
@@ -71,21 +64,70 @@ cargo +1.93.0 run --locked -p xtask -- native-development \
 
 The builder records source and toolchain metadata, includes dependency licenses,
 and checks the extracted archive against its inventory. A dirty source tree is
-recorded as dirty. See [Distribution](distribution.md) for installing a local
+recorded as dirty. See [Installation options](../README.md#installation-options) for installing a local
 artifact. These commands are validation procedures, not a record of completed
 checks.
 
-## Browser maintenance
+## Architecture
 
-Update the [implementation guide](browser-implementation-zhCN.md) when capabilities, ownership, resource limits or rollback procedures change. User-facing changes also belong in the browser guides. Keep one-off test outputs with the build artifacts.
+The Agent opens outbound WSS connections. Dotted arrows show messages on this connection. No inbound HTTP or MCP listener is required. Auth handles sign-in, Gate pairs devices and routes calls, and Core manages connections, admission and receipts.
 
-## Update the Agent
+```mermaid
+flowchart LR
+    Client[Client / MCP host] -->|OAuth authorization| Auth[Auth]
+    Client -->|MCP tool calls| Gate[Gate]
+    Gate -->|Authorized requests| Core[Core]
+    Agent[Remote Device Agent] -->|Pairing and discovery| Gate
+    Agent -->|Outbound WSS with admission ticket| Core
+    Core -.->|Operation requests| Agent
+    Agent -.->|Results and receipts| Core
+    Agent -->|File and search operations| Files[Configured file roots]
+    Agent -->|Browser tasks| Browser[Managed browser]
+    Launcher[Launcher] -->|Online update| Agent
+    Agent -->|Process operations| Shell[Local shell and child processes]
+```
 
-### Online updates
+| Source | Responsibility |
+| --- | --- |
+| [main.rs](../src/main.rs), [cli.rs](../src/cli.rs) | Start, unbind and update use the async runtime. Diagnostics, help and version run synchronously. |
+| [app.rs](../src/app.rs), [pairing.rs](../src/pairing.rs), [config.rs](../src/config.rs) | Validate local state, pair or reuse identity, coordinate launch and cleanup. |
+| [profile_lock](../src/profile_lock/mod.rs), [process_identity.rs](../src/process_identity.rs), [storage](../src/storage/mod.rs) | Enforce profile exclusion using PID and process start identity, with private platform storage. |
+| [session.rs](../src/session.rs), [transport.rs](../src/transport.rs), [rpc.rs](../src/rpc.rs) | Session state, request admission, bounded output, dispatch and deadlines. |
+| [files](../src/files/mod.rs), [searches.rs](../src/searches.rs) | Shared file/search contracts with POSIX descriptor and Windows handle backends. |
+| [processes/mod.rs](../src/processes/mod.rs) | Own process jobs, pipes, output and POSIX process-group or Windows Job Object cleanup. |
+| [policy.rs](../src/policy.rs), [sandbox.rs](../src/sandbox.rs), [audit](../src/audit/mod.rs) | Local restrictions, command isolation, redacted durable audit records. |
+| [startup](../src/startup/mod.rs) | Binding-scoped owner authorization, legacy approval and native login startup. |
+| [binding](../src/binding/mod.rs), [self_update.rs](../src/self_update.rs) | Durable unbind intent, process coordination and verified binary replacement. |
+| [xtask](../xtask/src/main.rs) | Native artifacts, provenance, license collection and archive round-trip checks. |
+| [browser](../src/browser/runtime.rs) | Session ownership, human control and browser files. |
+| [online_update](../src/online_update.rs) | Worker handover and installation. |
 
-The device owner can update a standalone Agent connected to Core through the device page or `rdh-agent update`. Both use the same launcher request. If the device still has a worker-only launcher, stop it and update the installed executable locally once. npm installations use npm. Direct Gateway connections require a stopped Agent.
+The default configuration directory is `~/.config/remote-device-hub` on POSIX and `%LOCALAPPDATA%\remote-device-hub` on Windows. `XDG_CONFIG_HOME` takes precedence. Windows sign-in startup requires the standard location. Pairing saves the chosen roots in `settings.json`. A valid existing binding reuses its Hub and roots. No shared root may overlap private state.
 
-On Linux, a previously paired standalone `rdh-agent` normally starts in one process. First pairing, tracing and a newer selected worker use a child process. After handover the foreground PID supervises the new worker until restart.
+The Agent authenticates to Gate with its device credential and gets a single-use ticket for Core. The session completes `hello`, `ready`, `ready_ack` and `active` before serving requests. After a disconnect, the Agent requests a fresh ticket. See [Network](configuration.md) for recovery timing.
+
+### Request execution
+
+After validating the envelope and request ID, the Agent admits up to eight ordinary operations. Browser work has two separate slots, selected human control actions have one, and status queries have one. Dispatch checks policy and any required pre-execution audit. Replies carry the original request ID through a bounded queue.
+
+The default RPC response deadline is 20 seconds. Expiring a response or losing its socket does not cancel underlying filesystem I/O; that operation keeps its concurrency slot until it settles. An expired mutation can still have effects. Inspect the target state before retrying an operation with an unknown outcome.
+
+During a disconnect, already admitted work can finish while the Agent reconnects. Pending receipts are replayed after activation. The Agent keeps up to 1,024 receipts, evicting acknowledged, settled records first. It retains managed processes and bounded output for up to 5 minutes offline. After a crash, jobs and output cannot be recovered. External commands may still be running. Check effects before retrying.
+
+### Browser backends
+
+| Backend | Requirements | Page model |
+| --- | --- | --- |
+| Chromium CDP | Linux x86_64, `experimental-browser-bidi`, `browser.enabled`, `browser.capability_v2` not set to `false`, Chromium installed | `semantic_dom_v1` plus advertised extensions |
+| Firefox BiDi | Same build and policy, absolute `browser.firefox_executable` path, Linux namespaces and pidfd | Same model with backend-specific coverage and capabilities |
+
+`open` defaults to Chromium. Specify `"browser": "firefox"` when creating a session to choose Firefox. Inspect `available` and `reason` in `device_info.capabilities.browser`, then check `v2.backends[]`.
+
+See [browser tools](browser.md#browser-tools). [Step parsing](../src/browser/runtime/v2/front.rs) calls [session logic](../src/browser/runtime/v2.rs) and [page semantics](../src/browser/semantic/page.rs). [Control](../src/browser/control.rs) checks ownership before input and delivery. Review [file limits](../src/browser/files.rs) and [profile storage](../src/browser/profiles.rs) before changing cleanup.
+
+## Updates
+
+On Linux, a previously paired standalone `rdh-agent` normally starts in one process. First pairing, `--trace` and a newer selected worker use a child process. After handover the foreground PID supervises the new worker until restart.
 
 If Core disconnects after a successful connection in this run, the Linux CLI can request an update while the release source is reachable. The request expires on reconnection. Active work or unacknowledged operation receipts block handover. The candidate must acquire the instance lock and pass local identity and version checks. The `installed-local` result confirms installation only. The worker continues trying to reconnect. Device-page requests and updates started while connected always require Core confirmation.
 
@@ -93,116 +135,73 @@ The [launcher](../src/online_update.rs) verifies the download and probes Core be
 
 The installed file determines the next launch. A legacy selected worker newer than the installation can still start. Updating to that same release verifies its digest and installs the matching file without disconnecting it. After a successful online update, `rdh-agent doctor` shows matching installed and running versions. The original launcher process keeps its version until restart. If acknowledgement fails after publication, check the installed and running versions before retrying.
 
-### Local updates
+A stopped update takes both the instance and installation locks. Unix uses atomic rename and synchronizes the parent directory. Windows uses `ReplaceFileW` with a backup under `.rdh-previous-*`. If the command path is missing after interruption, inspect that backup or reinstall. See [Update and recovery](../README.md#update).
 
-Run `rdh-agent doctor` to see which executable you invoked and the startup executable
-for the selected profile. It also lists other commands found on `PATH` and in
-known installer directories, without running them. An active Core-managed Agent
-uses the same online update request as the device page. The command follows
-the request for up to 15 minutes. After 30 seconds without a phase or byte-count change, it prints a notice. Download progress includes source, bytes and average rate. A timeout stops the local wait only. Run the command again to follow an ongoing update of this installation. The launcher keeps the eight most recent results in private storage.
+## Release artifacts
 
-A failed handover reports whether the old worker resumed. If the executable was installed but activation could not be confirmed, use `rdh-agent doctor` to compare installed and running versions before retrying. A successful online update requires no manual restart.
+Archives include the executable, provenance and dependency licenses. Match the target OS, CPU and libc. A cross-build alone does not establish native runtime support.
 
-```sh
-rdh-agent update
-```
+| Platform suffix | Rust target | Archive |
+| --- | --- | --- |
+| `linux-x64-gnu` | `x86_64-unknown-linux-gnu` | `.tar.gz` |
+| `linux-arm64-gnu` | `aarch64-unknown-linux-gnu` | `.tar.gz` |
+| `linux-x64-musl` | `x86_64-unknown-linux-musl` | `.tar.gz` |
+| `linux-arm64-musl` | `aarch64-unknown-linux-musl` | `.tar.gz` |
+| `darwin-x64` | `x86_64-apple-darwin` | `.tar.gz` |
+| `darwin-arm64` | `aarch64-apple-darwin` | `.tar.gz` |
+| `win32-x64` | `x86_64-pc-windows-msvc` | `.zip` |
+| `win32-arm64` | `aarch64-pc-windows-msvc` | `.zip` |
 
-Pending unbind blocks both paths. Direct Gateway connections require a stopped Agent. The native installer update uses the
-newest published GitHub release, including prereleases, and proceeds only when
-its version is newer. It selects the current OS, CPU and Linux libc, bounds the
-download, checks SHA256SUMS, and executes the candidate's version check before
-replacement. The binding, shared-directory settings and startup configuration
-are retained. After a stopped update, run `rdh-agent --version`, then `rdh-agent`, and confirm the
-expected device reconnects.
+The public command is `rdh-agent`. Raw downloads use `rdh-VERSION-PLATFORM` with `.exe` on Windows. Verify against `SHA256SUMS`. The npm launcher invokes the internal `rdh` or `rdh.exe` file in its platform package.
 
-Upgrade an npm installation with `npm install -g @easelian/remote-device-agent`.
-Use `@next` to follow the prerelease channel. `rdh-agent update` directs npm users to
-npm without replacing the npm-managed executable.
+## Prepare a release
 
-Download, checksum and candidate-check failures leave the installed executable
-in place. On Unix, replacement uses an atomic rename and retains the original
-until the directory change is synchronized; a synchronization failure attempts
-to restore it. A restoration failure names the retained original in its error.
-Windows requires atomic replacement support and refuses an unsupported or denied
-operation without moving the installed executable aside. No successful update
-message is printed when replacement fails.
+[prepare-release.cjs](../packaging/prepare-release.cjs) assembles the eight native
+platform artifacts after checking their versions, source commits, inventories,
+checksums and licenses. It includes raw binaries, archives, bootstrap scripts,
+nine npm tarballs and `SHA256SUMS`. Additional generated metadata is not the source
+used by `rdh-agent update`.
 
-Inspect the actual executable and any file named in an error before retrying an
-uncertain replacement. Retain diagnostic material if restoration fails. These
-filesystem operations do not establish a tested power-loss guarantee.
+Daily pushes and PRs select Linux plus affected native platforms. Browser
+changes include semantic fixtures. Installation and update changes include
+the archive round trip. Scheduled (18:17 UTC), manual, release, shared build
+and unclassified changes run full regression. Pushes compare with the last
+successful main push so cancelling a superseded run preserves its coverage.
 
-## Complete unbinding
+The [release workflow](../.github/workflows/release.yml) checks the tag against the
+workspace version and invokes [Agent CI](../.github/workflows/ci.yml). Full runs
+validate eight native targets, Chrome and Firefox, assemble the candidate once
+and smoke-test its npm installation. The release job downloads that same
+candidate, checks its SHA256SUMS, attests the assets and creates
+a draft release. Review the actual native test results, artifacts and version
+before publication. The manifest's `release_ready: false` field does not indicate
+publication status.
 
-Run `rdh-agent unbind` to stop the active Agent and managed work, revoke its device
-access at the Hub, and cancel automatic startup recorded for that binding. Local
-revocation intent is persisted so an interrupted or offline command cannot make
-the old identity available for a normal restart.
+The [npm workflow](../.github/workflows/npm-publish.yml) runs when a GitHub
+Release is published. To retry a split-package release with the current workflow,
+run it manually from `main` and provide the published release tag. The workflow verifies
+all nine tarballs against the release checksums and GitHub attestations. It
+publishes the eight platform versions first and verifies their registry
+integrities before publishing the launcher to `latest` or `next`. A retry
+reuses published versions with matching integrity.
 
-If the command cannot finish, retain the configuration and pending records.
-Restore connectivity, then run `rdh-agent unbind` again. A manual `rdh-agent` also completes
-pending revocation and exits with instructions to run again. It does not pair a
-new device in that cleanup invocation. After successful unbinding, the next
-ordinary `rdh-agent` begins pairing using the saved shared-directory settings.
+After publication, a read-only job installs both the unqualified package and
+`@next` into temporary directories and runs `rdh-agent --version` for each. A stable
+release must match the default install. A prerelease must match `@next`.
+Publishing a prerelease does not move `latest`. After promoting a prerelease
+to both channels, run `bash packaging/npm/verify-install.sh both VERSION` on
+Linux or macOS, replacing `VERSION` with the version without the leading `v`.
 
-An ordinary restart checks both the previous Agent's PID and its process start
-identity. It can reclaim ownership after that process exits, including after a
-forced termination, while a live matching instance still prevents a second
-runtime. An unreadable or invalid identity prevents automatic recovery.
+All nine versions share the npm package name `@easelian/remote-device-agent`.
+Platform versions add a suffix such as `-linux-x64-gnu`; the launcher pins
+these versions by npm alias. The workflow publishes platform versions under
+the `native` dist-tag. The launcher uses the ordinary release version and is
+the installation entry point.
 
-Recovery does not rerun old operations or restore their in-memory results.
-Commands started before a crash can still be running, especially on POSIX.
-Inspect those commands and their effects before retrying an uncertain operation;
-successful restart or unbinding does not establish that such commands stopped.
-Keep pending unbind records so revocation can finish.
+For a new npm package, a maintainer with access to the npm organization can
+create it by publishing one verified split platform tarball to `native`.
+Configure Trusted Publishing on the package for
+`easelian/remote-device-agent` and `npm-publish.yml`, with permission for
+direct publish, then retry the npm workflow for that release.
 
-Once unbinding succeeds, removing the installed executable removes the program.
-It does not require deleting shared directories, unrelated PATH entries, audit
-records or the saved shared-directory settings.
-
-## Release boundary
-
-The workspace version is defined in `Cargo.toml`. Generated artifacts and logs
-belong under ignored `.build/` directories or external artifact storage. Building
-an artifact does not publish or deploy it. Release preparation is described in
-[Distribution](distribution.md#prepare-a-release); signing and notarization are
-separate from checksums and build provenance.
-
-### Recover a Windows installation when the old updater fails
-
-Stop the Agent and use the current installer independently of the old updater:
-
-```powershell
-& ([scriptblock]::Create((irm https://rdh.easelian.com/agent/release/install.ps1))) -Update -NoStart
-rdh-agent --version
-rdh-agent
-```
-
-`-Force` is an alias for `-Update`; it does not bypass verification. For a saved
-script, run:
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Update -NoStart
-```
-
-The installer is ASCII-only so Windows PowerShell 5.1 can read it without relying
-on a UTF-8 BOM. `RDH_UPDATE=1` also enables updates
-when using `irm ... | iex`; remove that environment variable afterward.
-
-The installer uses `RDH_INSTALL_DIR` or the default installation directory,
-checks the candidate's SHA-256 and version, rejects linked or busy targets, and
-retains the original executable as `.rdh-previous-<random>.exe` beside `rdh-agent.exe`.
-It does not run the old updater or modify binding files, settings, or storage
-ACLs. If replacement fails after moving the original to its backup, it attempts
-to restore the original and reports any retained backup. After checking the new
-version and reconnection, the named backup can be removed. A same-version repair
-is supported; specify `-Version` only when deliberately selecting a release.
-
-### Windows exFAT shared directories
-
-Shared directories may be on exFAT while private binding/configuration storage
-remains on a volume that meets the existing ACL requirements. File operations
-retain directory handles and validate handle identities, including after renames.
-On FAT-family drivers without the required atomic replacement support, updating
-an existing file is refused with an explicit error and the original is retained.
-Creating a new file, reading, listing and moving files do not require that
-replacement facility. Use NTFS when atomic overwrite is required.
+To rename the public command use Python 3.11 or later and `python3 packaging/rename-command.py NEW_NAME`. Add `--server ../remote-device-server` for the website. Keep the download prefix and npm internal filenames listed in [Release artifacts](#release-artifacts).
