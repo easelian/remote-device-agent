@@ -94,6 +94,7 @@ struct SessionState {
     retried_activation: bool,
     reconnects: u64,
     handoffs: u64,
+    outage: Option<String>,
     last_interruption: Option<String>,
     last_recovery_ms: Option<u64>,
     notice: Option<tokio::sync::oneshot::Sender<Duration>>,
@@ -114,6 +115,7 @@ impl SessionState {
             retried_activation: false,
             reconnects: 0,
             handoffs: 0,
+            outage: None,
             last_interruption: None,
             last_recovery_ms: None,
             notice: None,
@@ -182,7 +184,7 @@ fn publish_ready(state: &SessionState, config: &DeviceConfig, runtime: &Runtime,
     {
         eprintln!("Could not publish local Agent readiness: {error}");
     }
-    if clustered {
+    if clustered && !crate::online_update::pending_commit() {
         let _ = crate::online_update::report("active");
     }
 }
@@ -460,7 +462,7 @@ async fn session(
     let mut awaiting: Option<Instant> = None;
     let mut writer_finished = false;
     let mut pending_receipts = std::collections::VecDeque::<String>::new();
-    let mut update_tick = tokio::time::interval(Duration::from_millis(200));
+    let mut updates = crate::online_update::Changes::session();
     let outcome = loop {
         tokio::select! {
             _ = interrupted(shutdown) => break End::Stop,
@@ -495,13 +497,22 @@ async fn session(
                 publish_ready(state,config,runtime,true);
                 state.report("handoff_complete",json!({}));
             }
-            _=update_tick.tick(),if ready && pending.is_none() && crate::online_update::managed()=>{
-                if crate::online_update::pause_requested().unwrap_or(false) && runtime.ready_for_update() &&
-                    crate::online_update::report("drained").is_ok() {
+            _=updates.changed(),if ready && pending.is_none() && crate::online_update::managed()=>{
+                if crate::online_update::pause_requested().unwrap_or(false) {
+                    if !runtime.ready_for_update() {
+                        updates.retry();
+                        continue;
+                    }
+                    // A failed directory sync can still leave a visible marker.
+                    let _ = crate::online_update::report("drained");
                     // Serialize freezing admission with the WebSocket reader.
                     loop {
                         if *shutdown.borrow(){break;}
-                        if !crate::online_update::pause_requested().unwrap_or(false){break;}
+                        if matches!(crate::online_update::pause_requested(), Ok(false)) {
+                            // Pause was withdrawn before the worker shut down.
+                            let _ = crate::online_update::report("active");
+                            break;
+                        }
                         tokio::time::sleep(Duration::from_millis(25)).await;
                     }
                     if *shutdown.borrow(){break End::Stop;}
@@ -670,6 +681,9 @@ async fn session(
                         state.last_recovery_ms=Some(start.elapsed().as_millis() as u64);
                     }
                     publish_ready(state,config,runtime,accepted.is_some());
+                    if accepted.is_some() && crate::online_update::await_publication(shutdown,false).await.is_err() {
+                        break End::Stop;
+                    }
                     ready = true;
                     pending_receipts = runtime.receipts.pending().into();
                     state.failed_assignment=None;
@@ -767,13 +781,26 @@ async fn session(
         state.start_notice();
         state.fast_core_attempts = 0;
         state.retried_activation = false;
-        let _ = crate::online_update::report("disconnected");
+        state.outage = if cfg!(target_os = "linux") && crate::online_update::supports_install() {
+            random::hex_token::<16>().ok()
+        } else {
+            None
+        };
+        if let Some(token) = state.outage.as_deref() {
+            let _ = crate::online_update::report(&format!("disconnected:{token}"));
+        } else {
+            let _ = crate::online_update::report("disconnected");
+        }
         state.report("disconnected", json!({"reason":reason}));
     }
-    if let Some(running) = &state.running
-        && let Err(error) = running.status(state.local_status(config, "disconnected"))
-    {
-        eprintln!("Could not update local Agent readiness: {error}");
+    if let Some(running) = &state.running {
+        let mut status = state.local_status(config, "disconnected");
+        if let Some(token) = &state.outage {
+            status["outage"] = json!(token);
+        }
+        if let Err(error) = running.status(status) {
+            eprintln!("Could not update local Agent readiness: {error}");
+        }
     }
     runtime.unbind(generation);
     drop(sender);
@@ -839,8 +866,14 @@ pub(crate) async fn run_with_status(
                 let wait_for = Duration::from_millis(wait + jitter);
                 let mut link = link::Link::new();
                 let until = Instant::now() + wait_for;
+                let mut updates = crate::online_update::Changes::session();
                 loop {
                     tokio::select! {
+                        _ = updates.changed(), if state.outage.is_some() => {
+                            if let Some(token)=state.outage.as_deref() {
+                                crate::online_update::offline::freeze(token,runtime,&mut shutdown).await;
+                            }
+                        }
                         _ = tokio::time::sleep_until(until) => break,
                         _ = interrupted(&mut shutdown) => return Ok(()),
                         _ = tokio::time::sleep(Duration::from_secs(2)), if wait_for>Duration::from_secs(2) =>{
@@ -850,6 +883,12 @@ pub(crate) async fn run_with_status(
                             }
                         }
                     }
+                }
+                if let Some(token) = state.outage.as_deref() {
+                    crate::online_update::offline::freeze(token, runtime, &mut shutdown).await;
+                }
+                if *shutdown.borrow() {
+                    return Ok(());
                 }
             }
         }

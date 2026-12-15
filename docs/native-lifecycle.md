@@ -2,7 +2,7 @@
 
 English | [简体中文](native-lifecycle-zhCN.md)
 
-Start the Agent with `rdh-agent` and remove its binding with `rdh-agent unbind`. Local executable replacement and [online worker updates](maintenance.md#online-updates) preserve the binding.
+Start the Agent with `rdh-agent` and remove its binding with `rdh-agent unbind`. Local executable replacement and [online updates](maintenance.md#online-updates) preserve the binding.
 
 ## Start and bind
 
@@ -48,7 +48,9 @@ An older binding may require local approval. If prompted, run `rdh-agent` on the
 
 ## Update the executable
 
-`binding::update` rejects pending unbind. With an active Core connection it asks the live launcher to update the worker and follows the request ID. For a stopped native installation it holds instance locks while `self_update::run` operates. The updater selects a newer published
+On Linux, a paired standalone `rdh-agent` using Core normally runs the supervisor and worker in one process. First pairing, tracing and a newer selected worker use a child process. Handover keeps the original foreground PID supervising the new worker until restart. See [disconnected updates](maintenance.md#online-updates) for the Linux CLI path.
+
+`binding::update` rejects pending unbind. With an active Core connection it asks the live launcher to update the installed executable and worker and follows the request ID. For a stopped native installation it holds instance locks while `self_update::run` operates. The updater selects a newer published
 GitHub release, including prereleases, and verifies the current platform's binary
 size, SHA-256 and reported version before replacement. The binding, shared roots
 and startup settings are not rewritten.
@@ -58,7 +60,7 @@ until the directory change is synchronized. Windows uses `ReplaceFileW` with a
 backup in a newly reserved `.rdh-previous-*` directory. If publication fails after
 moving the original, the updater attempts to restore it without overwriting a
 new file at the target name. Failure diagnostics identify any retained original.
-A backup still mapped by the running command can be removed after it exits.
+After successful replacement, the updater records a retained backup in a private per-installation list for this profile. The next update checks registered backups under the installation lock. It removes a matching old executable and its empty directory only. Backups from failed recovery require manual inspection.
 
 The Windows replacement is not a power-loss transaction. If an interrupted update
 leaves the command path absent, restore the executable from its `.rdh-previous-*`

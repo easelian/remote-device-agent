@@ -12,7 +12,9 @@ use crate::config::{DEFAULT_SERVER, DeviceConfig, ProfilePaths, config_base, loc
 use crate::error::{Error, Result};
 use crate::{profile_lock::ProfileLocks, storage};
 
-pub(crate) use local::Running;
+#[cfg(target_os = "linux")]
+pub(crate) use local::watch_directory;
+pub(crate) use local::{Running, active};
 pub use unbind::unbind;
 
 /// Runtime inputs are resolved locally, not accepted as CLI parameters.
@@ -221,7 +223,7 @@ pub(crate) async fn finish_pending(config: &Path, paths: &[PathBuf]) -> Result<(
 pub async fn update() -> Result<()> {
     let options = prepare_options(false)?;
     let active = local::active(&options.config)?;
-    if active.is_none() && crate::installation::npm_managed()? {
+    if crate::installation::npm_managed()? {
         return Err(Error::message(
             "This Agent is managed by npm. Run npm install -g @easelian/remote-device-agent to upgrade.",
         ));
@@ -233,7 +235,16 @@ pub async fn update() -> Result<()> {
             " unbind before updating"
         )));
     }
+    if crate::online_update::follow_existing(&options.config).await? {
+        return Ok(());
+    }
     if let Some((_, status)) = active {
+        if cfg!(target_os = "linux")
+            && status["state"] == "disconnected"
+            && let Some(token) = status["outage"].as_str()
+        {
+            return crate::online_update::request_local(&options.config, Some(token)).await;
+        }
         if status["state"] != "active" {
             return Err(Error::message(
                 "Agent is not connected yet. Retry once it is active.",
@@ -244,7 +255,15 @@ pub async fn update() -> Result<()> {
                 "This connection has no online update launcher. Stop the Agent before updating the installation.",
             ));
         }
-        return crate::online_update::request_local(&options.config).await;
+        return crate::online_update::request_local(&options.config, None).await;
+    }
+    // During handover neither worker may own .instance.json. Take locks
+    // in launcher -> profile -> installation order, including when stopped.
+    let _supervisor = acquire(&[sidecar(&options.config, ".launcher")])?;
+    if local::active(&options.config)?.is_some() {
+        return Err(Error::message(
+            "Agent started during update. Retry once connected.",
+        ));
     }
     let _locks = acquire(std::slice::from_ref(&options.config))?;
     crate::self_update::run().await
