@@ -32,13 +32,13 @@ irm https://raw.githubusercontent.com/easelian/remote-device-agent/main/packagin
 <details>
 <summary>If GitHub is unavailable, install from the RDH mirror</summary>
 
-**[Linux and macOS](https://rdh.easelian.com/agent/release/install.sh)**
+**Linux and macOS**
 
 ```sh
 curl -fsSL https://rdh.easelian.com/agent/release/install.sh | sh
 ```
 
-**[Windows (PowerShell)](https://rdh.easelian.com/agent/release/install.ps1)**
+**Windows (PowerShell)**
 
 ```powershell
 irm https://rdh.easelian.com/agent/release/install.ps1 | iex
