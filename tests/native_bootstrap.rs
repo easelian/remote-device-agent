@@ -57,7 +57,7 @@ fn artifact_name(version: &str) -> String {
     let platform = format!("darwin-{arch}");
     #[cfg(windows)]
     let platform = format!("win32-{arch}.exe");
-    format!("rdh-agent-{version}-{platform}")
+    format!("rdh-{version}-{platform}")
 }
 
 fn artifact(directory: &Path, version: &str, bytes: &[u8]) -> PathBuf {

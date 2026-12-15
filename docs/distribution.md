@@ -24,7 +24,7 @@ to update the website copy in the same run. The Cargo package, npm package and
 transport headers keep their identities. The mirror reads the command from the
 release channel index filename.
 
-Raw assets are named `rdh-agent-VERSION-PLATFORM`, followed by `.exe` on Windows. The
+Raw assets are named `rdh-VERSION-PLATFORM`, followed by `.exe` on Windows. The
 release includes `SHA256SUMS`. A matching OS, CPU and libc are required; the
 existence of a cross-compiled artifact does not establish native runtime support.
 
@@ -78,7 +78,7 @@ For Linux x64 musl:
 
 ```sh
 RDH_INSTALL_DIR=/absolute/new-bin sh packaging/install.sh \
-  --offline /absolute/artifacts/rdh-agent-VERSION-linux-x64-musl --no-start
+  --offline /absolute/artifacts/rdh-VERSION-linux-x64-musl --no-start
 ```
 
 For a GNU Linux binary, add `--libc gnu`. On macOS use the matching `darwin`
@@ -86,7 +86,7 @@ filename. For Windows x64:
 
 ```powershell
 $env:RDH_INSTALL_DIR = 'C:\Path\NewInstall'
-.\packaging\install.ps1 -Offline 'C:\Artifacts\rdh-agent-VERSION-win32-x64.exe' -NoStart
+.\packaging\install.ps1 -Offline 'C:\Artifacts\rdh-VERSION-win32-x64.exe' -NoStart
 ```
 
 For an HTTPS mirror, use `--version VERSION --base HTTPS_URL` or
@@ -175,5 +175,5 @@ and configuration files remain in place. See [maintenance](maintenance.md#recove
 for the online recovery command. Offline recovery uses the same checks:
 
 ```powershell
-.\packaging\install.ps1 -Offline 'C:\Artifacts\rdh-agent-VERSION-win32-x64.exe' -Update -NoStart
+.\packaging\install.ps1 -Offline 'C:\Artifacts\rdh-VERSION-win32-x64.exe' -Update -NoStart
 ```

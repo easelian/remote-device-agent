@@ -18,13 +18,13 @@ Native and npm installations use `rdh-agent`. If you previously used `rdh`, rein
 **Linux and macOS** require `curl` and either `sha256sum` or `shasum`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/easelian/remote-device-agent/main/packaging/install.sh | sh
+curl -fsSL https://rdh.easelian.com/agent/release/install.sh | sh
 ```
 
 **Windows** uses PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/easelian/remote-device-agent/main/packaging/install.ps1 | iex
+irm https://rdh.easelian.com/agent/release/install.ps1 | iex
 ```
 
 The scripts select the newest published GitHub release, including prereleases,
@@ -45,7 +45,7 @@ If an older Windows `rdh-agent update` fails, stop the Agent and run the install
 executable and retains a backup; binding and settings are preserved:
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/easelian/remote-device-agent/main/packaging/install.ps1))) -Update -NoStart
+& ([scriptblock]::Create((irm https://rdh.easelian.com/agent/release/install.ps1))) -Update -NoStart
 rdh-agent --version
 rdh-agent
 ```
