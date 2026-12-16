@@ -249,10 +249,12 @@ pub(crate) async fn pair(
         let poll_body = json!({"device_code":request.device_code});
         while Instant::now() < deadline {
             tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => break,
                 _ = tokio::time::sleep(request.interval) => {},
                 _ = interrupted(&mut shutdown) => return Err(Error::message("Operation canceled")),
             }
             let response = tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => break,
                 result = network.post_json(server, "/api/pair/poll", &poll_body) => match result {
                     Ok(value) => value,
                     Err(error) => {
@@ -264,7 +266,18 @@ pub(crate) async fn pair(
             };
             match response.status().as_u16() {
                 200 => {
-                    let body = Network::response_json(response).await?;
+                    let body = tokio::select! {
+                        _ = interrupted(&mut shutdown) => return Err(Error::message("Operation canceled")),
+                        _ = tokio::time::sleep_until(deadline) => break,
+                        result = Network::response_json(response) => match result {
+                            Ok(value) => value,
+                            Err(Error::Io(error)) => {
+                                warnings.failed(error);
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        },
+                    };
                     warnings.recovered();
                     let mut config = body
                         .get("config")
@@ -320,6 +333,40 @@ mod tests {
         assert!(warnings.due(start + Duration::from_secs(30)));
         warnings.recovered();
         assert!(warnings.due(start + Duration::from_secs(31)));
+    }
+
+    #[tokio::test]
+    async fn only_interrupted_transport_is_retryable_after_poll_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (length, interrupted) in [(128, true), (1, false)] {
+            let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", socket.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = socket.accept().await.unwrap();
+                let mut buf = [0; 4096];
+                assert!(stream.read(&mut buf).await.unwrap() > 0);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{{"
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            });
+            let reply = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .get(url)
+                .send()
+                .await
+                .unwrap();
+            let error = Network::response_json(reply).await.unwrap_err();
+            if interrupted {
+                assert!(matches!(error, Error::Io(_)));
+            } else {
+                assert!(matches!(error, Error::Json(_)));
+            }
+            server.await.unwrap();
+        }
     }
 
     fn response(uri: &str) -> Value {

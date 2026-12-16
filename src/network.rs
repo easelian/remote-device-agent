@@ -503,7 +503,10 @@ impl Network {
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|error| {
-            Error::message(format!("Hub response failed: {}", error.without_url()))
+            Error::Io(std::io::Error::other(format!(
+                "Hub response failed: {}",
+                error.without_url()
+            )))
         })? {
             if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE {
                 return Err(Error::message("Hub response exceeds 64 KiB"));
