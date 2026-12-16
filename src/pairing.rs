@@ -125,6 +125,43 @@ fn read_saved(path: &Path) -> Result<Option<Saved>> {
         .transpose()
 }
 
+// Each stage retries its own buffered request, preserving the proposal identity
+// and leaving the saved pairing intact until both cleanup calls are confirmed.
+async fn pairing_step(
+    request: reqwest::RequestBuilder,
+    expected: reqwest::StatusCode,
+) -> Result<Value> {
+    for delay in [1, 2, 4, 8, 0] {
+        let attempt = request
+            .try_clone()
+            .ok_or_else(|| Error::message("Invalid pairing request"))?;
+        let failure = match attempt.send().await {
+            Ok(reply) if reply.status() == expected => match Network::response_json(reply).await {
+                Err(Error::Io(error)) => Error::Io(error),
+                result => return result,
+            },
+            Ok(reply) => {
+                let status = reply.status().as_u16();
+                let error = Error::message(format!("Pairing request failed (HTTP {status})"));
+                if !matches!(status, 408 | 429 | 500 | 502..=504) {
+                    return Err(error);
+                }
+                error
+            }
+            Err(error) if error.is_builder() => {
+                return Err(Error::message("Invalid pairing request"));
+            }
+            Err(error) => Error::message(format!("Hub request failed: {}", error.without_url())),
+        };
+        if delay == 0 {
+            return Err(failure);
+        }
+        eprintln!("Pairing interrupted ({failure}). Retrying in {delay}s.");
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+    }
+    unreachable!()
+}
+
 pub(crate) async fn cancel_saved(network: &Network, path: &Path) -> Result<()> {
     let Some(saved) = read_saved(path)? else {
         return Ok(());
@@ -134,14 +171,17 @@ pub(crate) async fn cancel_saved(network: &Network, path: &Path) -> Result<()> {
     let device_id = saved.response["device_id"]
         .as_str()
         .ok_or_else(|| Error::message("Pending pairing has no device identity"))?;
-    let cancelled = network
-        .agent_request(
-            &saved.server,
-            "/api/pair/cancel",
-            &saved.token,
-            &json!({"device_code":request.device_code}),
-        )
-        .await?;
+    let cancelled = pairing_step(
+        network
+            .json_post(
+                &saved.server,
+                "/api/pair/cancel",
+                &json!({"device_code":request.device_code}),
+            )?
+            .bearer_auth(&saved.token),
+        reqwest::StatusCode::OK,
+    )
+    .await?;
     if cancelled["state"] != "cancelled" {
         return Err(Error::message(
             "The Hub did not confirm pairing cancellation",
@@ -149,14 +189,17 @@ pub(crate) async fn cancel_saved(network: &Network, path: &Path) -> Result<()> {
     }
     // An approved pairing can outlive its short-lived polling record. Its
     // reserved identity is persisted before the browser is opened.
-    let result = network
-        .agent_request(
-            &saved.server,
-            "/api/agent/unbind",
-            &saved.token,
-            &json!({"device_id":device_id}),
-        )
-        .await?;
+    let result = pairing_step(
+        network
+            .json_post(
+                &saved.server,
+                "/api/agent/unbind",
+                &json!({"device_id":device_id}),
+            )?
+            .bearer_auth(&saved.token),
+        reqwest::StatusCode::OK,
+    )
+    .await?;
     if result["state"] != "unbound" || result["device_id"] != device_id {
         return Err(Error::message(
             "The Hub did not confirm pending device revocation",
@@ -193,17 +236,13 @@ pub(crate) async fn pair(
             let system = system::info();
             let proposal = json!({"name":system.hostname,"hostname":system.hostname,"os":system.os,
                 "machine":system.machine,"roots":roots,"token_hash":sha256_hex(token.as_bytes())});
+            let creation = network
+                .json_post(server, "/api/pair/start", &proposal)?
+                .header("Idempotency-Key", random::url_token::<32>()?);
             let response = tokio::select! {
-                result = network.post_json(server, "/api/pair/start", &proposal) => result?,
+                result = pairing_step(creation,reqwest::StatusCode::CREATED) => result?,
                 _ = interrupted(&mut shutdown) => return Err(Error::message("Operation canceled")),
             };
-            if response.status() != reqwest::StatusCode::CREATED {
-                return Err(Error::message(format!(
-                    "The Hub could not create a pairing request (HTTP {})",
-                    response.status().as_u16()
-                )));
-            }
-            let response = Network::response_json(response).await?;
             pending(&response, server)?;
             if !response["device_id"].as_str().is_some_and(|id| {
                 !id.is_empty()
@@ -312,7 +351,10 @@ pub(crate) async fn pair(
                 }
             }
         }
-        cancel_saved(network, path).await?;
+        tokio::select! {
+            result = cancel_saved(network, path) => result?,
+            _ = interrupted(&mut shutdown) => return Err(Error::message("Operation canceled")),
+        }
         crate::binding::remove_private(&crate::binding::sidecar(path, ".pairing.json"))?;
         println!(
             "The binding request expired or was denied. Creating a new code; the browser will not be opened again automatically."
@@ -323,6 +365,45 @@ pub(crate) async fn pair(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn creation_reuses_key_and_body_after_an_interrupted_reply() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", socket.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for length in [128, 2] {
+                let (mut stream, _) = socket.accept().await.unwrap();
+                let mut data = vec![];
+                while !data.ends_with(b"\r\n\r\n{}") {
+                    assert!(stream.read_buf(&mut data).await.unwrap() > 0 && data.len() < 4096);
+                }
+                assert!(
+                    String::from_utf8(data)
+                        .unwrap()
+                        .to_lowercase()
+                        .contains("idempotency-key: same-key")
+                );
+                let reply = format!(
+                    "HTTP/1.1 201 Created\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{{}}"
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+        let network = Network::new(None, None, "", None).unwrap();
+        let request = network
+            .json_post(&origin, "/api/pair/start", &json!({}))
+            .unwrap()
+            .header("Idempotency-Key", "same-key");
+        assert_eq!(
+            pairing_step(request, reqwest::StatusCode::CREATED)
+                .await
+                .unwrap(),
+            json!({})
+        );
+        server.await.unwrap();
+    }
 
     #[test]
     fn poll_warnings_are_limited_until_the_next_outage() {

@@ -240,19 +240,25 @@ impl Network {
         })
     }
 
+    pub(crate) fn json_post(
+        &self,
+        origin: &str,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<reqwest::RequestBuilder> {
+        let url = Url::parse(origin)
+            .and_then(|url| url.join(path))
+            .map_err(|_| Error::message("Invalid Hub endpoint"))?;
+        Ok(self.client.post(url).json(body))
+    }
+
     pub async fn post_json(
         &self,
         origin: &str,
         path: &str,
         body: &serde_json::Value,
     ) -> Result<reqwest::Response> {
-        let origin = Url::parse(origin).map_err(|_| Error::message("Invalid Hub URL"))?;
-        let url = origin
-            .join(path)
-            .map_err(|_| Error::message("Invalid Hub endpoint"))?;
-        self.client
-            .post(url)
-            .json(body)
+        self.json_post(origin, path, body)?
             .send()
             .await
             .map_err(|error| Error::message(format!("Hub request failed: {}", error.without_url())))
