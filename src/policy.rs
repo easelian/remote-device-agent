@@ -24,38 +24,7 @@ const RETIRED_OPERATIONS: &[&str] = &[
     "browser_control",
 ];
 
-pub const KNOWN_OPERATIONS: &[&str] = &[
-    "browser_files",
-    "browser_human",
-    "browser_do",
-    "browser_read",
-    "browser_see",
-    "device_info",
-    "get_operation_status",
-    "get_startup",
-    "set_startup",
-    "get_agent_update",
-    "update_agent",
-    "list_directory",
-    "read_file",
-    "write_file",
-    "edit_file",
-    "make_directory",
-    "search_files",
-    "file_info",
-    "read_file_chunk",
-    "read_multiple_files",
-    "move_file",
-    "start_process",
-    "read_process",
-    "list_processes",
-    "write_process_stdin",
-    "terminate_process",
-    "start_search",
-    "get_search_results",
-    "stop_search",
-    "list_searches",
-];
+pub use crate::operations::KNOWN_OPERATIONS;
 pub const WRITE_OPERATIONS: &[&str] = &["write_file", "edit_file", "make_directory", "move_file"];
 
 #[derive(Clone)]
@@ -77,6 +46,7 @@ pub struct Sandbox {
 
 #[derive(Clone)]
 pub struct Policy {
+    pub(crate) mcp: Option<crate::mcp::Settings>,
     pub browser: crate::browser::Settings,
     pub allowed: Option<BTreeSet<String>>,
     pub readonly_roots: BTreeSet<String>,
@@ -164,6 +134,7 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             browser: crate::browser::Settings::default(),
+            mcp: None,
             allowed: None,
             readonly_roots: BTreeSet::new(),
             protected: Vec::new(),
@@ -225,6 +196,7 @@ impl Policy {
                 "audit",
                 "inherit_env",
                 "browser",
+                "mcp",
             ],
             "Hardening configuration",
         )?;
@@ -421,6 +393,7 @@ impl Policy {
             }
         }
         Ok(Self {
+            mcp: crate::mcp::Settings::parse(map.get("mcp"), sandbox.is_some())?,
             browser,
             allowed,
             readonly_roots: readonly.into_iter().collect(),

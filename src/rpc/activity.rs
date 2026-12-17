@@ -101,6 +101,7 @@ fn operation(name: &str) -> &'static str {
         SEARCH_OPERATIONS,
         STARTUP_OPERATIONS,
         BROWSER_OPERATIONS,
+        crate::mcp::OPERATIONS,
         &[
             "device_info",
             "get_operation_status",
@@ -270,6 +271,7 @@ impl Console {
     fn input(&self, out: &mut Summary, op: &str, p: &Value) {
         if self.previews
             && (FILE_OPERATIONS.contains(&op)
+                || crate::mcp::OPERATIONS.contains(&op)
                 || BROWSER_OPERATIONS.contains(&op)
                 || op == "start_search"
                 || op == "start_process")
