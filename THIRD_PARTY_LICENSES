@@ -7,8 +7,17 @@ Generate these notices together with the executable using:
 
   cargo +1.93.0 run --locked -p xtask -- native-development --target TARGET --out DIRECTORY
 
-The builder fails when an active dependency lacks packaged license metadata or
-license text. Dependencies differ by target and enabled features; notices from a
-different target must not be substituted.
+The builder requires license metadata and license text for each active dependency.
+Four crates omit their workspace license in the registry archive. The builder
+checks their version, SPDX expression and source revision before copying the
+corresponding repository LICENSE from xtask/LICENSE-jsonschema or xtask/LICENSE-simd.
+
+jsonschema-regex and jsonschema-value 0.60.2
+https://github.com/Stranger6667/jsonschema/blob/0b657fa991c9333908e8c51e8a582d602aac5391/LICENSE
+
+uuid-simd and vsimd 0.8.0
+https://github.com/Nugine/simd/blob/d74c030d9dc4f3cae02146d1f497ff62726ef09a/LICENSE
+
+Each archive contains notices for its own target and enabled features.
 
 The Agent project's Apache-2.0 license is provided separately in LICENSE.
