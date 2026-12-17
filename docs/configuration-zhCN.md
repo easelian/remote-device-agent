@@ -87,6 +87,39 @@ Linux 启动时查看 `Local browser policy`，其中显示的就是此策略文
 
 **文件路径策略不限制 Shell。** `start_process` 以 Agent 用户身份运行，可绕开 `readonly_roots` 和 `protected_paths`。需要限制时请启用沙箱或从 `allowed_operations` 移除 `start_process`。
 
+## 本地 MCP 工具
+
+默认关闭。将下面的 `mcp` 部分合并到私有策略文件，替换为你信任的服务，重启 Agent 后生效。需要配套的 Hub 版本，仅设备所有者可用。如果设置了 `allowed_operations`，还要在其中列出需要开放的操作。
+
+```json
+{
+  "version": 1,
+  "mcp": {
+    "enabled": true,
+    "mcpServers": {
+      "issues": {
+        "description": "Issue tracker",
+        "command": "/opt/issues/bin/issues-mcp",
+        "args": [],
+        "allow_tools": ["get_issue", "search_issues"]
+      },
+      "docs": {
+        "url": "http://127.0.0.1:9000/mcp",
+        "allow_tools": ["search"]
+      }
+    }
+  }
+}
+```
+
+1. `list_mcp_servers` 只读取服务名称和说明，不启动进程。
+2. `list_mcp_tools` 接收 `device_id` 和 `server`，列出获准使用的工具和参数结构。按 `next_offset` 翻页，直到返回 null。
+3. `call_mcp_tool` 接收 `device_id`、`server`、`tool` 和对象类型的 `arguments`。除投递状态外还要检查 `result.isError`。保留响应中的操作 ID。仅在发送前就需要确切 ID 时提前申请。超时后先查回执，回执不保存工具输出。
+
+每个服务都必须配置非空的 `allow_tools` 白名单。即使关闭了 Shell 和文件写入，获准调用的工具仍拥有其服务自身的权限。请将可执行文件、脚本和服务配置放在可写共享目录之外。输入和输出会经 Hub 传给 AI 客户端，原始跟踪文件也能看到这些内容。请勿将密钥放在参数或说明中。
+
+stdio 使用绝对路径的可执行文件、固定参数和最小环境，工作目录为可执行文件所在目录。配置 Shell 沙箱时不能使用 stdio 服务。Streamable HTTP 仅支持回环 IP 地址，不接受 URL 凭据和查询参数，不跟随重定向，不使用代理。Agent 只支持工具发现和调用。每个服务同时处理一个请求，目录缓存最长 60 秒，空闲 5 分钟后释放连接并回收托管进程。最多配置 16 个服务，每个服务最多授权 256 个工具。调用参数上限 64 KiB，单次响应或合并后的工具目录上限 512 KiB。
+
 ## Shell 沙箱
 
 `sandbox.mode` 默认 `"none"`。`"bwrap"` 仅用于 Linux，要求 bubblewrap 与可用的用户命名空间。探测失败时 Agent 拒绝启动，不会自动关闭隔离。

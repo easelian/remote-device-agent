@@ -99,6 +99,13 @@ pub(super) fn describe(op: &str, p: &Value) -> Option<String> {
     };
     let mut out = String::with_capacity(64);
     match op {
+        "list_mcp_tools" | "call_mcp_tool" => {
+            append(&mut out, p["server"].as_str()?, 64);
+            if let Some(tool) = p["tool"].as_str() {
+                out.push('/');
+                append(&mut out, tool, 128);
+            }
+        }
         op if op.starts_with("browser_") => browser(op, p, &mut out),
         "start_process" => {
             if let Some(cwd) = p["cwd"].as_str().filter(|s| !matches!(*s, "." | "")) {

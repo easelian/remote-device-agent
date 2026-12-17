@@ -10,18 +10,7 @@ use sha2::Sha256;
 use crate::error::{Error, Result};
 use crate::random;
 
-const TRACKED: &[&str] = &[
-    "browser_do",
-    "write_file",
-    "edit_file",
-    "make_directory",
-    "move_file",
-    "start_process",
-    "write_process_stdin",
-    "terminate_process",
-    "start_search",
-    "stop_search",
-];
+use crate::operations::MUTATIONS as TRACKED;
 
 #[derive(Clone, Debug)]
 pub struct ReceiptError {
