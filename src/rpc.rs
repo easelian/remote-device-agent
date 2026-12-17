@@ -1187,6 +1187,11 @@ impl Runtime {
                 .pointer("/operation_receipt/response_ack")
                 .and_then(Value::as_u64)
                 == Some(1);
+        let inline_rejection = operation == "start_process"
+            && message
+                .pointer("/operation_receipt/launch_rejection_ack")
+                .and_then(Value::as_u64)
+                == Some(1);
         let (done, response) = oneshot::channel();
         self.responses.fetch_add(1, Ordering::AcqRel);
         let response_flight = ResponseFlight(Arc::clone(self));
@@ -1230,8 +1235,13 @@ impl Runtime {
                         Some(&error.code),
                     ),
                 }
+                // A supporting Core commits the refusal and releases quota
+                // before ACK. A lost ACK still triggers receipt retransmission.
+                let rejected = inline_rejection
+                    && matches!(&outcome, Outcome::Failure(e)
+                    if e.code=="operation_busy" && e.state=="not_sent" && e.summary.as_object().is_some_and(|s|s.is_empty()));
                 if inline_requested
-                    && matches!(outcome, Outcome::Success(_))
+                    && (matches!(outcome, Outcome::Success(_)) || rejected)
                     && flight.runtime.defer_receipt_until_ack(id)
                 {
                     response_receipt = Some(id.clone());
