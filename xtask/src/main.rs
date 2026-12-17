@@ -180,6 +180,26 @@ fn copy_licenses(
                 files.push((name, entry.path()));
             }
         }
+        // These workspace crates omit the repository MIT text in their
+        // registry archives. Only use a reviewed copy for the exact source.
+        if files.is_empty() && license == "MIT" {
+            let reviewed = match (name, version) {
+                ("jsonschema-regex" | "jsonschema-value", "0.60.2") => {
+                    Some(("jsonschema", "0b657fa991c9333908e8c51e8a582d602aac5391"))
+                }
+                ("uuid-simd" | "vsimd", "0.8.0") => {
+                    Some(("simd", "d74c030d9dc4f3cae02146d1f497ff62726ef09a"))
+                }
+                _ => None,
+            };
+            if let Some((repo, revision)) = reviewed {
+                let vcs: Value =
+                    serde_json::from_slice(&fs::read(source.join(".cargo_vcs_info.json"))?)?;
+                if vcs["git"]["sha1"] == revision {
+                    files.push(("LICENSE".into(), root.join(format!("xtask/LICENSE-{repo}"))));
+                }
+            }
+        }
         files.sort_by(|left, right| left.0.cmp(&right.0));
         if files.is_empty() {
             return Err(format!("No packaged license text found for {name} {version}").into());
