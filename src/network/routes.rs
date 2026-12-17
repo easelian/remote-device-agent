@@ -18,10 +18,12 @@ pub(super) struct Sample {
     node_id: String,
     boot_id: String,
     connect_ms: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rtt_ms: Option<u32>,
 }
 
 impl Network {
-    async fn measure(&self, discovery: &str, c: Candidate) -> Option<Sample> {
+    async fn measure(&self, discovery: &str, c: Candidate, rtt: bool) -> Option<Sample> {
         if !identifier(&c.node_id) || !identifier(&c.boot_id) {
             return None;
         }
@@ -40,6 +42,56 @@ impl Network {
         }
         let start = Instant::now();
         let mut stream = self.dial(&target, c.connect_ip).await.ok()?;
+        if rtt {
+            use futures_util::SinkExt;
+            use tokio_tungstenite::tungstenite::Message;
+            let url = Url::parse(&c.agent_url)
+                .ok()?
+                .join("/agent/cluster/probe")
+                .ok()?;
+            let mut req = url.as_str().into_client_request().ok()?;
+            let nonce = crate::random::hex_token::<16>().ok()?;
+            req.headers_mut().insert("x-rdh-probe", nonce.parse().ok()?);
+            req.headers_mut()
+                .insert("x-rdh-probe-rtt", "1".parse().ok()?);
+            let config = WebSocketConfig::default()
+                .max_message_size(Some(1024))
+                .max_frame_size(Some(1024));
+            let (mut ws, _) = tokio_tungstenite::client_async_tls_with_config(
+                req,
+                stream,
+                Some(config),
+                Some(Connector::Rustls(Arc::clone(&self.tls))),
+            )
+            .await
+            .ok()?;
+            let Message::Text(body) = ws.next().await?.ok()? else {
+                return None;
+            };
+            let hello: serde_json::Value = serde_json::from_str(&body).ok()?;
+            if hello["service"] != "rdh-core"
+                || hello["node_id"] != c.node_id
+                || hello["boot_id"] != c.boot_id
+                || hello["nonce"] != nonce
+            {
+                return None;
+            }
+            let connect_ms = start.elapsed().as_millis().clamp(1, 1500) as u32;
+            let sent = Instant::now();
+            ws.send(Message::Text(nonce.clone().into())).await.ok()?;
+            let Message::Text(echo) = ws.next().await?.ok()? else {
+                return None;
+            };
+            if echo.as_str() != nonce {
+                return None;
+            }
+            return Some(Sample {
+                node_id: c.node_id,
+                boot_id: c.boot_id,
+                connect_ms,
+                rtt_ms: Some(sent.elapsed().as_millis().clamp(1, 1500) as u32),
+            });
+        }
         if scheme == "https" {
             let name = target.host_str()?.trim_matches(['[', ']']).to_owned();
             let name = ServerName::try_from(name).ok()?;
@@ -67,6 +119,7 @@ impl Network {
         Some(Sample {
             node_id: c.node_id,
             boot_id: c.boot_id,
+            rtt_ms: None,
             connect_ms: start.elapsed().as_millis().clamp(1, 1500) as u32,
         })
     }
@@ -90,7 +143,7 @@ impl Network {
             .client
             .post(url)
             .header("x-rdh-agent-transport", "direct-ip-v2")
-            .header("accept", "application/vnd.rdh.core-probes+json")
+            .header("accept", "application/vnd.rdh.core-probes+json;version=2")
             .bearer_auth(token)
             .json(&body);
         let reply = timeout(Duration::from_millis(900), async {
@@ -101,27 +154,32 @@ impl Network {
         .ok()
         .flatten()
         .ok_or_else(|| Error::message("Core candidates unavailable"))?;
-        if reply["version"] != 1 || reply["probe_version"] != 1 {
+        let rtt = reply["probe_version"] == 2;
+        if reply["version"] != 1 || (!rtt && reply["probe_version"] != 1) {
             return Err(Error::message(
                 "This Gate does not offer direct Core probes",
             ));
         }
         let candidates: Vec<Candidate> = serde_json::from_value(reply["candidates"].clone())
             .map_err(|_| Error::message("Invalid Core candidates"))?;
-        if candidates.len() > 3 {
+        let limit = if rtt { 4 } else { 3 };
+        if candidates.len() > limit {
             return Err(Error::message("Too many Core candidates"));
         }
         let mut probes = stream::iter(candidates)
-            .map(|c| self.measure(origin, c))
-            .buffer_unordered(3);
+            .map(|c| self.measure(origin, c, rtt))
+            .buffer_unordered(limit);
         let mut samples = Vec::new();
-        let _ = timeout(Duration::from_millis(1100), async {
-            while let Some(sample) = probes.next().await {
-                if let Some(sample) = sample {
-                    samples.push(sample);
+        let _ = timeout(
+            Duration::from_millis(if rtt { 1600 } else { 1100 }),
+            async {
+                while let Some(sample) = probes.next().await {
+                    if let Some(sample) = sample {
+                        samples.push(sample);
+                    }
                 }
-            }
-        })
+            },
+        )
         .await;
         Ok(samples)
     }
@@ -132,6 +190,55 @@ mod tests {
     use super::*;
     use axum::{Json, Router, http::StatusCode, routing::post};
     use serde_json::{Value, json};
+
+    #[tokio::test]
+    async fn warm_probe_binds_identity_and_excludes_slow_upgrade() {
+        use axum::extract::ws::{Message, WebSocketUpgrade};
+        use axum::routing::get;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        async fn echo(
+            headers: axum::http::HeaderMap,
+            ws: WebSocketUpgrade,
+        ) -> axum::response::Response {
+            assert!(!headers.contains_key("authorization"));
+            let nonce = headers["x-rdh-probe"].to_str().unwrap().to_owned();
+            assert_eq!(headers["x-rdh-probe-rtt"], "1");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            ws.on_upgrade(move |mut stream| async move {
+                let hello =
+                    json!({"node_id":"one","boot_id":"boot","service":"rdh-core","nonce":nonce});
+                stream
+                    .send(Message::Text(hello.to_string().into()))
+                    .await
+                    .unwrap();
+                if let Some(Ok(Message::Text(text))) = stream.recv().await {
+                    stream.send(Message::Text(text)).await.unwrap();
+                }
+            })
+        }
+        let app = Router::new().route("/agent/cluster/probe", get(echo));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let net = Network::new(None, None, "", None).unwrap();
+        let candidate = |boot: &str| Candidate {
+            node_id: "one".into(),
+            boot_id: boot.into(),
+            agent_url: format!("ws://{addr}/"),
+            connect_ip: None,
+        };
+        let sample = net
+            .measure("http://localhost", candidate("boot"), true)
+            .await
+            .unwrap();
+        assert!(sample.connect_ms >= 95);
+        assert!(sample.rtt_ms.unwrap() < sample.connect_ms);
+        assert!(
+            net.measure("http://localhost", candidate("old"), true)
+                .await
+                .is_none()
+        );
+        server.abort();
+    }
 
     #[tokio::test]
     async fn mixed_gate_versions_retry_same_assignment_without_measurements() {
