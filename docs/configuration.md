@@ -102,6 +102,39 @@ The policy controls which operations may be called. Path and read-only root rule
 
 **File path policies do not constrain the shell.** `start_process` runs as the Agent's user and can bypass `readonly_roots` and `protected_paths`. To constrain shell access, use sandboxing or remove `start_process` from `allowed_operations`.
 
+## Local MCP tools
+
+Local MCP is off by default. Merge the `mcp` section into your private policy file and restart the Agent. Replace the examples with trusted services. Only the device owner can use these operations through a compatible Hub. If you set `allowed_operations`, include the operations you want to use.
+
+```json
+{
+  "version": 1,
+  "mcp": {
+    "enabled": true,
+    "mcpServers": {
+      "issues": {
+        "description": "Issue tracker",
+        "command": "/opt/issues/bin/issues-mcp",
+        "args": [],
+        "allow_tools": ["get_issue", "search_issues"]
+      },
+      "docs": {
+        "url": "http://127.0.0.1:9000/mcp",
+        "allow_tools": ["search"]
+      }
+    }
+  }
+}
+```
+
+1. `list_mcp_servers` reads names and descriptions without starting processes.
+2. `list_mcp_tools` takes `device_id` and `server`. It lists approved tools with their input schemas. Follow `next_offset` until null.
+3. `call_mcp_tool` takes `device_id`, `server`, `tool` and an `arguments` object. Check `result.isError` separately from delivery status. Keep the returned operation ID. Reserve one first only if you need the exact ID before dispatch. After a timeout check the receipt before retrying. Receipts do not retain the tool output.
+
+Each server needs an explicit, nonempty `allow_tools` list. A permitted tool runs with its service's privileges even when shell commands and file writes are disabled. Keep executables, scripts and service configuration outside writable shares. Inputs and outputs pass through the Hub to the AI client and are visible in raw traces. Do not put secrets in arguments or descriptions.
+
+Use an absolute executable path for stdio, with fixed arguments and a minimal environment. The working directory is the executable's directory. A configured shell sandbox precludes stdio services. For Streamable HTTP use a literal loopback IP. URL credentials, query strings, redirects and proxies are disabled. The Agent supports tool discovery and calls only. It runs one request per service at a time, caches the catalog for up to 60 seconds and releases idle connections and managed processes after five minutes. Limits are 16 services, 256 approved tools per service, 64 KiB of arguments and 512 KiB per reply or combined catalog.
+
 ## Shell sandbox
 
 `sandbox.mode` is either `"none"` (the default) or `"bwrap"`. The `bwrap` mode is Linux-only and requires bubblewrap plus working user namespaces. The Agent probes availability at startup and **refuses to start** if isolation is unavailable; it never silently falls back to unisolated execution.

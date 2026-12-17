@@ -125,6 +125,9 @@ impl Jobs {
 
 fn columns(op: &'static str) -> (&'static str, &'static str) {
     match op {
+        "list_mcp_servers" => ("mcp", "servers"),
+        "list_mcp_tools" => ("mcp", "tools"),
+        "call_mcp_tool" => ("mcp", "call"),
         "list_directory" => ("dir", "list"),
         "make_directory" => ("dir", "create"),
         "file_info" => ("file", "info"),

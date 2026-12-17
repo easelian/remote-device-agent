@@ -177,6 +177,7 @@ pub struct Runtime {
     audit: Option<Arc<AuditLog>>,
     pub receipts: Receipts,
     browsers: Arc<Browsers>,
+    mcp: Option<crate::mcp::Manager>,
     browser_work: Arc<Semaphore>,
     browser_control: Arc<Semaphore>,
     ordinary: Arc<Semaphore>,
@@ -313,6 +314,7 @@ impl Runtime {
         let receipts = Receipts::new(&config.token)?;
         Ok(Arc::new(Self {
             activity,
+            mcp: policy.mcp.as_ref().map(crate::mcp::Manager::new),
             config,
             policy,
             files,
@@ -610,6 +612,14 @@ impl Runtime {
         operations.extend_from_slice(FILE_OPERATIONS);
         operations.extend_from_slice(SEARCH_OPERATIONS);
         operations.extend_from_slice(PROCESS_OPERATIONS);
+        if self.mcp.is_some() {
+            operations.extend(crate::mcp::OPERATIONS.iter().copied().filter(|op| {
+                self.policy
+                    .allowed
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(*op))
+            }));
+        }
         let browser = self.browsers.info();
         // Sessions exist only in the v2 runtime, so nothing is offered without it.
         if browser["v2"]["available"] == true {
@@ -798,6 +808,16 @@ impl Runtime {
             ));
         }
         let result = match request.operation.as_str() {
+            op if crate::mcp::OPERATIONS.contains(&op) => match &self.mcp {
+                Some(manager) => tokio::runtime::Handle::current()
+                    .block_on(manager.run(op, &request.params, request.deadline))
+                    .map_err(|e| Failure::new(e.code, e.message, e.state)),
+                None => Err(Failure::new(
+                    "policy_operation_denied",
+                    "Local MCP disabled",
+                    "not_sent",
+                )),
+            },
             operation if BROWSER_OPERATIONS.contains(&operation) => request
                 .browser_principal
                 .as_ref()
@@ -1063,6 +1083,14 @@ impl Runtime {
                 return Ok(());
             }
         };
+        if operation == "call_mcp_tool" && message.get("operation_receipt").is_none() {
+            reject(&Failure::new(
+                "operation_unavailable",
+                "Local MCP calls require a receipt",
+                "not_sent",
+            ));
+            return Ok(());
+        }
         let browser_principal = if BROWSER_OPERATIONS.contains(&operation) {
             let principal = message
                 .get("browser_principal")
@@ -1182,7 +1210,7 @@ impl Runtime {
         };
         let response_sender = sender.clone();
         let response_id = id.to_owned();
-        let inline_requested = matches!(operation, "write_file" | "start_process")
+        let inline_requested = crate::operations::MUTATIONS.contains(&operation)
             && message
                 .pointer("/operation_receipt/response_ack")
                 .and_then(Value::as_u64)
@@ -1305,6 +1333,9 @@ impl Runtime {
     pub async fn shutdown(&self) -> bool {
         self.closing.store(true, Ordering::Release);
         self.browsers.stop_all();
+        if let Some(mcp) = &self.mcp {
+            mcp.close();
+        }
         if let Ok(mut connection) = self.connection.lock() {
             *connection = None;
         }
@@ -1778,6 +1809,27 @@ mod tests {
             "after execution"
         );
         assert_eq!(runtime.receipts.pending(), vec![unconfirmed]);
+    }
+
+    #[tokio::test]
+    async fn directory_creation_can_acknowledge_in_the_response() {
+        let fixture = Fixture::new();
+        let runtime = fixture.runtime(None);
+        let (sender, mut rx, _) = channel();
+        assert!(runtime.bind(1, sender.clone()));
+        let op = "4".repeat(32);
+        let instance = &runtime.receipts.instance_id;
+        let mut request = write("mkdir", 5000, Some((&op, instance)));
+        request["operation"] = json!("make_directory");
+        request["params"] = json!({"root":"work", "path":"new-dir"});
+        request["operation_receipt"]["response_ack"] = json!(1);
+        runtime.receive(&request, &sender, &ids()).unwrap();
+        let reply = next_frame(&mut rx).await;
+        assert_eq!(reply["type"], "result");
+        assert_eq!(reply["receipt_ack"], op);
+        assert!(fixture.0.join("new-dir").is_dir());
+        runtime.acknowledge(&json!({"operation_id":op,"instance_id":instance}));
+        assert!(runtime.receipts.pending().is_empty());
     }
 
     #[tokio::test]
