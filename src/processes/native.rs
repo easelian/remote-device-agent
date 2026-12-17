@@ -190,7 +190,10 @@ struct Registry {
     starts: usize,
     jobs: VecDeque<Arc<Job>>,
 }
+type Watch = Box<dyn FnOnce() + Send>;
+
 struct Inner {
+    idle: Mutex<Vec<mpsc::Sender<Watch>>>,
     config: DeviceConfig,
     files: Arc<Files>,
     sandbox: Arc<Sandbox>,
@@ -198,6 +201,43 @@ struct Inner {
     on_exit: Option<ExitHook>,
     registry: Mutex<Registry>,
 }
+impl Inner {
+    // Assign work only to an idle thread. A long-running process must
+    // never queue the supervisor of a newly spawned child behind it.
+    fn watch(self: &Arc<Self>, mut work: Watch) -> io::Result<()> {
+        while let Some(sender) = lock(&self.idle).pop() {
+            match sender.send(work) {
+                Ok(()) => return Ok(()),
+                Err(error) => work = error.0,
+            }
+        }
+        let owner = Arc::downgrade(self);
+        thread::Builder::new()
+            .name("rdh-process".into())
+            .spawn(move || {
+                loop {
+                    work();
+                    let (tx, rx) = mpsc::channel();
+                    {
+                        let Some(inner) = owner.upgrade() else { break };
+                        let mut idle = lock(&inner.idle);
+                        if idle.len() >= inner.config.max_processes as usize {
+                            break;
+                        }
+                        idle.push(tx);
+                    }
+                    // The registry owns the sender. Dropping it releases idle
+                    // threads without retaining roots, jobs or completion hooks.
+                    match rx.recv() {
+                        Ok(next) => work = next,
+                        Err(_) => break,
+                    }
+                }
+            })?;
+        Ok(())
+    }
+}
+
 pub struct Processes {
     inner: Arc<Inner>,
 }
@@ -310,6 +350,7 @@ impl Processes {
                 sandbox,
                 inherit_env,
                 on_exit,
+                idle: Mutex::new(Vec::new()),
                 registry: Mutex::new(Registry {
                     accepting: true,
                     closing: false,
@@ -470,18 +511,13 @@ impl Processes {
         let (sender, receiver) = mpsc::channel::<Result<Child, io::Error>>();
         let watched = Arc::clone(&job);
         let hook = self.inner.on_exit.clone();
-        if let Err(error) = thread::Builder::new()
-            .name("rdh-process".into())
-            .spawn(move || match receiver.recv() {
-                Ok(Ok(child)) => {
-                    supervise(&watched, child, Duration::from_secs(timeout), hook.as_ref())
-                }
-                Ok(Err(error)) => finish_spawn_failure(&watched, error, hook.as_ref()),
-                Err(_) => {
-                    finish_spawn_failure(&watched, platform::cancelled_error(), hook.as_ref())
-                }
-            })
-        {
+        if let Err(error) = self.inner.watch(Box::new(move || match receiver.recv() {
+            Ok(Ok(child)) => {
+                supervise(&watched, child, Duration::from_secs(timeout), hook.as_ref())
+            }
+            Ok(Err(error)) => finish_spawn_failure(&watched, error, hook.as_ref()),
+            Err(_) => finish_spawn_failure(&watched, platform::cancelled_error(), hook.as_ref()),
+        })) {
             finish_spawn_failure(&job, error, self.inner.on_exit.as_ref());
             return Err(start_failure(&job));
         }
@@ -514,7 +550,7 @@ impl Processes {
         while !state.ready && Instant::now() < deadline {
             state = job
                 .changed
-                .wait_timeout(state, TICK)
+                .wait_timeout(state, deadline.saturating_duration_since(Instant::now()))
                 .unwrap_or_else(|error| error.into_inner())
                 .0;
         }

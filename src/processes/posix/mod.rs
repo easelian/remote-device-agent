@@ -615,6 +615,37 @@ mod tests {
     }
 
     #[test]
+    fn foreground_supervisors_are_reused_without_delaying_background_jobs() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let target = seen.clone();
+        let f = Fixture::configured(
+            |c| c.max_processes = 2,
+            Some(Arc::new(move |_, _| {
+                lock(&target).push(thread::current().id());
+            })),
+            vec![],
+        );
+        let bg = f.start("exec sleep 10", 0.0);
+        for _ in 0..8 {
+            let result = f.start("printf hello", 2.0);
+            assert_eq!(result["output"], "hello");
+            assert_eq!(result["cleanup_pending"], false);
+            let until = Instant::now() + Duration::from_secs(1);
+            while lock(&f.processes.inner.idle).is_empty() {
+                assert!(Instant::now() < until);
+                thread::yield_now();
+            }
+        }
+        let ids = lock(&seen).clone();
+        assert_eq!(ids.len(), 8);
+        assert!(ids.iter().all(|id| *id == ids[0]));
+        let stop = f
+            .call("terminate_process", json!({"job_id":bg["job_id"]}))
+            .unwrap();
+        assert_eq!(stop["cleanup_pending"], false);
+    }
+
+    #[test]
     fn short_process_shell_syntax_unicode_cwd_and_exit_hook() {
         let exits = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&exits);
