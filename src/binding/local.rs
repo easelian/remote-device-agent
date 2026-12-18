@@ -24,6 +24,17 @@ pub(super) fn instance_process(config: &Path) -> Result<Option<(u32, String)>> {
         .transpose()
 }
 
+pub(crate) fn active_nonce(config: &Path) -> Result<Option<String>> {
+    let Some(raw) = read_optional(&sidecar(config, ".instance.json"))? else {
+        return Ok(None);
+    };
+    let instance: Instance = serde_json::from_slice(&raw)?;
+    Ok(
+        crate::process_identity::running(instance.pid, &instance.started)?
+            .then_some(instance.nonce),
+    )
+}
+
 pub(crate) fn active(config: &Path) -> Result<Option<(u32, Value)>> {
     let Some(raw) = read_optional(&sidecar(config, ".instance.json"))? else {
         return Ok(None);
@@ -50,6 +61,7 @@ pub(crate) struct Running {
     path: PathBuf,
     nonce: String,
     started: String,
+    pub(crate) changes: std::sync::Arc<tokio::sync::Notify>,
     watcher: tokio::task::JoinHandle<()>,
 }
 
@@ -91,7 +103,13 @@ pub(crate) fn watch_directory(
         .map_err(io::Error::from)
 }
 
-async fn watch_unbind(config: PathBuf, stop: watch::Sender<bool>) {
+async fn watch_unbind(
+    config: PathBuf,
+    stop: watch::Sender<bool>,
+    changes_hint: std::sync::Arc<tokio::sync::Notify>,
+) {
+    #[cfg(not(target_os = "linux"))]
+    let mut next_hint = tokio::time::Instant::now();
     // Install the watch before checking the durable marker, including on rearm.
     #[cfg(target_os = "linux")]
     let mut changes = watch_directory(&config).ok();
@@ -103,6 +121,14 @@ async fn watch_unbind(config: PathBuf, stop: watch::Sender<bool>) {
                 eprintln!("Cannot inspect unbind state; stopping Agent: {error}");
                 break;
             }
+        }
+        // Share the existing private-directory watch with the MCP control path.
+        #[cfg(target_os = "linux")]
+        changes_hint.notify_one();
+        #[cfg(not(target_os = "linux"))]
+        if tokio::time::Instant::now() >= next_hint {
+            changes_hint.notify_one();
+            next_hint = tokio::time::Instant::now() + Duration::from_millis(250);
         }
         #[cfg(target_os = "linux")]
         if let Some(fd) = &changes {
@@ -143,13 +169,19 @@ impl Running {
                 status: json!({"state":"starting"}),
             })?,
         )?;
-        let watcher = tokio::spawn(watch_unbind(config.to_path_buf(), stop));
+        let changes = std::sync::Arc::new(tokio::sync::Notify::new());
+        let watcher = tokio::spawn(watch_unbind(config.to_path_buf(), stop, changes.clone()));
         Ok(Self {
             path,
             nonce,
             started,
+            changes,
             watcher,
         })
+    }
+
+    pub(crate) fn nonce(&self) -> &str {
+        &self.nonce
     }
 
     pub fn status(&self, status: Value) -> Result<()> {
@@ -195,7 +227,7 @@ mod tests {
         let config = directory.join("config.json");
         let notification = watch_directory(&config).unwrap();
         let (stop, mut receiver) = watch::channel(false);
-        let task = tokio::spawn(watch_unbind(config.clone(), stop));
+        let task = tokio::spawn(watch_unbind(config.clone(), stop, Default::default()));
         tokio::task::yield_now().await;
 
         request_unbind(&config).unwrap();
@@ -212,7 +244,7 @@ mod tests {
         task.await.unwrap();
 
         let (stop, receiver) = watch::channel(false);
-        watch_unbind(config, stop).await;
+        watch_unbind(config, stop, Default::default()).await;
         assert!(*receiver.borrow());
         std::fs::remove_dir_all(directory).unwrap();
     }

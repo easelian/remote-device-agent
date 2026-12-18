@@ -1,9 +1,15 @@
 //! Request-scoped MCP transport. One outstanding request per connection.
 //! A timeout discards the entire connection; a tool call is never replayed.
-use super::{Fault, Result, config::Server};
+use super::{Endpoint, Fault, Result};
 use reqwest::{Client, Response, header::HeaderValue};
 use serde_json::{Value, json};
-use std::process::Stdio;
+use std::{
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -14,21 +20,72 @@ const MODERN: &str = "2026-07-28";
 const LEGACY: &str = "2025-11-25";
 
 struct Pipes {
-    child: Child,
-    input: ChildStdin,
-    output: BufReader<ChildStdout>,
+    child: Option<ManagedChild>,
+    input: Option<ChildStdin>,
+    replies: tokio::sync::mpsc::Receiver<Result<Value>>,
+    reader: tokio::task::AbortHandle,
 }
 
-impl Drop for Pipes {
-    fn drop(&mut self) {
-        #[cfg(unix)]
+struct ManagedChild {
+    child: Child,
+    // The next launch waits until this child has actually exited.
+    _lease: tokio::sync::OwnedMutexGuard<()>,
+    _tracked: tokio::sync::watch::Receiver<()>,
+}
+
+impl ManagedChild {
+    #[cfg(unix)]
+    fn signal(&self, signal: i32) {
         if let Some(pid) = self.child.id() {
-            // process_group(0) below creates a private group for this child.
+            // process_group(0) creates a private group for this child.
             unsafe {
-                libc::kill(-(pid as i32), libc::SIGKILL);
+                libc::kill(-(pid as i32), signal);
             }
         }
+    }
+    fn kill(&mut self) {
+        #[cfg(unix)]
+        self.signal(libc::SIGKILL);
         let _ = self.child.start_kill();
+    }
+    async fn exited(&mut self) -> bool {
+        matches!(
+            tokio::time::timeout(std::time::Duration::from_millis(400), self.child.wait()).await,
+            Ok(Ok(_))
+        )
+    }
+    async fn reap(mut self) {
+        if self.exited().await {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            self.signal(libc::SIGTERM);
+            if self.exited().await {
+                return;
+            }
+        }
+        self.kill();
+        let _ = self.child.wait().await;
+    }
+}
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        if self.child.id().is_some() {
+            self.kill()
+        }
+    }
+}
+impl Drop for Pipes {
+    fn drop(&mut self) {
+        // EOF is the normal stdio shutdown. Keep waits off the caller path.
+        drop(self.input.take());
+        self.reader.abort();
+        if let Some(child) = self.child.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(child.reap());
+        }
     }
 }
 
@@ -45,19 +102,21 @@ pub(super) struct Connection {
     wire: Wire,
     version: &'static str,
     sequence: u64,
-    pub changed: bool,
+    pub changed: Arc<AtomicBool>,
 }
 
 fn parse(raw: &[u8]) -> Result<Value> {
     serde_json::from_slice(raw).map_err(|_| Fault::PROTOCOL)
 }
 
-fn answer(value: Value, id: u64, changed: &mut bool) -> Result<Option<Value>> {
+fn answer(value: Value, id: u64, changed: &AtomicBool) -> Result<Option<Value>> {
     if value["jsonrpc"] != "2.0" {
         return Err(Fault::PROTOCOL);
     }
     if value.get("id").is_none() && value["method"].is_string() {
-        *changed |= value["method"] == "notifications/tools/list_changed";
+        if value["method"] == "notifications/tools/list_changed" {
+            changed.store(true, Ordering::Release)
+        }
         return Ok(None);
     }
     if value["id"] != id
@@ -69,7 +128,7 @@ fn answer(value: Value, id: u64, changed: &mut bool) -> Result<Option<Value>> {
     Ok(Some(value))
 }
 
-async fn http_reply(mut response: Response, id: u64, changed: &mut bool) -> Result<Value> {
+async fn http_reply(mut response: Response, id: u64, changed: &AtomicBool) -> Result<Value> {
     let sse = match response
         .headers()
         .get("content-type")
@@ -119,9 +178,75 @@ async fn http_reply(mut response: Response, id: u64, changed: &mut bool) -> Resu
     answer(parse(&bytes)?, id, changed)?.ok_or(Fault::PROTOCOL)
 }
 
+// One bounded reader per live stdio session. It sleeps on the pipe while
+// idle so notifications invalidate cached pages even between requests.
+async fn read_pipe(
+    stdout: ChildStdout,
+    changed: Arc<AtomicBool>,
+    tx: tokio::sync::mpsc::Sender<Result<Value>>,
+) {
+    let mut output = BufReader::new(stdout);
+    let mut line = Vec::new();
+    loop {
+        let response = async {
+            let mut remaining = LIMIT;
+            for _ in 0..64 {
+                line.clear();
+                let n = (&mut output)
+                    .take(remaining as u64)
+                    .read_until(b'\n', &mut line)
+                    .await
+                    .map_err(|_| Fault::IO)?;
+                if n == 0 {
+                    return Err(Fault::IO);
+                }
+                if !line.ends_with(b"\n") {
+                    return Err(Fault::LIMIT);
+                }
+                remaining -= n;
+                let v = parse(&line)?;
+                if v.get("id").is_some() {
+                    return Ok(v);
+                }
+                answer(v, 0, &changed)?;
+            }
+            Err(Fault::LIMIT)
+        }
+        .await;
+        let failed = response.is_err();
+        if tx.send(response).await.is_err() || failed {
+            return;
+        }
+    }
+}
+
 impl Connection {
-    fn open(server: &Server) -> Result<Self> {
+    pub(super) fn invalidated(&self) -> bool {
+        self.changed.load(Ordering::Acquire)
+    }
+    pub(super) fn begin_refresh(&self) {
+        self.changed.store(false, Ordering::Release)
+    }
+    pub(super) fn modern(&self) -> bool {
+        self.version == MODERN
+    }
+
+    // Check only a managed child, immediately before reuse. Never repeat a
+    // request if the process dies after dispatch.
+    pub(super) fn exited(&mut self) -> bool {
+        match &mut self.wire {
+            Wire::Pipe(pipes) => {
+                !matches!(pipes.child.as_mut().unwrap().child.try_wait(), Ok(None))
+            }
+            Wire::Http { .. } => false,
+        }
+    }
+
+    async fn open(endpoint: &Endpoint) -> Result<Self> {
+        let server = &endpoint.server;
+        let changed = Arc::new(AtomicBool::new(false));
         let wire = if let Some(exe) = &server.command {
+            let lease = endpoint.child_lock.clone().lock_owned().await;
             let mut cmd = Command::new(exe);
             cmd.args(&server.args)
                 .env_clear()
@@ -138,10 +263,18 @@ impl Connection {
                 cmd.env("SystemRoot", root);
             }
             let mut child = cmd.spawn().map_err(|_| Fault::IO)?;
+            let (tx, replies) = tokio::sync::mpsc::channel(1);
+            let stdout = child.stdout.take().ok_or(Fault::IO)?;
+            let reader = tokio::spawn(read_pipe(stdout, changed.clone(), tx)).abort_handle();
             Wire::Pipe(Box::new(Pipes {
-                input: child.stdin.take().ok_or(Fault::IO)?,
-                output: BufReader::new(child.stdout.take().ok_or(Fault::IO)?),
-                child,
+                input: Some(child.stdin.take().ok_or(Fault::IO)?),
+                replies,
+                reader,
+                child: Some(ManagedChild {
+                    child,
+                    _lease: lease,
+                    _tracked: endpoint.events.children.subscribe(),
+                }),
             }))
         } else {
             let client = Client::builder()
@@ -161,12 +294,12 @@ impl Connection {
             wire,
             version: MODERN,
             sequence: 0,
-            changed: false,
+            changed,
         })
     }
 
-    pub async fn connect(server: &Server) -> Result<Self> {
-        let mut conn = Self::open(server)?;
+    pub async fn connect(endpoint: &Endpoint) -> Result<Self> {
+        let mut conn = Self::open(endpoint).await?;
         // Only discovery can fall back to a legacy handshake.
         let probe = tokio::time::timeout(
             std::time::Duration::from_secs(2),
@@ -179,7 +312,7 @@ impl Connection {
             Ok(Err(Fault::LEGACY_HTTP)) => {}
             Err(_) | Ok(Err(Fault::IO)) if matches!(conn.wire, Wire::Pipe(_)) => {
                 drop(conn);
-                conn = Self::open(server)?;
+                conn = Self::open(endpoint).await?;
             }
             _ => return Err(Fault::PROTOCOL),
         }
@@ -243,31 +376,17 @@ impl Connection {
             Wire::Pipe(p) => {
                 let mut bytes = serde_json::to_vec(&message).map_err(|_| Fault::PROTOCOL)?;
                 bytes.push(b'\n');
-                p.input.write_all(&bytes).await.map_err(|_| Fault::IO)?;
+                p.input
+                    .as_mut()
+                    .unwrap()
+                    .write_all(&bytes)
+                    .await
+                    .map_err(|_| Fault::IO)?;
                 if notification {
                     return Ok(Value::Null);
                 }
-                let mut remaining = LIMIT;
-                let mut line = Vec::new();
-                for _ in 0..64 {
-                    line.clear();
-                    let n = (&mut p.output)
-                        .take(remaining as u64)
-                        .read_until(b'\n', &mut line)
-                        .await
-                        .map_err(|_| Fault::IO)?;
-                    if n == 0 {
-                        return Err(Fault::IO);
-                    }
-                    if !line.ends_with(b"\n") {
-                        return Err(Fault::LIMIT);
-                    }
-                    remaining -= n;
-                    if let Some(v) = answer(parse(&line)?, id, &mut self.changed)? {
-                        return Ok(v);
-                    }
-                }
-                Err(Fault::LIMIT)
+                let value = p.replies.recv().await.ok_or(Fault::IO)??;
+                answer(value, id, &self.changed)?.ok_or(Fault::PROTOCOL)
             }
             Wire::Http {
                 client,
@@ -303,7 +422,7 @@ impl Connection {
                 if notification {
                     return Ok(Value::Null);
                 }
-                http_reply(response, id, &mut self.changed).await
+                http_reply(response, id, &self.changed).await
             }
         }
     }

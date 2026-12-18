@@ -47,4 +47,7 @@ pub const KNOWN_OPERATIONS: &[&str] = &[
     "set_startup",
     "get_agent_update",
     "update_agent",
+    "get_mcp_settings",
+    "set_mcp_settings",
+    "check_mcp_export",
 ];

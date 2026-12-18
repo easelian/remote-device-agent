@@ -1,8 +1,10 @@
 //! The public CLI has start, lifecycle, and diagnostic commands.
 use crate::error::{Error, Result};
+pub use crate::mcp::local::{Command as McpCommand, run as run_mcp};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
+    Mcp(McpCommand),
     Help,
     Version,
     Launch,
@@ -89,6 +91,8 @@ pub fn parse(argv: &[String]) -> Result<Action> {
             env!("RDH_COMMAND"),
             " [--quiet|--verbose|--debug] --trace <new-file.jsonl>"
         ))),
+        ["mcp", "-h" | "--help"] => Ok(Action::Help),
+        ["mcp", args @ ..] => McpCommand::parse(args).map(Action::Mcp),
         ["unbind"] => Ok(Action::Unbind),
         ["update"] => Ok(Action::Update),
         ["doctor"] => Ok(Action::Doctor),
@@ -104,7 +108,7 @@ pub fn parse(argv: &[String]) -> Result<Action> {
 
 pub fn help() -> String {
     format!(
-        "Remote Device Agent {}\n\n  {command}              Start; open the browser and wait for approval when unbound\n  {command} --quiet      Hide live activity (default for redirected stderr)\n  {command} --verbose    Show detailed activity and connection events\n  {command} --debug      Also show RPC timing and request metadata\n  {command} --trace FILE Record complete RPC payloads to a new private JSONL file (may contain secrets)\n  RDH_LOG_LEVEL=quiet|normal|verbose|debug (normal on a terminal)\n  {command} unbind       Revoke access, disable automatic startup, and stop the Agent\n  {command} update       Update the connected Agent or a stopped native installation\n  {command} doctor       Show installation and automatic startup paths\n  {command} --help       Show this help\n  {command} --version    Show the version\n",
+        "Remote Device Agent {}\n\n  {command}              Start; open the browser and wait for approval when unbound\n  {command} --quiet      Hide live activity (default for redirected stderr)\n  {command} --verbose    Show detailed activity and connection events\n  {command} --debug      Also show RPC timing and request metadata\n  {command} --trace FILE Record complete RPC payloads to a new private JSONL file (may contain secrets)\n  RDH_LOG_LEVEL=quiet|normal|verbose|debug (normal on a terminal)\n  {command} unbind       Revoke access, disable automatic startup, and stop the Agent\n  {command} update       Update the connected Agent or a stopped native installation\n  {command} doctor       Show installation and automatic startup paths\n  {command} mcp list              Show configured services and their effective grants\n  {command} mcp tools SERVER      Show configured tools and permissions without starting the service\n  {command} mcp check SERVER      Refresh the approved tool list without calling tools\n  {command} mcp enable SERVER     Restore the saved selection\n  {command} mcp disable SERVER    Hide the service and close its connection\n  {command} mcp reload            Re-read the local MCP policy now\n  {command} --help       Show this help\n  {command} --version    Show the version\n",
         env!("CARGO_PKG_VERSION"),
         command = crate::COMMAND
     )

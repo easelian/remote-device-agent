@@ -75,7 +75,7 @@ For example: ~/.config/remote-device-hub/<hash>-default.policy.json
 
 The file has the same privacy requirements as the main configuration: current-user ownership and mode `0600` on Linux/macOS, or a private ACL owned by the current user with inheritance disabled on Windows. Symbolic links and Windows reparse paths are prohibited; the Agent refuses to start if it encounters them. Fields are strictly validated, and unknown fields cause an error.
 
-On Linux, look for `Local browser policy` at startup. It prints the path of this same policy file. Check root names with `device_info`. Stop the Agent, merge changes into the existing file, restart and check `device_info.hardening`.
+On Linux, look for `Local browser policy` at startup. It prints the path of this same policy file. Check root names with `device_info`. For MCP-only changes, save the file directly. For other settings, stop the Agent, merge changes into the existing file, restart and check `device_info.hardening`.
 
 ## Make a shared directory read-only
 
@@ -104,7 +104,7 @@ The policy controls which operations may be called. Path and read-only root rule
 
 ## Local MCP tools
 
-Local MCP is off by default. Merge the `mcp` section into your private policy file and restart the Agent. Replace the examples with trusted services. Only the device owner can use these operations through a compatible Hub. If you set `allowed_operations`, include the operations you want to use.
+Local MCP is off by default. Merge the `mcp` section into your private policy file. Replace the examples with trusted services. The Agent reloads local MCP settings when you save. Only the device owner can use these operations through a compatible Hub. If you set `allowed_operations`, include the operations you want to use.
 
 ```json
 {
@@ -127,13 +127,46 @@ Local MCP is off by default. Merge the `mcp` section into your private policy fi
 }
 ```
 
-1. `list_mcp_servers` reads names and descriptions without starting processes.
-2. `list_mcp_tools` takes `device_id` and `server`. It lists approved tools with their input schemas. Follow `next_offset` until null.
+1. `list_mcp_servers` reads permitted service names, descriptions and catalog status. Starting the Agent, reloading its policy, reconnecting to the Hub and listing services never start a process or contact a service.
+2. `list_mcp_tools` takes `device_id` and `server`. On a cache miss the Agent starts that stdio child or connects to that Streamable HTTP service and reads `tools/list`. It returns actual definitions and input schemas permitted by both the local allowlist and the owner's selection. Follow `next_offset` until null.
 3. `call_mcp_tool` takes `device_id`, `server`, `tool` and an `arguments` object. Check `result.isError` separately from delivery status. Keep the returned operation ID. Reserve one first only if you need the exact ID before dispatch. After a timeout check the receipt before retrying. Receipts do not retain the tool output.
 
 Each server needs an explicit, nonempty `allow_tools` list. A permitted tool runs with its service's privileges even when shell commands and file writes are disabled. Keep executables, scripts and service configuration outside writable shares. Inputs and outputs pass through the Hub to the AI client and are visible in raw traces. Do not put secrets in arguments or descriptions.
 
-Use an absolute executable path for stdio, with fixed arguments and a minimal environment. The working directory is the executable's directory. A configured shell sandbox precludes stdio services. For Streamable HTTP use a literal loopback IP. URL credentials, query strings, redirects and proxies are disabled. The Agent supports tool discovery and calls only. It runs one request per service at a time, caches the catalog for up to 60 seconds and releases idle connections and managed processes after five minutes. Limits are 16 services, 256 approved tools per service, 64 KiB of arguments and 512 KiB per reply or combined catalog.
+Use an absolute executable path for stdio, with fixed arguments and a minimal environment. The working directory is the executable's directory. A configured shell sandbox precludes stdio services. For Streamable HTTP use a literal loopback IP. URL credentials, query strings, redirects and proxies are disabled. The Agent supports tool discovery and calls only. Each service handles one call or export check at a time. List requests can run concurrently. Limits are 16 services, 256 approved tools per service, 64 KiB of arguments and 512 KiB per reply or combined catalog.
+
+The `catalog` field and `rdh-agent mcp list` show `pending`, `initializing`, `ready`, `stale` or `failed`. Concurrent readers share one refresh. A private in-memory snapshot becomes available only after all pages pass validation. The shortest `ttlMs` applies, capped at 60 seconds. Zero or a missing modern TTL requires revalidation. Older protocols without hints use 60 seconds. Pages must agree on `cacheScope`. Even public results stay private to the device owner. After expiry, a received `notifications/tools/list_changed` or an Agent restart, the next lookup or call fetches the list again. There is no background polling.
+
+A direct call can open a session. Each new session reads the live catalog. The Agent checks permissions and arguments before dispatch. If the input schema changed, list tools again before resubmitting. Failed connections and discovery attempts back off from 2 to 60 seconds. The Agent never automatically repeats a call with an unknown outcome.
+
+After five minutes without a tool call, the Agent closes its child's stdin and waits for exit. On Unix it then tries SIGTERM before forcing termination. It only releases the client connection for HTTP. Looking up tools does not extend the idle timer.
+
+### Manage and check exports on the device
+
+```sh
+rdh-agent mcp list
+rdh-agent mcp tools issues
+rdh-agent mcp check issues
+rdh-agent mcp disable issues
+rdh-agent mcp enable issues
+rdh-agent mcp reload
+```
+
+`list` and `tools` read settings without starting services. `check` starts or connects to the service as needed and refreshes the approved tool list without calling tools. A check closes any session it opened. It reports `missing` and exits with a nonzero status if an approved tool is absent. `disable` and `enable` share the website’s saved selection. Re-enabling a service preserves its selection. These commands also work on a paired device while the Agent is stopped.
+
+When only `mcp` changes, the Agent waits for active calls to finish and keeps connections and caches for unchanged services. Switching MCP on or off at the top level briefly reconnects to the Hub. Invalid edits leave the previous settings in effect. Run `reload` to check and apply the file immediately. A stopped Agent only validates it. Restart after changing other policies such as `allowed_operations` or sandbox settings. An invalid file cannot revoke access.
+
+If the three RDH tools above are missing in your AI client, refresh its tool list or reconnect RDH, then check the plugin and Server versions. If the tools are present but a service is missing, check device ownership, the Agent version and the output of `mcp list`.
+
+### Manage tool access on the web
+
+Open **Devices → your device → MCP** as the owner. Select a service, choose which tools AI can call and save. Disabling a service hides it and preserves the selection. Viewing permissions reads the local allowlist without starting a service. Tool availability still depends on the running service. To add a service, change its command or URL, or extend the local allowlist, edit the private policy on the device.
+
+**Check export** starts or connects to the selected service if needed and refreshes its tool list. It compares the saved selection with the names the service returns. It never calls tools. Each service allows one check every 2 seconds. The Agent waits up to 7 seconds. A listed tool can still fail at execution time. Services with no permitted tools are hidden from AI.
+
+With `allowed_operations`, viewing requires `get_mcp_settings`. Editing also requires `set_mcp_settings`. Checking requires `get_mcp_settings`, `check_mcp_export` and `list_mcp_tools`. AI clients cannot invoke the private management operations.
+
+The Agent saves selections beside the configuration in a private `.mcp-access.json` sidecar. A saved grant applies only to the same device binding, service name, command, arguments and URL. If these change, or if an older grant lacks a source fingerprint, review and save the selection again on the website. Revoking access during discovery cancels that refresh. If a tool is already executing, retry the change after it finishes. Keep local restrictions in the policy when downgrading to an Agent that predates web settings.
 
 ## Shell sandbox
 

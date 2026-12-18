@@ -1,25 +1,36 @@
-//! Owner-approved local tools. A service has one serial connection, one lazy
-//! catalog and one idle timer, independent of the Agent WebSocket generation.
+//! Only explicit discovery, owner checks and authorized calls can open a session.
+mod catalog;
 mod config;
+pub(crate) mod local;
+mod permissions;
 #[cfg(test)]
 mod tests;
 mod transport;
+
+use catalog::Catalog;
 
 use config::Server;
 pub(crate) use config::Settings;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    sync::Arc,
+    path::Path,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Semaphore, watch};
 use transport::Connection;
 
 pub(crate) const OPERATIONS: &[&str] = &["list_mcp_servers", "list_mcp_tools", "call_mcp_tool"];
 const IDLE: Duration = Duration::from_secs(300);
 const TTL: Duration = Duration::from_secs(60);
+// Leave time for the response before the web gateway's 10 s deadline.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(7);
 const MAX_CATALOG: usize = 512 * 1024;
+const MAX_CALLS: usize = 8;
 const MAX_ARGS: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +49,18 @@ impl Fault {
             state: "not_sent",
         }
     }
+    const REVOKED: Self = Self::new(
+        "policy_operation_denied",
+        "Local MCP permissions changed during discovery",
+    );
+    const CHANGED: Self = Self::new(
+        "operation_conflict",
+        "Local MCP catalog changed. List tools again",
+    );
+    const SCHEMA: Self = Self::new(
+        "invalid_arguments",
+        "MCP input schema changed. List tools again before calling",
+    );
     const DENIED: Self = Self::new(
         "policy_operation_denied",
         "Local MCP service or tool is not permitted",
@@ -51,111 +74,70 @@ impl Fault {
     const LEGACY_HTTP: Self = Self::new("agent_error", "Legacy MCP handshake required");
 }
 
-struct Tool {
-    public: Value,
-    validator: Option<jsonschema::Validator>,
-}
-
 struct Session {
     conn: Connection,
-    tools: BTreeMap<String, Tool>,
+    catalog: Arc<Catalog>,
+    validators: BTreeMap<String, jsonschema::Validator>,
     expires: Instant,
     used: tokio::time::Instant,
 }
 
 impl Session {
-    async fn refresh(&mut self, server: &Server) -> Result<()> {
-        if !self.conn.changed && Instant::now() < self.expires {
-            return Ok(());
+    async fn refresh(&mut self, endpoint: &Endpoint, grants: &permissions::Snapshot) -> Result<()> {
+        self.conn.begin_refresh();
+        let (catalog, expires) = catalog::fetch(&mut self.conn, endpoint, grants).await?;
+        // Publish only after all pages have passed the same checks.
+        if *self.catalog != catalog {
+            self.catalog = Arc::new(catalog);
+            self.validators.clear();
         }
-        self.conn.changed = false;
-        let mut tools = BTreeMap::new();
-        let mut params = json!({});
-        let mut total = 0;
-        for _ in 0..16 {
-            let mut result = self.conn.request("tools/list", params).await?;
-            total += serde_json::to_vec(&result)
-                .map_err(|_| Fault::PROTOCOL)?
-                .len();
-            if total > MAX_CATALOG {
-                return Err(Fault::LIMIT);
-            }
-            for t in result["tools"].as_array_mut().ok_or(Fault::PROTOCOL)? {
-                let name = t["name"].as_str().ok_or(Fault::PROTOCOL)?.to_owned();
-                if !server.allow_tools.contains(&name) {
-                    continue;
-                }
-                if tools.contains_key(&name) || !t["inputSchema"].is_object() {
-                    return Err(Fault::PROTOCOL);
-                }
-                let mut public = json!({"name":name,"inputSchema":t["inputSchema"].take()});
-                if let Some(description) = t["description"].as_str() {
-                    public["description"] = description.into();
-                }
-                tools.insert(
-                    name,
-                    Tool {
-                        public,
-                        validator: None,
-                    },
-                );
-            }
-            if result["nextCursor"].is_null() {
-                self.tools = tools;
-                self.expires = Instant::now() + TTL;
-                return Ok(());
-            }
-            let cursor = result["nextCursor"]
-                .as_str()
-                .filter(|s| !s.is_empty() && s.len() <= 4096)
-                .ok_or(Fault::PROTOCOL)?;
-            params = json!({"cursor":cursor});
+        self.expires = expires;
+        let mut view = endpoint.catalog.write().expect("MCP catalog");
+        // A concurrent revocation removes this ticket before cancelling I/O.
+        if view.loading.is_none() {
+            return Err(Fault::REVOKED);
         }
-        Err(Fault::LIMIT)
+        if self.conn.invalidated() {
+            return Err(Fault::CHANGED);
+        }
+        *view = catalog::Discovery {
+            tools: Some(self.catalog.clone()),
+            expires: Some(expires),
+            changed: self.conn.changed.clone(),
+            ..catalog::Discovery::default()
+        };
+        endpoint.generation.fetch_add(1, Ordering::Release);
+        drop(view);
+        endpoint.published.notify_waiters();
+        Ok(())
     }
 
     async fn execute(
         &mut self,
-        server: &Server,
+        name: &str,
         params: &Value,
-        tool: Option<&str>,
         deadline: Instant,
         sent: &mut bool,
     ) -> Result<Value> {
-        self.refresh(server).await?;
-        let Some(name) = tool else {
-            let limit = params["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
-            let offset = params["offset"].as_u64().unwrap_or(0).min(256) as usize;
-            let items: Vec<_> = self
-                .tools
-                .values()
-                .skip(offset)
-                .take(limit)
-                .map(|t| &t.public)
-                .collect();
-            let next = offset + items.len();
-            return Ok(
-                json!({"tools":items,"next_offset":(next<self.tools.len()).then_some(next)}),
-            );
+        // Validators belong only to this live session. Never dispatch
+        // against a cached discovery snapshot from a previous process.
+        let validator = match self.validators.entry(name.to_owned()) {
+            std::collections::btree_map::Entry::Occupied(v) => v.into_mut(),
+            std::collections::btree_map::Entry::Vacant(v) => {
+                let tool = self.catalog.get(name).ok_or(Fault::DENIED)?;
+                v.insert(
+                    jsonschema::validator_for(&tool["inputSchema"]).map_err(|_| Fault::PROTOCOL)?,
+                )
+            }
         };
-        let entry = self.tools.get_mut(name).ok_or(Fault::DENIED)?;
-        // The validator has no HTTP/file resolution features. Compile only
-        // on first use, on the RPC blocking thread, never on a socket worker.
-        if entry.validator.is_none() {
-            entry.validator = Some(
-                jsonschema::validator_for(&entry.public["inputSchema"])
-                    .map_err(|_| Fault::PROTOCOL)?,
-            );
-        }
-        if !entry
-            .validator
-            .as_ref()
-            .is_some_and(|v| v.is_valid(&params["arguments"]))
-        {
+        if !validator.is_valid(&params["arguments"]) {
             return Err(Fault::INVALID);
         }
         if Instant::now() >= deadline {
             return Err(Fault::TIMEOUT);
+        }
+        if self.conn.invalidated() {
+            return Err(Fault::CHANGED);
         }
         *sent = true;
         let mut result = self
@@ -181,23 +163,71 @@ impl Session {
 struct State {
     session: Option<Session>,
     retry_at: Option<Instant>,
-    timer: bool,
+    failures: u8,
+    next_check: Option<Instant>,
+    timer: Option<tokio::task::AbortHandle>,
+}
+
+impl State {
+    fn disconnect(&mut self) {
+        self.session = None;
+        if let Some(timer) = self.timer.take() {
+            timer.abort();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Events {
+    children: watch::Sender<()>,
+    binding: String,
+}
+impl Events {
+    fn new(token: &str) -> Self {
+        Self {
+            children: watch::channel(()).0,
+            binding: crate::config::sha256_hex(token.as_bytes()),
+        }
+    }
 }
 
 struct Endpoint {
+    name: String,
+    source: String,
+    events: Events,
+    child_lock: Arc<Mutex<()>>,
+    calls: Semaphore,
+    generation: AtomicU64,
+    published: tokio::sync::Notify,
     server: Server,
+    catalog: RwLock<catalog::Discovery>,
     state: Mutex<State>,
 }
 
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        self.state.get_mut().disconnect();
+    }
+}
+
 impl Endpoint {
+    fn status(&self) -> &'static str {
+        self.catalog.read().expect("MCP catalog").status()
+    }
+
+    fn checked(&self, grants: &permissions::Snapshot) -> Value {
+        let view = self.catalog.read().expect("MCP catalog");
+        let available: Vec<_> = view.tools.iter().flat_map(|t| t.keys()).collect();
+        json!({"server":self.name,"revision":grants.revision,"available":available})
+    }
+
     fn arm(self: &Arc<Self>, state: &mut State, mut stop: watch::Receiver<bool>) {
-        if state.timer {
+        if state.timer.is_some() {
             return;
         }
-        state.timer = true;
         let endpoint = Arc::downgrade(self);
-        tokio::spawn(async move {
-            let mut until = tokio::time::Instant::now() + IDLE;
+        let mut until = tokio::time::Instant::now() + IDLE;
+        let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _=tokio::time::sleep_until(until)=>{},
@@ -216,65 +246,124 @@ impl Endpoint {
                     }
                 }
                 state.session = None;
-                state.timer = false;
+                state.timer = None;
                 return;
             }
         });
+        state.timer = Some(task.abort_handle());
     }
 }
 
 pub(crate) struct Manager {
+    reloading: AtomicBool,
+    events: Events,
+    permissions: permissions::Permissions,
     endpoints: BTreeMap<String, Arc<Endpoint>>,
     stop: watch::Sender<bool>,
 }
 
 impl Manager {
-    pub fn new(settings: &Settings) -> Self {
-        let endpoints = settings
-            .servers
-            .iter()
-            .map(|(name, server)| {
-                (
-                    name.clone(),
-                    Arc::new(Endpoint {
-                        server: server.clone(),
-                        state: Mutex::default(),
-                    }),
-                )
-            })
-            .collect();
-        Self {
-            endpoints,
+    #[cfg(test)]
+    fn new(settings: &Settings, config: Option<&Path>) -> crate::error::Result<Self> {
+        Self::open(settings, config, Events::new(""))
+    }
+
+    fn open(
+        settings: &Settings,
+        config: Option<&Path>,
+        events: Events,
+    ) -> crate::error::Result<Self> {
+        let mut manager = Self {
+            reloading: AtomicBool::new(false),
+            permissions: permissions::Permissions::load(config)?,
+            events,
+            endpoints: BTreeMap::new(),
             stop: watch::channel(false).0,
+        };
+        manager.install(settings);
+        Ok(manager)
+    }
+
+    fn matches(&self, settings: &Settings) -> bool {
+        self.endpoints.len() == settings.servers.len()
+            && settings
+                .servers
+                .iter()
+                .all(|(name, s)| self.endpoints.get(name).is_some_and(|e| e.server == *s))
+    }
+
+    fn reconfigure(&mut self, settings: &Settings) -> crate::error::Result<bool> {
+        if self.matches(settings) {
+            return Ok(false);
+        }
+        self.permissions.invalidate_revision()?;
+        self.install(settings);
+        Ok(true)
+    }
+
+    // The live configuration write lease excludes calls and discovery here.
+    fn install(&mut self, settings: &Settings) {
+        let mut old = std::mem::take(&mut self.endpoints);
+        for (name, server) in &settings.servers {
+            let previous = old.remove(name);
+            if let Some(e) = &previous
+                && e.server == *server
+            {
+                self.endpoints.insert(name.clone(), e.clone());
+                continue;
+            }
+            let source = permissions::source(&self.events.binding, name, server);
+            self.permissions.bind(name, &source);
+            let endpoint = Endpoint {
+                source,
+                name: name.clone(),
+                server: server.clone(),
+                events: self.events.clone(),
+                child_lock: previous
+                    .as_ref()
+                    .map(|e| e.child_lock.clone())
+                    .unwrap_or_default(),
+                calls: Semaphore::new(MAX_CALLS),
+                generation: AtomicU64::new(0),
+                published: tokio::sync::Notify::new(),
+                catalog: RwLock::default(),
+                state: Mutex::default(),
+            };
+
+            self.endpoints.insert(name.clone(), Arc::new(endpoint));
         }
     }
+
     pub fn close(&self) {
         self.stop.send_replace(true);
         for endpoint in self.endpoints.values() {
             if let Ok(mut state) = endpoint.state.try_lock() {
-                state.session = None;
+                state.disconnect();
             }
         }
     }
     pub async fn run(&self, op: &str, p: &Value, deadline: Instant) -> Result<Value> {
-        if *self.stop.borrow() {
+        if *self.stop.borrow() || self.reloading.load(Ordering::Acquire) {
             return Err(Fault::BUSY);
         }
+        if Instant::now() >= deadline {
+            return Err(Fault::TIMEOUT);
+        }
         if op == "list_mcp_servers" {
+            let permissions = self.permissions.current();
             let servers: Vec<_> = self
                 .endpoints
                 .iter()
-                .map(|(name, e)| json!({"name":name,"description":e.server.description}))
+                .filter(|(name, e)| permissions.exports(name, &e.server.allow_tools))
+                .map(|(name, e)| json!({"name":name,"description":e.server.description,"catalog":e.status()}))
                 .collect();
             return Ok(json!({"servers":servers}));
         }
-        let endpoint = self
-            .endpoints
-            .get(p["server"].as_str().ok_or(Fault::INVALID)?)
-            .ok_or(Fault::DENIED)?;
+        let name = p["server"].as_str().ok_or(Fault::INVALID)?;
+        let endpoint = self.endpoints.get(name).ok_or(Fault::DENIED)?;
         let server = &endpoint.server;
         let tool = match op {
-            "list_mcp_tools" => None,
+            "list_mcp_tools" | "check_mcp_export" => None,
             "call_mcp_tool" => {
                 let name = p["tool"].as_str().ok_or(Fault::INVALID)?;
                 if !server.allow_tools.contains(name) {
@@ -292,47 +381,169 @@ impl Manager {
             }
             _ => return Err(Fault::DENIED),
         };
-        let mut state = endpoint.state.try_lock().map_err(|_| Fault::BUSY)?;
-        if state.retry_at.is_some_and(|t| t > Instant::now()) {
+        let checking = op == "check_mcp_export";
+        let listing = op == "list_mcp_tools";
+        let allowed = |grants: &permissions::Snapshot| {
+            grants.exports(name, &server.allow_tools) && tool.is_none_or(|t| grants.allows(name, t))
+        };
+        let grants = self.permissions.current();
+        if !allowed(&grants) {
+            return Err(Fault::DENIED);
+        }
+        // Register before the cache read. The initializer may publish and
+        // then keep the session lock for the duration of a long tool call.
+        let published = endpoint.published.notified();
+        let generation = endpoint.generation.load(Ordering::Acquire);
+        if listing && let Some(page) = endpoint.page(p, &grants, false) {
+            return Ok(page);
+        }
+        let _tracked = self.events.children.subscribe();
+        // Bound queue length and charge any wait to the original deadline.
+        let _demand = if checking {
+            None
+        } else {
+            Some(endpoint.calls.try_acquire().map_err(|_| Fault::BUSY)?)
+        };
+        let deadline = if checking || listing {
+            deadline.min(Instant::now() + CHECK_TIMEOUT)
+        } else {
+            deadline
+        };
+        let acquire = endpoint.state.lock();
+        tokio::pin!(acquire);
+        let mut state = tokio::select! {
+            biased;
+            _=tokio::time::sleep(deadline.saturating_duration_since(Instant::now()))=>return Err(Fault::TIMEOUT),
+            _=published, if listing=>{
+                let grants=self.permissions.current();
+                if !allowed(&grants){return Err(Fault::DENIED)}
+                if *self.stop.borrow() || self.reloading.load(Ordering::Acquire){return Err(Fault::BUSY)}
+                if let Some(page)=endpoint.page(p,&grants,true){return Ok(page)}
+                return Err(Fault::CHANGED)
+            }
+            guard=&mut acquire=>guard,
+        };
+        if *self.stop.borrow() || self.reloading.load(Ordering::Acquire) {
             return Err(Fault::BUSY);
         }
         if deadline <= Instant::now() {
             return Err(Fault::TIMEOUT);
+        }
+        // Revocation may have won the race while this request was queued.
+        let permissions = self.permissions.current();
+        if !allowed(&permissions) {
+            return Err(Fault::DENIED);
+        }
+        let shared = endpoint.generation.load(Ordering::Acquire) != generation;
+        if listing && let Some(page) = endpoint.page(p, &permissions, shared) {
+            return Ok(page);
+        }
+        if checking {
+            if p.as_object().is_none_or(|o| o.len() != 2) || !p["revision"].is_string() {
+                return Err(Fault::INVALID);
+            }
+            if p["revision"] != permissions.revision {
+                return Err(Fault::new("operation_conflict", "Refresh MCP permissions"));
+            }
+            if shared && endpoint.status() == "ready" {
+                return Ok(endpoint.checked(&permissions));
+            }
+            if state.next_check.is_some_and(|next| next > Instant::now()) {
+                return Err(Fault::BUSY);
+            }
+            state.next_check = Some(Instant::now() + Duration::from_secs(2));
+        }
+        if state.retry_at.is_some_and(|t| t > Instant::now()) {
+            return Err(Fault::BUSY);
         }
         let mut sent = false;
         let mut stop = self.stop.subscribe();
         // Take the connection out while in use so cancellation cannot leave
         // an unmatched JSON-RPC response for the next call.
         let mut current = state.session.take();
+        if current.as_mut().is_some_and(|s| s.conn.exited()) {
+            current = None;
+        }
+        // Explicit owner checks alone never keep a new session alive.
+        let warm = current.is_some();
+        let refreshing = checking
+            || listing
+            || current
+                .as_ref()
+                .is_none_or(|s| s.conn.invalidated() || Instant::now() >= s.expires);
+        let (previous, interrupt) = if refreshing {
+            let mut view = endpoint.catalog.write().expect("MCP catalog");
+            let signal = Arc::new(tokio::sync::Notify::new());
+            view.loading = Some(signal.clone());
+            (view.tools.clone(), Some(signal))
+        } else {
+            (None, None)
+        };
         let request = async {
             if current.is_none() {
                 current = Some(Session {
-                    conn: Connection::connect(server).await?,
-                    tools: BTreeMap::new(),
+                    conn: Connection::connect(endpoint).await?,
+                    catalog: Arc::default(),
+                    validators: BTreeMap::new(),
                     expires: Instant::now(),
                     used: tokio::time::Instant::now(),
                 });
             }
-            current
-                .as_mut()
-                .unwrap()
-                .execute(server, p, tool, deadline, &mut sent)
-                .await
+            let session = current.as_mut().unwrap();
+            if refreshing {
+                session.refresh(endpoint, &permissions).await?;
+            }
+            if listing {
+                return endpoint.page(p, &permissions, true).ok_or(Fault::CHANGED);
+            }
+            if let Some(tool) = tool {
+                if let Some(old) = previous.as_ref().and_then(|c| c.get(tool))
+                    && let Some(new) = session.catalog.get(tool)
+                    && old["inputSchema"] != new["inputSchema"]
+                {
+                    return Err(Fault::SCHEMA);
+                }
+                session.execute(tool, p, deadline, &mut sent).await
+            } else {
+                Ok(endpoint.checked(&permissions))
+            }
         };
         let result = tokio::select! {
             biased;
             _=stop.wait_for(|v|*v)=>Err(Fault::BUSY),
+            _=async {if let Some(signal)=interrupt {signal.notified().await}}, if refreshing=>Err(Fault::REVOKED),
             _ = tokio::time::sleep(deadline.saturating_duration_since(Instant::now())) => Err(Fault::TIMEOUT),
             result=request=>result,
         };
-        if matches!(result, Ok(_) | Err(Fault::INVALID | Fault::DENIED)) && !*self.stop.borrow() {
-            if let Some(mut session) = current {
-                session.used = tokio::time::Instant::now();
+        if result.is_err() && (refreshing || sent) {
+            let mut view = endpoint.catalog.write().expect("MCP catalog");
+            if view.loading.take().is_some() || sent {
+                view.failed = true;
+            }
+        }
+        let healthy = matches!(
+            result,
+            Ok(_) | Err(Fault::INVALID | Fault::DENIED | Fault::SCHEMA | Fault::CHANGED)
+        );
+        if matches!(result, Err(Fault::REVOKED)) {
+            state.disconnect();
+            state.next_check = None;
+        } else if healthy && !*self.stop.borrow() {
+            state.failures = 0;
+            state.retry_at = None;
+            let keep_warm = !checking || warm || endpoint.calls.available_permits() < MAX_CALLS;
+            if keep_warm && let Some(mut session) = current {
+                if tool.is_some() || !warm {
+                    session.used = tokio::time::Instant::now();
+                }
                 state.session = Some(session);
                 endpoint.arm(&mut state, self.stop.subscribe());
             }
         } else {
-            state.retry_at = Some(Instant::now() + Duration::from_secs(2));
+            state.disconnect();
+            state.failures = (state.failures + 1).min(6);
+            state.retry_at =
+                Some(Instant::now() + Duration::from_secs((1u64 << state.failures).min(60)));
         }
         result.map_err(|mut e| {
             if sent {
