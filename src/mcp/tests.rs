@@ -114,7 +114,13 @@ async fn legacy_http_session_sse_cache_allowlist_and_timeout() {
                 }
                 "tools/call"=>{
                     assert_eq!(msg["params"]["name"],"test");
-                    if msg["params"]["arguments"]["wait"]==true {tokio::time::sleep(Duration::from_secs(10)).await;}
+                    if msg["params"]["arguments"]["wait"]==true {
+                        // Expire the call only once it has reached the server.
+                        // Cold discovery may itself exceed 250 ms on a busy runner.
+                        tokio::time::pause();
+                        tokio::time::advance(Duration::from_secs(11)).await;
+                        std::future::pending::<()>().await;
+                    }
                     let data=reply(json!({"content":[{"type":"text","text":"ok"}],"isError":false,"_meta":{"opaque":"local"}}));
                     ([("content-type","text/event-stream")],format!(": ping\r\n\r\nevent: message\r\ndata: {data}\r\n\r\n")).into_response()
                 }
@@ -200,6 +206,7 @@ async fn legacy_http_session_sse_cache_allowlist_and_timeout() {
             .await,
         Err(Fault::TIMEOUT)
     );
+    assert_eq!(requests.load(Ordering::SeqCst), 11);
     drop(held);
 
     tokio::time::pause();
@@ -223,10 +230,12 @@ async fn legacy_http_session_sse_cache_allowlist_and_timeout() {
         .run(
             "call_mcp_tool",
             &params,
-            Instant::now() + Duration::from_millis(250),
+            Instant::now() + Duration::from_secs(10),
         )
         .await
         .unwrap_err();
+    tokio::time::resume();
+    assert_eq!(fail.code, Fault::TIMEOUT.code);
     assert_eq!(fail.state, "unknown");
     assert_eq!(
         manager.run("call_mcp_tool", &params, until()).await,
