@@ -60,7 +60,7 @@ RDH_CA_BUNDLE=/absolute/private/company-ca.pem
 
 文件与主配置的权限要求相同。Linux/macOS 由当前用户拥有，模式为 `0600`。Windows 使用当前用户拥有、禁用继承的私有 ACL。禁止符号链接及 Windows 重解析路径，发现后拒绝启动。未知字段会导致验证失败。
 
-Linux 启动时查看 `Local browser policy`，其中显示的就是此策略文件路径。先用 `device_info` 查看根目录名称。停止 Agent，将改动合并到已有文件，重新启动后用 `device_info.hardening` 核对结果。
+Linux 启动时查看 `Local browser policy`，其中显示的就是此策略文件路径。先用 `device_info` 查看根目录名称。仅修改 `mcp` 时可直接保存。修改其他策略时请停止 Agent，将改动合并到已有文件，重新启动后用 `device_info.hardening` 核对结果。
 
 ## 将共享目录设为只读
 
@@ -89,7 +89,7 @@ Linux 启动时查看 `Local browser policy`，其中显示的就是此策略文
 
 ## 本地 MCP 工具
 
-默认关闭。将下面的 `mcp` 部分合并到私有策略文件，替换为你信任的服务，重启 Agent 后生效。需要配套的 Hub 版本，仅设备所有者可用。如果设置了 `allowed_operations`，还要在其中列出需要开放的操作。
+默认关闭。将下面的 `mcp` 部分合并到私有策略文件，替换为你信任的服务。保存后 Agent 会自动加载本地 MCP 配置。需要配套的 Hub 版本，仅设备所有者可用。如果设置了 `allowed_operations`，还要在其中列出需要开放的操作。
 
 ```json
 {
@@ -112,13 +112,46 @@ Linux 启动时查看 `Local browser policy`，其中显示的就是此策略文
 }
 ```
 
-1. `list_mcp_servers` 只读取服务名称和说明，不启动进程。
-2. `list_mcp_tools` 接收 `device_id` 和 `server`，列出获准使用的工具和参数结构。按 `next_offset` 翻页，直到返回 null。
+1. `list_mcp_servers` 只读取获准服务的名称、说明和清单状态。启动 Agent、重新加载策略、重连 Hub 和枚举服务都不会启动进程或连接服务。
+2. `list_mcp_tools` 接收 `device_id` 和 `server`。没有有效缓存时，Agent 只启动指定服务的 stdio 子进程或连接其 Streamable HTTP 地址，执行 `tools/list`。返回的工具定义和输入参数结构来自服务，且同时符合本地白名单和所有者授权。按 `next_offset` 翻页，直到返回 null。
 3. `call_mcp_tool` 接收 `device_id`、`server`、`tool` 和对象类型的 `arguments`。除投递状态外还要检查 `result.isError`。保留响应中的操作 ID。仅在发送前就需要确切 ID 时提前申请。超时后先查回执，回执不保存工具输出。
 
 每个服务都必须配置非空的 `allow_tools` 白名单。即使关闭了 Shell 和文件写入，获准调用的工具仍拥有其服务自身的权限。请将可执行文件、脚本和服务配置放在可写共享目录之外。输入和输出会经 Hub 传给 AI 客户端，原始跟踪文件也能看到这些内容。请勿将密钥放在参数或说明中。
 
-stdio 使用绝对路径的可执行文件、固定参数和最小环境，工作目录为可执行文件所在目录。配置 Shell 沙箱时不能使用 stdio 服务。Streamable HTTP 仅支持回环 IP 地址，不接受 URL 凭据和查询参数，不跟随重定向，不使用代理。Agent 只支持工具发现和调用。每个服务同时处理一个请求，目录缓存最长 60 秒，空闲 5 分钟后释放连接并回收托管进程。最多配置 16 个服务，每个服务最多授权 256 个工具。调用参数上限 64 KiB，单次响应或合并后的工具目录上限 512 KiB。
+stdio 使用绝对路径的可执行文件、固定参数和最小环境，工作目录为可执行文件所在目录。配置 Shell 沙箱时不能使用 stdio 服务。Streamable HTTP 仅支持回环 IP 地址，不接受 URL 凭据和查询参数，不跟随重定向，不使用代理。Agent 只支持工具发现和调用。每个服务同一时间只处理一次工具调用或导出检查，查询清单可以并发进行。最多配置 16 个服务，每个服务最多授权 256 个工具。调用参数上限 64 KiB，单次响应或合并后的工具目录上限 512 KiB。
+
+通过 `catalog` 字段和 `rdh-agent mcp list` 可查看清单状态，包括未发现（`pending`）、发现中（`initializing`）、可用（`ready`）、过期（`stale`）和失败（`failed`）。同一服务的并发查询共用一次刷新。所有分页校验通过后，清单只保存在内存中。有效期取各页最短的 `ttlMs`，最长 60 秒。值为零或新协议未提供有效期时，下次请求重新查询。旧协议未提供时按 60 秒处理。各页 `cacheScope` 必须一致，即使标记为公开也仅限设备所有者使用。到期、收到 `notifications/tools/list_changed` 或重启 Agent 后，下次查询或调用时重新发现，不在后台轮询。
+
+可以直接调用工具。每次新建会话都会读取实际工具清单，调用前校验权限和参数。输入参数结构发生变化时，先重新查询清单，再决定是否提交。连接或发现失败后，重试间隔从 2 秒逐步增加到 60 秒。调用结果未知时，Agent 不自动重放。
+
+连续 5 分钟没有工具调用，Agent 关闭自己启动的子进程的标准输入并等待退出。Unix 下若超时会先发送 SIGTERM，仍未退出才强制终止。HTTP 只释放客户端连接。查询清单不会延长空闲计时。
+
+### 在设备上管理和检查
+
+```sh
+rdh-agent mcp list
+rdh-agent mcp tools issues
+rdh-agent mcp check issues
+rdh-agent mcp disable issues
+rdh-agent mcp enable issues
+rdh-agent mcp reload
+```
+
+`list` 和 `tools` 只读配置，不启动服务。`check` 按需启动或连接服务，重新核对已授权工具，不调用工具。检查结束后会关闭为此次检查新建的会话。清单缺少已授权工具时会显示 `missing`，并以非零状态退出。`disable` 和 `enable` 与网页共用同一份授权记录，重新启用会保留已选范围。Agent 停止时也可以在已绑定的设备上使用这些命令。
+
+仅修改 `mcp` 时，Agent 保留未变服务的连接和缓存，等待进行中的调用完成后再应用变更。开关整个 MCP 功能会短暂重连 Hub。若配置无效，原设置继续生效。用 `reload` 立即检查并应用当前文件，Agent 停止时只校验。修改 `allowed_operations`、沙箱等其他策略后需重启。不要用无效配置撤销权限。
+
+如果 AI 客户端缺少上述三个 RDH 工具，请先刷新客户端工具清单或重新连接 RDH，再检查插件和 Server 版本。若工具存在但服务不可见，请核实设备所有者身份、Agent 版本和 `mcp list` 输出。
+
+### 在网页管理工具权限
+
+设备所有者打开 **设备 → 选择设备 → MCP**，选择服务，勾选允许 AI 调用的工具并保存。停用服务会将它隐藏，保留已选权限。查看权限只读取本地白名单，不会启动服务。工具能否使用还取决于服务实际提供的能力。添加服务、修改命令或地址、扩大本地白名单时，请在设备上编辑私有策略。
+
+点击 **检查导出** 会按需启动或连接所选服务，重新读取工具清单并核对已保存的授权。检查不执行工具。每个服务两次检查至少间隔 2 秒，Agent 最多等待 7 秒。服务列出了某个工具，实际调用时仍可能失败。没有获准工具的服务对 AI 隐藏。
+
+如果设置了 `allowed_operations`，查看权限需要 `get_mcp_settings`，编辑还需要 `set_mcp_settings`。检查导出需要 `get_mcp_settings`、`check_mcp_export` 和 `list_mcp_tools`。AI 客户端无法调用这些私有管理操作。
+
+Agent 在配置文件名后追加 `.mcp-access.json`，将授权保存在同目录私有文件中。已保存的授权仅适用于相同的设备绑定、服务名、命令、参数和 URL。如果这些信息变化，或旧授权缺少来源指纹，请在网页重新核对并保存授权。发现过程中撤权会取消本次刷新。工具已在执行时，请在执行结束后重试权限变更。若降级到不支持网页设置的旧版本，请先将限制写入本地策略。
 
 ## Shell 沙箱
 

@@ -177,9 +177,10 @@ pub struct Runtime {
     audit: Option<Arc<AuditLog>>,
     pub receipts: Receipts,
     browsers: Arc<Browsers>,
-    mcp: Option<crate::mcp::Manager>,
+    pub(crate) mcp: crate::mcp::local::Live,
     browser_work: Arc<Semaphore>,
     browser_control: Arc<Semaphore>,
+    mcp_control: Arc<Semaphore>,
     ordinary: Arc<Semaphore>,
     receipt_ack_timers: Arc<Semaphore>,
     status: Arc<Semaphore>,
@@ -314,7 +315,7 @@ impl Runtime {
         let receipts = Receipts::new(&config.token)?;
         Ok(Arc::new(Self {
             activity,
-            mcp: policy.mcp.as_ref().map(crate::mcp::Manager::new),
+            mcp: crate::mcp::local::Live::new(&policy, config_path, &config.token)?,
             config,
             policy,
             files,
@@ -327,6 +328,7 @@ impl Runtime {
             browsers,
             browser_work: Arc::new(Semaphore::new(2)),
             browser_control: Arc::new(Semaphore::new(1)),
+            mcp_control: Arc::new(Semaphore::new(2)),
             ordinary: Arc::new(Semaphore::new(ORDINARY_LIMIT)),
             receipt_ack_timers: Arc::new(Semaphore::new(ORDINARY_LIMIT)),
             status: Arc::new(Semaphore::new(1)),
@@ -606,19 +608,56 @@ impl Runtime {
             && self.searches.quiescent()
             && self.browsers.quiescent()
     }
+    pub(crate) fn mcp_changes(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.mcp.enabled.subscribe()
+    }
+    pub(crate) fn mcp_context(&self) -> (&DeviceConfig, &Policy) {
+        (&self.config, &self.policy)
+    }
+
+    fn mcp_allowed(&self, op: &str) -> bool {
+        self.policy
+            .allowed
+            .as_ref()
+            .is_none_or(|ops| ops.contains(op))
+    }
+
+    fn can_check_export(&self) -> bool {
+        self.mcp.active()
+            && ["get_mcp_settings", "list_mcp_tools", "check_mcp_export"]
+                .iter()
+                .all(|op| self.mcp_allowed(op))
+    }
+
+    fn mcp_view(&self, mut view: Value) -> Value {
+        view["checkable"] = self.can_check_export().into();
+        view["callable"] = self.mcp_allowed("call_mcp_tool").into();
+        view["discoverable"] = self.mcp_allowed("list_mcp_servers").into();
+        view
+    }
+
     pub fn info(&self) -> Value {
         let system = system::info();
         let mut operations = vec!["device_info", "get_operation_status"];
         operations.extend_from_slice(FILE_OPERATIONS);
         operations.extend_from_slice(SEARCH_OPERATIONS);
         operations.extend_from_slice(PROCESS_OPERATIONS);
-        if self.mcp.is_some() {
-            operations.extend(crate::mcp::OPERATIONS.iter().copied().filter(|op| {
-                self.policy
-                    .allowed
-                    .as_ref()
-                    .is_none_or(|allowed| allowed.contains(*op))
-            }));
+        if self.mcp_allowed("get_mcp_settings") {
+            operations.push("get_mcp_settings");
+            if self.mcp.active() && self.mcp_allowed("set_mcp_settings") {
+                operations.push("set_mcp_settings");
+            }
+        }
+        if self.can_check_export() {
+            operations.push("check_mcp_export");
+        }
+        if self.mcp.active() {
+            operations.extend(
+                crate::mcp::OPERATIONS
+                    .iter()
+                    .copied()
+                    .filter(|op| self.mcp_allowed(op)),
+            );
         }
         let browser = self.browsers.info();
         // Sessions exist only in the v2 runtime, so nothing is offered without it.
@@ -808,16 +847,39 @@ impl Runtime {
             ));
         }
         let result = match request.operation.as_str() {
-            op if crate::mcp::OPERATIONS.contains(&op) => match &self.mcp {
-                Some(manager) => tokio::runtime::Handle::current()
-                    .block_on(manager.run(op, &request.params, request.deadline))
-                    .map_err(|e| Failure::new(e.code, e.message, e.state)),
-                None => Err(Failure::new(
-                    "policy_operation_denied",
-                    "Local MCP disabled",
-                    "not_sent",
-                )),
-            },
+            "get_mcp_settings" if request.params == json!({}) => {
+                Ok(self.mcp.read().as_ref().map_or_else(
+                    || json!({"revision":null,"writable":false,"services":[]}),
+                    |manager| self.mcp_view(manager.settings(self.mcp_allowed("set_mcp_settings"))),
+                ))
+            }
+            "set_mcp_settings" if self.mcp_allowed("get_mcp_settings") => self
+                .mcp
+                .read()
+                .as_ref()
+                .ok_or_else(|| {
+                    Failure::new("policy_operation_denied", "Local MCP disabled", "not_sent")
+                })
+                .and_then(|manager| {
+                    manager
+                        .change(&request.params, request.deadline)
+                        .map(|view| self.mcp_view(view))
+                        .map_err(|e| Failure::new(e.code, e.message, e.state))
+                }),
+            op if crate::mcp::OPERATIONS.contains(&op)
+                || (op == "check_mcp_export" && self.can_check_export()) =>
+            {
+                match self.mcp.read().as_ref() {
+                    Some(manager) => tokio::runtime::Handle::current()
+                        .block_on(manager.run(op, &request.params, request.deadline))
+                        .map_err(|e| Failure::new(e.code, e.message, e.state)),
+                    None => Err(Failure::new(
+                        "policy_operation_denied",
+                        "Local MCP disabled",
+                        "not_sent",
+                    )),
+                }
+            }
             operation if BROWSER_OPERATIONS.contains(&operation) => request
                 .browser_principal
                 .as_ref()
@@ -1133,6 +1195,10 @@ impl Runtime {
             &self.browser_control
         } else if BROWSER_OPERATIONS.contains(&operation) {
             &self.browser_work
+        } else if matches!(operation, "get_mcp_settings" | "set_mcp_settings") {
+            // Revocation must remain reachable while all ordinary slots are
+            // occupied by slow discovery requests. Checks use ordinary slots.
+            &self.mcp_control
         } else if operation == "get_operation_status" {
             &self.status
         } else {
@@ -1333,7 +1399,7 @@ impl Runtime {
     pub async fn shutdown(&self) -> bool {
         self.closing.store(true, Ordering::Release);
         self.browsers.stop_all();
-        if let Some(mcp) = &self.mcp {
+        if let Some(mcp) = self.mcp.read().as_ref() {
             mcp.close();
         }
         if let Ok(mut connection) = self.connection.lock() {
@@ -1351,13 +1417,21 @@ impl Runtime {
         let processes = Arc::clone(&self.processes);
         let process_shutdown =
             tokio::task::spawn_blocking(move || processes.close(SHUTDOWN_DEADLINE));
-        let (searches_stopped, operations_stopped, processes_stopped, browsers_stopped) = tokio::join!(
+        let (
+            searches_stopped,
+            operations_stopped,
+            processes_stopped,
+            browsers_stopped,
+            mcp_stopped,
+        ) = tokio::join!(
             self.searches.close(SHUTDOWN_DEADLINE),
             tokio::time::timeout(SHUTDOWN_DEADLINE, wait),
             tokio::time::timeout(SHUTDOWN_DEADLINE, process_shutdown),
             tokio::time::timeout(SHUTDOWN_DEADLINE, self.browsers.close()),
+            tokio::time::timeout(SHUTDOWN_DEADLINE, self.mcp.drain()),
         );
-        let stopped = searches_stopped
+        let stopped = mcp_stopped.is_ok()
+            && searches_stopped
             && operations_stopped.is_ok()
             && matches!(processes_stopped, Ok(Ok(true)))
             && matches!(browsers_stopped, Ok(true));

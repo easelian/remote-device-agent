@@ -199,15 +199,18 @@ pub(crate) async fn launch_with_trace(
     crate::online_update::offline::before_connect(&running, &config, &runtime, shutdown.clone())
         .await?;
     println!("Connecting to the Hub. Keep this terminal open; press Ctrl+C to stop.");
-    let outcome = session::run_with_status(
+    let session = session::run_with_status(
         &network,
         &config,
         &runtime,
         shutdown,
         Some(running.clone()),
         trace,
-    )
-    .await;
+    );
+    let outcome = tokio::select! {
+        result = session => result,
+        () = crate::mcp::local::serve(&runtime, &running, path) => unreachable!(),
+    };
     if !runtime.shutdown().await {
         locks.retain_on_drop();
         return Err(Error::message(
