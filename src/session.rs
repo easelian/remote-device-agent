@@ -420,6 +420,7 @@ async fn session(
     let mut failed_target = None;
     let mut retry_at = Instant::now();
     let mut source_closed = false;
+    let mut capabilities = runtime.mcp_changes();
     let information = runtime.info();
     if serde_json::to_vec(&information).map_or(true, |bytes| bytes.len() > 16 * 1024) {
         writer.abort();
@@ -466,6 +467,8 @@ async fn session(
     let outcome = loop {
         tokio::select! {
             _ = interrupted(shutdown) => break End::Stop,
+            // Only switching the entire MCP feature on/off changes hello.
+            _ = capabilities.changed() => break End::Rediscover,
             result=async{pending.as_mut().unwrap().await}, if pending.is_some()=>{
                 pending=None;
                 let (result,feedback)=result;

@@ -61,6 +61,7 @@ fn main() {
             signal.abort();
             result
         }),
+        Ok(Action::Mcp(command)) => run_async(rdh_agent::cli::run_mcp(command)),
         Ok(Action::Unbind) => run_async(rdh_agent::binding::unbind()),
         Ok(Action::Update) => run_async(rdh_agent::binding::update()),
         Ok(Action::Doctor) => {

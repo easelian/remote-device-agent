@@ -47,6 +47,8 @@ pub struct Sandbox {
 #[derive(Clone)]
 pub struct Policy {
     pub(crate) mcp: Option<crate::mcp::Settings>,
+    // A local MCP reload must never silently ignore a new sandbox or operation policy.
+    pub(crate) non_mcp_digest: Option<String>,
     pub browser: crate::browser::Settings,
     pub allowed: Option<BTreeSet<String>>,
     pub readonly_roots: BTreeSet<String>,
@@ -135,6 +137,7 @@ impl Default for Policy {
         Self {
             browser: crate::browser::Settings::default(),
             mcp: None,
+            non_mcp_digest: None,
             allowed: None,
             readonly_roots: BTreeSet::new(),
             protected: Vec::new(),
@@ -392,7 +395,17 @@ impl Policy {
                 inherit_env.push(value);
             }
         }
+        let other: BTreeMap<_, _> = map
+            .iter()
+            .filter(|(k, _)| !matches!(k.as_str(), "mcp" | "version"))
+            .collect();
+        let non_mcp_digest = if other.is_empty() {
+            None
+        } else {
+            Some(crate::config::sha256_hex(&serde_json::to_vec(&other)?))
+        };
         Ok(Self {
+            non_mcp_digest,
             mcp: crate::mcp::Settings::parse(map.get("mcp"), sandbox.is_some())?,
             browser,
             allowed,

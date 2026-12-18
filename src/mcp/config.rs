@@ -15,7 +15,7 @@ pub(crate) struct Settings {
     pub(super) servers: BTreeMap<String, Server>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Server {
     #[serde(default)]

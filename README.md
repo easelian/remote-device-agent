@@ -110,6 +110,7 @@ Run `rdh-agent` to reconnect with the saved device and directories. Changing the
 | Task | What to do |
 | --- | --- |
 | Start at sign-in | As the owner, enable **Start automatically at sign-in** on the online device’s overview. It is off by default. |
+| Manage local MCP tools | Run `rdh-agent mcp list` to see services or `rdh-agent mcp check NAME` to [check an export](docs/configuration.md#local-mcp-tools). |
 | Check the installation | Run `rdh-agent doctor` to see paths and versions. |
 | Update | [Check your installation and update](#update) without unbinding. |
 | Hide activity | Use `rdh-agent --quiet`. Run `rdh-agent --help` for all options. |

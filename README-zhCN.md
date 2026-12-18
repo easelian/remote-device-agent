@@ -108,6 +108,7 @@ https://rdh.easelian.com/mcp
 | 任务 | 操作 |
 | --- | --- |
 | 登录时自动启动 | 默认关闭。设备在线时，所有者可在「设备概览」中开启「登录时自动启动」。 |
+| 管理本地 MCP 工具 | 运行 `rdh-agent mcp list` 查看服务，或用 `rdh-agent mcp check NAME` [检查导出](docs/configuration-zhCN.md#本地-mcp-工具)。 |
 | 查看安装信息 | 运行 `rdh-agent doctor` 核对路径与版本。 |
 | 升级 | [按安装来源更新](#更新)，无需解绑。 |
 | 关闭操作展示 | 启动时使用 `rdh-agent --quiet`。运行 `rdh-agent --help` 查看全部选项。 |

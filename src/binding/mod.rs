@@ -14,7 +14,7 @@ use crate::{profile_lock::ProfileLocks, storage};
 
 #[cfg(target_os = "linux")]
 pub(crate) use local::watch_directory;
-pub(crate) use local::{Running, active};
+pub(crate) use local::{Running, active, active_nonce};
 pub use unbind::unbind;
 
 /// Runtime inputs are resolved locally, not accepted as CLI parameters.
