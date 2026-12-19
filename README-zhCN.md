@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-通过 Remote Device Hub（RDH），你可以让 ChatGPT、Claude、Codex 等 AI 助手在远程设备上搜索文件、修改代码、执行命令。
+通过 Remote Device Hub（RDH），你可以让 ChatGPT、Claude、Codex 等 AI 助手在远程设备上搜索文件、修改代码、执行命令，还能调用你授权的本地 MCP 工具。
 
 在需要接入 RDH 的 Linux、macOS 或 Windows 设备上安装 `rdh-agent`。Agent 使用启动它的系统账户执行任务。
 
@@ -114,6 +114,14 @@ https://rdh.easelian.com/mcp
 | 关闭操作展示 | 启动时使用 `rdh-agent --quiet`。运行 `rdh-agent --help` 查看全部选项。 |
 | 解绑 | [卸载](#卸载)前运行 `rdh-agent unbind`。 |
 
+## 接入本地 MCP 工具
+
+例如，你可以让 AI 在开发机上查询工单或搜索内部文档。只需在设备上配置一次，多个接入 RDH 的 AI 客户端就能使用你授权的工具。
+
+本地 MCP 默认关闭，仅设备所有者可用。建议使用 `rdh-agent` 0.9.0-rc.24 或更新版本。按[配置指南](docs/configuration-zhCN.md#本地-mcp-工具)添加 stdio 或回环地址上的 Streamable HTTP 服务，只把愿意立即授权的工具加入白名单。工具使用服务自身的权限。
+
+在[设备](https://rdh.easelian.com/devices)中选择设备并打开 **MCP**。首次保存前，加入白名单的工具自动获准。点击 **保存权限** 后，新增工具需勾选并再次保存。[查看授权模式](https://rdh.easelian.com/docs/zh/permissions#section-2)。
+
 ## 安装选项
 
 脚本默认在 Linux 和 macOS 安装到 `$HOME/.local/bin/rdh-agent`，在 Windows 安装到 `%LOCALAPPDATA%\RemoteDeviceAgent\rdh-agent.exe`。已有程序不会被覆盖，请按[更新](#更新)操作。
@@ -121,7 +129,7 @@ https://rdh.easelian.com/mcp
 <details>
 <summary>通过 npm 安装</summary>
 
-通过 npm 安装需要 Node 22.14 或更高版本。请选择一个渠道。
+通过 npm 安装需要 Node 22.14 或更高版本。请选择一个渠道。如果 `latest` 低于 0.9.0-rc.24 且需要管理本地 MCP，请使用 `next`。运行 `rdh-agent --version` 检查安装版本。
 
 **默认渠道（`latest`）**
 

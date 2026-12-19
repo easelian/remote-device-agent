@@ -269,11 +269,22 @@ async fn owner_settings_survive_restart_and_only_narrow_local_access() {
     let until = || Instant::now() + Duration::from_secs(3);
     let before = manager.settings(true);
     assert!(!before.to_string().contains("private"));
+    assert_eq!(before["services"][0]["grant_mode"], "allowlist");
     let mut edit =
         json!({"server":"svc","revision":before["revision"],"enabled":true,"allowed":["outside"]});
     assert_eq!(manager.change(&edit, until()), Err(Fault::DENIED));
     edit["allowed"] = json!(["a", "a"]);
     assert_eq!(manager.change(&edit, until()), Err(Fault::INVALID));
+    // Saving all tools pins the selection even though nothing looks different.
+    edit["allowed"] = json!(["a", "b"]);
+    let pinned = manager.change(&edit, until()).unwrap();
+    assert_eq!(pinned["services"][0]["grant_mode"], "selection");
+    assert_eq!(pinned["services"][0]["allowed"], json!(["a", "b"]));
+    assert_eq!(
+        open().settings(true)["services"][0]["grant_mode"],
+        "selection"
+    );
+    edit["revision"] = pinned["revision"].clone();
     edit["allowed"] = json!(["a"]);
     let held = manager.endpoints["svc"].state.lock().await;
     assert_eq!(manager.change(&edit, until()), Err(Fault::BUSY));
@@ -309,6 +320,7 @@ async fn owner_settings_survive_restart_and_only_narrow_local_access() {
         json!({"catalog":"ready","tools":[{"name":"a","inputSchema":{}}],"next_offset":null})
     );
     assert_eq!(saved["services"][0]["allowed"], json!(["a"]));
+    assert_eq!(saved["services"][0]["grant_mode"], "selection");
     assert_eq!(
         manager.change(&edit, until()).unwrap_err().code,
         "operation_conflict"
@@ -321,7 +333,10 @@ async fn owner_settings_survive_restart_and_only_narrow_local_access() {
         .unwrap()
         .unwrap();
     let replacement = Manager::new(&changed, Some(&config)).unwrap();
-    assert_eq!(replacement.settings(true)["services"][0]["enabled"], false);
+    let review = &replacement.settings(true)["services"][0];
+    assert_eq!(review["enabled"], false);
+    assert_eq!(review["grant_mode"], "review_required");
+    assert_eq!(review["allowed"], json!([]));
     assert_eq!(
         replacement.run("list_mcp_tools", &page, until()).await,
         Err(Fault::DENIED)

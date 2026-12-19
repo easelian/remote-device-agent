@@ -126,9 +126,17 @@ impl Manager {
         let snapshot = self.permissions.current();
         let services: Vec<_> = self.endpoints.iter().map(|(name, e)| {
             let tools = &e.server.allow_tools;
+            // Read the same snapshot as the selection. Only the owner's settings
+            // response needs this distinction, including a saved full allowlist.
+            let grant = snapshot.grants.get(name);
+            let mode = match grant {
+                None => "allowlist",
+                Some(g) if g.unverified => "review_required",
+                Some(_) => "selection",
+            };
             let allowed: Vec<_> = tools.iter().filter(|t| snapshot.allows(name,t)).collect();
             json!({"name":name, "transport":if e.server.command.is_some() {"stdio"} else {"http"},
-                   "enabled":snapshot.enabled(name), "tools":tools, "allowed":allowed})
+                   "enabled":snapshot.enabled(name), "tools":tools, "allowed":allowed, "grant_mode":mode})
         }).collect();
         json!({"revision":snapshot.revision, "writable":writable && self.permissions.path.is_some(), "services":services})
     }

@@ -2,8 +2,7 @@
 
 English | [简体中文](README-zhCN.md)
 
-Remote Device Hub (RDH) lets you ask AI assistants like ChatGPT, Claude and
-Codex to search files, edit code and run commands on your remote devices.
+Remote Device Hub (RDH) lets AI assistants like ChatGPT, Claude and Codex search files, edit code, run commands and call approved local MCP tools on your remote devices.
 
 Install `rdh-agent` on each Linux, macOS or Windows device you want to connect
 to RDH. The Agent runs tasks with the permissions of the local user who starts it.
@@ -116,6 +115,14 @@ Run `rdh-agent` to reconnect with the saved device and directories. Changing the
 | Hide activity | Use `rdh-agent --quiet`. Run `rdh-agent --help` for all options. |
 | Unbind | Run `rdh-agent unbind` before [removing the Agent](#uninstall). |
 
+## Connect local MCP tools
+
+Ask AI to look up issues or search internal docs from your development machine. Configure services once on the device and use approved tools across AI clients connected to RDH.
+
+Local MCP is off by default and available only to the device owner. We recommend `rdh-agent` 0.9.0-rc.24 or later. Follow the [configuration guide](docs/configuration.md#local-mcp-tools) to add a stdio service or a Streamable HTTP service on a loopback address. Only allowlist tools you are ready to authorize immediately. Tools run with the service’s own permissions.
+
+Choose your device in [Devices](https://rdh.easelian.com/devices) and open **MCP**. Before the first save, additions to the allowlist are approved automatically. After you click **Save permissions**, select new tools and save again to approve them. [Learn about grant modes](https://rdh.easelian.com/docs/en/permissions#section-2).
+
 ## Installation options
 
 The scripts install `$HOME/.local/bin/rdh-agent` on Linux and macOS or `%LOCALAPPDATA%\RemoteDeviceAgent\rdh-agent.exe` on Windows. They preserve existing commands. For an existing installation, see [Update](#update).
@@ -123,7 +130,7 @@ The scripts install `$HOME/.local/bin/rdh-agent` on Linux and macOS or `%LOCALAP
 <details>
 <summary>Use npm instead of the script</summary>
 
-Node 22.14 or later is required for npm. Choose one channel.
+Node 22.14 or later is required for npm. Choose one channel. If `latest` is older than 0.9.0-rc.24 and you need local MCP settings, use `next`. Check the installed version with `rdh-agent --version`.
 
 **Default (`latest`)**
 
