@@ -106,6 +106,13 @@ The policy controls which operations may be called. Path and read-only root rule
 
 Local MCP is off by default. Merge the `mcp` section into your private policy file. Replace the examples with trusted services. The Agent reloads local MCP settings when you save. Only the device owner can use these operations through a compatible Hub. If you set `allowed_operations`, include the operations you want to use.
 
+**Permissions are saved separately for each service.** When enabling local MCP, put only tools you are ready to authorize for AI in `allow_tools`.
+
+- **Before the first save**, the local allowlist grants access. New additions are allowed automatically without confirmation on the web.
+- **After you save**, a tool must be on both the local allowlist and the saved selection. You can click **Save permissions** with every tool selected. To allow a new tool later, select it and save again. Removing a tool from the allowlist blocks it as soon as the policy takes effect.
+
+Changing a service’s state with `mcp disable` or `mcp enable` also saves the current tool selection. Repeating the same state does not write a grant.
+
 ```json
 {
   "version": 1,
@@ -156,7 +163,11 @@ rdh-agent mcp reload
 
 When only `mcp` changes, the Agent waits for active calls to finish and keeps connections and caches for unchanged services. Switching MCP on or off at the top level briefly reconnects to the Hub. Invalid edits leave the previous settings in effect. Run `reload` to check and apply the file immediately. A stopped Agent only validates it. Restart after changing other policies such as `allowed_operations` or sandbox settings. An invalid file cannot revoke access.
 
-If the three RDH tools above are missing in your AI client, refresh its tool list or reconnect RDH, then check the plugin and Server versions. If the tools are present but a service is missing, check device ownership, the Agent version and the output of `mcp list`.
+If the three RDH tools above are missing in your AI client, refresh its tool list or reconnect RDH, then check the plugin and Server versions. If the tools are present, check the result of the request.
+
+- `mcp_disabled` means the device has not enabled local MCP for AI. Run `rdh-agent mcp list` on the device and check `mcp.enabled`, `mcpServers` and each service’s `allow_tools` in the private policy. If you set `allowed_operations`, include the operations you need.
+- `mcp_unsupported` means the Agent did not advertise local MCP support. Check its version and private policy. `policy_operation_denied` means the policy blocks the requested operation.
+- If `list_mcp_servers` succeeds with an empty list, no services are currently available to AI. Check which services are enabled and which tools are allowed.
 
 ### Manage tool access on the web
 
