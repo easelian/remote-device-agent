@@ -111,6 +111,8 @@ Local MCP is off by default. Merge the `mcp` section into your private policy fi
 - **Before the first save**, the local allowlist grants access. New additions are allowed automatically without confirmation on the web.
 - **After you save**, a tool must be on both the local allowlist and the saved selection. You can click **Save permissions** with every tool selected. To allow a new tool later, select it and save again. Removing a tool from the allowlist blocks it as soon as the policy takes effect.
 
+The website shows each service’s grant mode. **Follows the local allowlist** approves new additions automatically. **Selected tools only** requires approval for new tools. **Review required** means the previous grant could not be verified. Check the device and service configuration first. Agent 0.9.0-rc.24 does not report a mode, so a full selection may or may not have been saved. Save the current selection to require approval for future additions.
+
 Changing a service’s state with `mcp disable` or `mcp enable` also saves the current tool selection. Repeating the same state does not write a grant.
 
 ```json
