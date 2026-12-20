@@ -106,6 +106,8 @@ Check that `list_devices` shows the device online and `device_info` reports the 
 
 Run `rdh-agent` to reconnect with the saved device and directories. Changing the current directory does not change the share. Ctrl+C stops the foreground Agent without unbinding it.
 
+When several regions are open for registration, the Agent measures their connection latency before showing the pairing code. The Hub checks capacity and eligibility again when you approve. Pairing a new device leaves the billing region of an existing account unchanged. After a planned server upgrade, the Agent can switch back to a faster connection once the route is stable and the device is idle.
+
 | Task | What to do |
 | --- | --- |
 | Start at sign-in | As the owner, enable **Start automatically at sign-in** on the online device’s overview. It is off by default. |

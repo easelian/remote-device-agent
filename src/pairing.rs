@@ -236,9 +236,16 @@ pub(crate) async fn pair(
             let system = system::info();
             let proposal = json!({"name":system.hostname,"hostname":system.hostname,"os":system.os,
                 "machine":system.machine,"roots":roots,"token_hash":sha256_hex(token.as_bytes())});
-            let creation = network
+            let mut creation = network
                 .json_post(server, "/api/pair/start", &proposal)?
                 .header("Idempotency-Key", random::url_token::<32>()?);
+            let measurements = tokio::select! {
+                result=network.pairing_timings(server)=>result,
+                _=interrupted(&mut shutdown)=>return Err(Error::message("Operation canceled")),
+            };
+            if let Some(samples) = measurements {
+                creation = creation.header("x-rdh-pair-rtt", samples);
+            }
             let response = tokio::select! {
                 result = pairing_step(creation,reqwest::StatusCode::CREATED) => result?,
                 _ = interrupted(&mut shutdown) => return Err(Error::message("Operation canceled")),

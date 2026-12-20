@@ -124,11 +124,48 @@ impl Network {
         })
     }
 
+    pub(crate) async fn return_rtt(
+        &self,
+        origin: &str,
+        token: &str,
+        current: &crate::cluster::Identity,
+        old: &crate::cluster::Identity,
+    ) -> Option<(u32, u32, String)> {
+        let attempt = crate::random::hex_token::<16>().ok()?;
+        let request = AssignmentRequest {
+            device_id: &current.device_id,
+            instance_id: &current.instance_id,
+            attempt_id: &attempt,
+            failed_assignment_id: None,
+            previous_connection: None,
+        };
+        let samples = self
+            .route_pair(origin, token, &request, Some((current, old)))
+            .await
+            .ok()?;
+        let here = samples
+            .iter()
+            .find(|s| s.node_id == current.node_id && s.boot_id == current.boot_id)?;
+        let there = samples
+            .iter()
+            .find(|s| s.node_id == old.node_id && s.boot_id != old.boot_id)?;
+        Some((here.rtt_ms?, there.rtt_ms?, there.boot_id.clone()))
+    }
+
     pub(super) async fn routes(
         &self,
         origin: &str,
         token: &str,
         request: &AssignmentRequest<'_>,
+    ) -> Result<Vec<Sample>> {
+        self.route_pair(origin, token, request, None).await
+    }
+    async fn route_pair(
+        &self,
+        origin: &str,
+        token: &str,
+        request: &AssignmentRequest<'_>,
+        pair: Option<(&crate::cluster::Identity, &crate::cluster::Identity)>,
     ) -> Result<Vec<Sample>> {
         let url = Url::parse(origin)
             .and_then(|u| u.join("/agent/candidates"))
@@ -146,6 +183,14 @@ impl Network {
             .header("accept", "application/vnd.rdh.core-probes+json;version=2")
             .bearer_auth(token)
             .json(&body);
+        let pending = if let Some((here, prior)) = pair {
+            pending.header(
+                "x-rdh-return-pair",
+                format!("{},{}", here.node_id, prior.node_id),
+            )
+        } else {
+            pending
+        };
         let reply = timeout(Duration::from_millis(900), async {
             let response = pending.send().await.ok()?.error_for_status().ok()?;
             Self::response_json(response).await.ok()
@@ -160,11 +205,21 @@ impl Network {
                 "This Gate does not offer direct Core probes",
             ));
         }
-        let candidates: Vec<Candidate> = serde_json::from_value(reply["candidates"].clone())
+        let mut candidates: Vec<Candidate> = serde_json::from_value(reply["candidates"].clone())
             .map_err(|_| Error::message("Invalid Core candidates"))?;
         let limit = if rtt { 4 } else { 3 };
         if candidates.len() > limit {
             return Err(Error::message("Too many Core candidates"));
+        }
+        if let Some((current, old)) = pair {
+            if !rtt
+                || !candidates
+                    .iter()
+                    .any(|c| c.node_id == old.node_id && c.boot_id != old.boot_id)
+            {
+                return Ok(Vec::new());
+            }
+            candidates.retain(|c| c.node_id == current.node_id || c.node_id == old.node_id);
         }
         let mut probes = stream::iter(candidates)
             .map(|c| self.measure(origin, c, rtt))
@@ -182,6 +237,104 @@ impl Network {
         )
         .await;
         Ok(samples)
+    }
+}
+
+// Pair before a binding exists. Only send latency samples to the Hub that
+// issued the catalog. The probe never receives a token or device description.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Region {
+    cell_id: String,
+    node_id: String,
+    boot_id: String,
+    agent_url: String,
+    connect_ip: Option<std::net::IpAddr>,
+}
+
+#[derive(Serialize)]
+struct Timing<'a> {
+    cell_id: &'a str,
+    node_id: &'a str,
+    boot_id: &'a str,
+    rtt_ms: u32,
+}
+
+impl Network {
+    pub(crate) async fn pairing_timings(&self, origin: &str) -> Option<String> {
+        let url = Url::parse(origin).ok()?.join("/api/pair/regions").ok()?;
+        let reply = timeout(Duration::from_millis(1200), async {
+            let res = self
+                .client
+                .get(url)
+                .send()
+                .await
+                .ok()?
+                .error_for_status()
+                .ok()?;
+            Self::response_json(res).await.ok()
+        })
+        .await
+        .ok()??;
+        if reply["version"] != 1 {
+            return None;
+        }
+        let regions: Vec<Region> = serde_json::from_value(reply["candidates"].clone()).ok()?;
+        if regions.is_empty()
+            || regions.len() > 8
+            || regions.iter().any(|r| {
+                !identifier(&r.cell_id) || !identifier(&r.boot_id) || !identifier(&r.node_id)
+            })
+        {
+            return None;
+        }
+        let mut times = vec![Vec::new(); regions.len()];
+        let _ = timeout(Duration::from_millis(2100), async {
+            let mut probes = stream::FuturesUnordered::new();
+            for (r, samples) in regions.iter().zip(times.iter_mut()) {
+                probes.push(async move {
+                    for _ in 0..3 {
+                        let target = Candidate {
+                            node_id: r.node_id.clone(),
+                            boot_id: r.boot_id.clone(),
+                            agent_url: r.agent_url.clone(),
+                            connect_ip: r.connect_ip,
+                        };
+                        let Some(ms) = self
+                            .measure(origin, target, true)
+                            .await
+                            .and_then(|v| v.rtt_ms)
+                        else {
+                            break;
+                        };
+                        samples.push(ms);
+                    }
+                });
+            }
+            while probes.next().await.is_some() {}
+        })
+        .await;
+        let measured: Vec<_> = regions
+            .iter()
+            .zip(times)
+            .filter_map(|(r, mut v)| {
+                if v.is_empty() {
+                    return None;
+                }
+                v.sort_unstable();
+                Some(Timing {
+                    cell_id: &r.cell_id,
+                    node_id: &r.node_id,
+                    boot_id: &r.boot_id,
+                    rtt_ms: v[v.len() / 2],
+                })
+            })
+            .collect();
+        if measured.is_empty() {
+            return None;
+        }
+        let header = serde_json::to_string(&measured).ok()?;
+        (header.len() <= 4096).then_some(header)
     }
 }
 
@@ -217,7 +370,14 @@ mod tests {
                 }
             })
         }
-        let app = Router::new().route("/agent/cluster/probe", get(echo));
+        let app = Router::new().route("/agent/cluster/probe", get(echo))
+            .route("/api/pair/regions", get(move |headers:axum::http::HeaderMap| async move {
+                assert!(!headers.contains_key("authorization"));
+                Json(json!({"version":1,"candidates":[
+                    {"cell_id":"old","node_id":"one","boot_id":"stale","agent_url":format!("ws://{addr}/")},
+                    {"cell_id":"near","node_id":"one","boot_id":"boot","agent_url":format!("ws://{addr}/")}
+                ]}))
+            }));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let net = Network::new(None, None, "", None).unwrap();
         let candidate = |boot: &str| Candidate {
@@ -237,6 +397,16 @@ mod tests {
                 .await
                 .is_none()
         );
+        let raw = net
+            .pairing_timings(&format!("http://{addr}"))
+            .await
+            .unwrap();
+        let samples: Vec<Value> = serde_json::from_str(&raw).unwrap();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0]["cell_id"], "near");
+        assert_eq!(samples[0]["boot_id"], "boot");
+        assert!(samples[0].get("agent_url").is_none());
+        assert!(samples[0]["rtt_ms"].as_u64().unwrap() < 100);
         server.abort();
     }
 

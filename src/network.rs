@@ -294,6 +294,28 @@ impl Network {
                 body["route_samples"] = serde_json::json!(routes);
             }
         }
+        self.assign_body(origin, token, request, body).await
+    }
+
+    pub(crate) async fn return_assignment(
+        &self,
+        origin: &str,
+        token: &str,
+        request: &crate::cluster::AssignmentRequest<'_>,
+        preferred: &str,
+    ) -> std::result::Result<crate::cluster::Assignment, AssignmentError> {
+        let mut body = serde_json::json!(request);
+        body["preferred_node_id"] = serde_json::json!(preferred);
+        self.assign_body(origin, token, request, body).await
+    }
+
+    async fn assign_body(
+        &self,
+        origin: &str,
+        token: &str,
+        request: &crate::cluster::AssignmentRequest<'_>,
+        mut body: serde_json::Value,
+    ) -> std::result::Result<crate::cluster::Assignment, AssignmentError> {
         let url = url::Url::parse(origin)
             .and_then(|url| url.join("/agent/assign"))
             .map_err(|_| AssignmentError::Unavailable("Invalid discovery URL"))?;
