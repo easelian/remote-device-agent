@@ -54,6 +54,10 @@ impl Network {
             req.headers_mut().insert("x-rdh-probe", nonce.parse().ok()?);
             req.headers_mut()
                 .insert("x-rdh-probe-rtt", "1".parse().ok()?);
+            // A single WSS origin can serve both local upgrade slots. The
+            // returned identity, boot and nonce must still match the candidate.
+            req.headers_mut()
+                .insert("x-rdh-probe-node", c.node_id.parse().ok()?);
             let config = WebSocketConfig::default()
                 .max_message_size(Some(1024))
                 .max_frame_size(Some(1024));
@@ -366,6 +370,7 @@ mod tests {
             assert!(!headers.contains_key("authorization"));
             let nonce = headers["x-rdh-probe"].to_str().unwrap().to_owned();
             assert_eq!(headers["x-rdh-probe-rtt"], "1");
+            assert_eq!(headers["x-rdh-probe-node"], "one");
             tokio::time::sleep(Duration::from_millis(100)).await;
             ws.on_upgrade(move |mut stream| async move {
                 let hello =
