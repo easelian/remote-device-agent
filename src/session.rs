@@ -1,5 +1,7 @@
 //! Agent connection lifecycle, request admission and control recovery.
 mod link;
+mod return_path;
+use return_path::Return;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -243,15 +245,27 @@ async fn candidate(
         failed_assignment_id: previous_failure.as_deref(),
         previous_connection: None,
     };
-    let assignment = network
-        .assign_routed(
-            discovery,
-            &config.token,
-            &request,
-            previous_failure.is_none(),
-        )
-        .await
-        .ok()?;
+    let assignment = if let Some(target) = offer.get("return_to") {
+        let id = target["node_id"].as_str()?;
+        let selected = network
+            .return_assignment(discovery, &config.token, &request, id)
+            .await
+            .ok()?;
+        if selected.node_id != id || selected.boot_id != target["boot_id"].as_str()? {
+            return None;
+        }
+        selected
+    } else {
+        network
+            .assign_routed(
+                discovery,
+                &config.token,
+                &request,
+                previous_failure.is_none(),
+            )
+            .await
+            .ok()?
+    };
     if assignment.node_id == source.node_id {
         return None;
     }
@@ -417,6 +431,9 @@ async fn session(
     let active_ids = Arc::new(Mutex::new(HashSet::new()));
     type Attempt<'a> = futures_util::future::BoxFuture<'a, (Option<Candidate>, Option<String>)>;
     let mut pending: Option<Attempt<'_>> = None;
+    let mut assessment: Option<futures_util::future::BoxFuture<'_, Option<(Return, Value)>>> = None;
+    let mut next_watch: Option<Return> = None;
+    let mut returning: Option<Return> = None;
     let mut failed_target = None;
     let mut retry_at = Instant::now();
     let mut source_closed = false;
@@ -469,11 +486,34 @@ async fn session(
             _ = interrupted(shutdown) => break End::Stop,
             // Only switching the entire MCP feature on/off changes hello.
             _ = capabilities.changed() => break End::Rediscover,
+            change=async{assessment.as_mut().unwrap().await}, if assessment.is_some() && pending.is_none() && ready && !source_closed => {
+                assessment=None;
+                if let Some((watch,offer))=change && let Some(source)=accepted.clone() {
+                    if !pending_receipts.is_empty() || !active_ids.lock().is_ok_and(|tasks|tasks.is_empty()){
+                        assessment=Some(Box::pin(watch.watch(network,config,source,true)));
+                        continue;
+                    }
+                    returning=Some(watch);
+                    let info=runtime.info();
+                    pending=Some(Box::pin(async move{
+                        let mut feedback=None;
+                        let attempt=candidate(network,config,source,offer,info,&mut feedback);
+                        let result=tokio::time::timeout(RECOVERY_BUDGET,attempt).await.ok().flatten();
+                        (result,None)
+                    }));
+                    state.report("return_started",json!({}));
+                }
+            }
             result=async{pending.as_mut().unwrap().await}, if pending.is_some()=>{
                 pending=None;
                 let (result,feedback)=result;
                 failed_target=feedback;
+                let was_return=returning.take();
                 let Some((socket,id))=result else{
+                    next_watch=None;
+                    if let Some(watch)=was_return && let Some(current)=accepted.clone() {
+                        assessment=Some(Box::pin(watch.watch(network,config,current,true)));
+                    }
                     state.report("handoff_failed",json!({"source_closed":source_closed}));
                     if source_closed {break End::Retry{was_ready:true,reason:"Gateway disconnected".into()};}
                     retry_at=Instant::now()+Duration::from_secs(2);
@@ -488,6 +528,10 @@ async fn session(
                 writer.abort();
                 (stream,sender,send_failed,writer)=(new_stream,new_sender,new_failure,new_writer);
                 generation=next;
+                if let Some(watch)=next_watch.take(){
+                    assessment=Some(Box::pin(watch.watch(network,config,id.clone(),false)));
+                }
+                if was_return.is_some(){state.report("return_complete",json!({}));}
                 accepted=Some(id.clone());
                 state.previous_connection=Some(id);
                 pending_receipts=runtime.receipts.pending().into();
@@ -707,6 +751,8 @@ async fn session(
                         let offer=&value["offer"];
                         if let Some(source)=accepted.clone() && pending.is_none() && Instant::now()>=retry_at
                             && offer["source"]==json!(source) && offer["drain_id"].as_str().is_some_and(crate::cluster::identifier) {
+                            assessment=None;
+                            next_watch=Return::after(source.clone(),offer);
                             let mut feedback=failed_target.take();
                             let info=runtime.info();
                             let offer=offer.clone();
