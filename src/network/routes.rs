@@ -261,9 +261,11 @@ struct Timing<'a> {
 }
 
 impl Network {
-    pub(crate) async fn pairing_timings(&self, origin: &str) -> Option<String> {
+    async fn pairing_regions(&self, origin: &str) -> Option<Vec<Region>> {
         let url = Url::parse(origin).ok()?.join("/api/pair/regions").ok()?;
-        let reply = timeout(Duration::from_millis(1200), async {
+        // The first request on a new installation includes DNS and a cold TLS
+        // handshake. Keep its deadline separate from the parallel WSS probes.
+        let reply = timeout(Duration::from_secs(6), async {
             let res = self
                 .client
                 .get(url)
@@ -280,12 +282,19 @@ impl Network {
             return None;
         }
         let regions: Vec<Region> = serde_json::from_value(reply["candidates"].clone()).ok()?;
-        if regions.is_empty()
-            || regions.len() > 8
+        if regions.len() > 8
             || regions.iter().any(|r| {
                 !identifier(&r.cell_id) || !identifier(&r.boot_id) || !identifier(&r.node_id)
             })
         {
+            return None;
+        }
+        Some(regions)
+    }
+
+    pub(crate) async fn pairing_timings(&self, origin: &str) -> Option<String> {
+        let regions = self.pairing_regions(origin).await?;
+        if regions.is_empty() {
             return None;
         }
         let mut times = vec![Vec::new(); regions.len()];
@@ -373,6 +382,9 @@ mod tests {
         let app = Router::new().route("/agent/cluster/probe", get(echo))
             .route("/api/pair/regions", get(move |headers:axum::http::HeaderMap| async move {
                 assert!(!headers.contains_key("authorization"));
+                // A cold discovery can take longer than a second even when
+                // the candidate itself has a fast steady-state connection.
+                tokio::time::sleep(Duration::from_millis(1350)).await;
                 Json(json!({"version":1,"candidates":[
                     {"cell_id":"old","node_id":"one","boot_id":"stale","agent_url":format!("ws://{addr}/")},
                     {"cell_id":"near","node_id":"one","boot_id":"boot","agent_url":format!("ws://{addr}/")}
