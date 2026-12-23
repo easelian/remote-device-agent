@@ -1,4 +1,5 @@
-//! Bounded in-memory operation metadata; it survives reconnects, not restarts.
+//! Short-lived results plus a durable dispatch fence for negotiated tickets.
+mod sequence;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -54,6 +55,7 @@ pub struct Receipts {
     pub ttl: Duration,
     key: Vec<u8>,
     state: Mutex<State>,
+    pub(crate) sequence_path: Option<std::path::PathBuf>,
 }
 
 pub enum Begin {
@@ -283,6 +285,7 @@ impl Receipts {
             max_records,
             ttl,
             key: token.as_bytes().to_vec(),
+            sequence_path: None,
             state: Mutex::new(State {
                 records: HashMap::new(),
                 sequence: 0,
@@ -313,6 +316,17 @@ impl Receipts {
         instance: &Value,
         operation: &str,
         params: &Value,
+    ) -> std::result::Result<Begin, ReceiptError> {
+        self.begin_ticketed(operation_id, instance, operation, params, None)
+    }
+
+    pub(crate) fn begin_ticketed(
+        &self,
+        operation_id: &Value,
+        instance: &Value,
+        operation: &str,
+        params: &Value,
+        ticket: Option<&Value>,
     ) -> std::result::Result<Begin, ReceiptError> {
         let operation_id = id(operation_id)?;
         if instance.as_str() != Some(self.instance_id.as_str()) || !TRACKED.contains(&operation) {
@@ -361,6 +375,9 @@ impl Receipts {
                 "Operation receipt capacity is busy",
                 "not_sent",
             ));
+        }
+        if let Some(ticket) = ticket {
+            sequence::claim(self.sequence_path.as_ref(), ticket, operation_id)?;
         }
         state.sequence += 1;
         let sequence = state.sequence;
