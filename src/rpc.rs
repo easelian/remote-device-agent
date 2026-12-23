@@ -312,7 +312,8 @@ impl Runtime {
             &config.token,
             shell,
         ));
-        let receipts = Receipts::new(&config.token)?;
+        let mut receipts = Receipts::new(&config.token)?;
+        receipts.sequence_path = config_path.map(|p| p.with_extension("sequence"));
         Ok(Arc::new(Self {
             activity,
             mcp: crate::mcp::local::Live::new(&policy, config_path, &config.token)?,
@@ -718,7 +719,7 @@ impl Runtime {
             "process_output_limit_chars":256 * 1024,
             "shell_authority":"Agent OS user; file roots do not sandbox shell commands",
             "capabilities":{"handoff":1,"agent_update":if crate::online_update::supports_install(){json!({"protocol":1,"version":env!("CARGO_PKG_VERSION")})}else{Value::Null},"operation_receipts":{"version":1,"instance_id":self.receipts.instance_id,
-                "max_records":self.receipts.max_records,"ttl_seconds":self.receipts.ttl.as_secs(),"response_ack":1},
+                "max_records":self.receipts.max_records,"ttl_seconds":self.receipts.ttl.as_secs(),"response_ack":1,"sequence":u8::from(self.receipts.sequence_path.is_some())},
                 "request_budget":1,"chunk_encoding":1,"browser":browser,"process_tree_termination":Processes::TREE_TERMINATION,
                 "operations":operations},
             "search_limits":{"max_concurrent":2,"max_entries":1000,"max_depth":30,"max_visited":10000,
@@ -1225,11 +1226,12 @@ impl Runtime {
             let fingerprint_params = browser_principal
                 .as_ref()
                 .map(|principal| json!({"owner":principal.owner,"params":params}));
-            match self.receipts.begin(
+            match self.receipts.begin_ticketed(
                 receipt_id,
                 instance,
                 operation,
                 fingerprint_params.as_ref().unwrap_or(&params),
+                receipt.get("ticket"),
             ) {
                 Ok(Begin::New) => receipt_id.as_str().map(str::to_owned),
                 Ok(Begin::Existing(status)) => {
