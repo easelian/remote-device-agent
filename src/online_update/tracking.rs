@@ -147,6 +147,7 @@ pub(super) fn reason(error: &Error) -> &'static str {
         Error::Message(s) if s.contains("checksum") || s.contains("digest") => {
             "checksum verification failed"
         }
+        Error::Message(s) if s.contains("proxy") => "check HTTPS proxy settings in the launcher",
         Error::Message(s) if s.contains("ACL") => "private storage permission check failed",
         Error::Message(s) if s.contains("Binding changed") => "binding changed",
         Error::Message(s) if s.contains("busy") || s.contains("unacknowledged") => {
@@ -169,16 +170,36 @@ pub(crate) struct Progress<'a> {
     pub offline: bool,
     pub owner: &'a Value,
     pub summary: std::sync::OnceLock<String>,
+    pub(super) switches: std::sync::Mutex<Vec<String>>,
 }
 impl Progress<'_> {
     pub(crate) fn publish(&self, mut v: Value) -> Result<()> {
         v["id"] = json!(self.id);
         v["offline"] = json!(self.offline);
         v["owner"] = self.owner.clone();
+        self.annotate(&mut v);
+        put(&self.root.join("status"), &v)
+    }
+
+    // A fast fallback can finish between two CLI reads. Carry its explanation
+    // in the existing private status, without additional writes or wakeups.
+    pub(crate) fn switched(&self, line: String) {
+        if let Ok(mut log) = self.switches.lock()
+            && log.len() < 8
+        {
+            log.push(line);
+        }
+    }
+
+    pub(super) fn annotate(&self, v: &mut Value) {
         if let Some(summary) = self.summary.get() {
             v["download_summary"] = json!(summary);
         }
-        put(&self.root.join("status"), &v)
+        if let Ok(log) = self.switches.lock()
+            && !log.is_empty()
+        {
+            v["switches"] = json!(*log);
+        }
     }
     pub(crate) fn report(
         &self,
@@ -220,9 +241,16 @@ pub(super) async fn follow(
             || status["stage"] != last["stage"]
             || status["source"] != last["source"]
             || status["bytes"] != last["bytes"]
+            || status["switches"] != last["switches"]
         {
             changed = Instant::now();
             warned = false;
+            if let Some(log) = status["switches"].as_array() {
+                let seen = last["switches"].as_array().map_or(0, Vec::len);
+                for line in log.iter().skip(seen).filter_map(Value::as_str) {
+                    println!("{line}");
+                }
+            }
             if let Some(line) = status["download_summary"].as_str()
                 && last["download_summary"].is_null()
             {
@@ -356,6 +384,31 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn switching_notices_survive_terminal_status_and_stay_local() {
+        let root = Fixture::new();
+        let progress = Progress {
+            root: &root.0,
+            id: "update",
+            offline: false,
+            owner: &Value::Null,
+            summary: Default::default(),
+            switches: Default::default(),
+        };
+        progress.switched("Switching route".into());
+        progress.publish(json!({"state":"downloading"})).unwrap();
+        let first = read(&root.0.join("status")).unwrap().unwrap();
+        assert_eq!(first["switches"], json!(["Switching route"]));
+        progress.switched("Trying mirror".into());
+        let mut done = json!({"state":"updated"});
+        progress.annotate(&mut done);
+        assert_eq!(
+            done["switches"],
+            json!(["Switching route", "Trying mirror"])
+        );
+        assert_eq!(public(&done), json!({"state":"updated"}));
     }
 
     #[test]

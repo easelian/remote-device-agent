@@ -560,7 +560,10 @@ async fn session(
                             let _ = crate::online_update::report("active");
                             break;
                         }
-                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        tokio::select! {
+                            _ = interrupted(shutdown) => break,
+                            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                        }
                     }
                     if *shutdown.borrow(){break End::Stop;}
                 }

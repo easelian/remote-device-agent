@@ -108,6 +108,21 @@ pub struct Network {
     tls: Arc<rustls::ClientConfig>,
 }
 
+const UPDATE_IDLE: Duration = Duration::from_secs(5);
+
+fn update_stall() -> Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, "Update stalled for 5s").into()
+}
+
+fn update_transport(error: reqwest::Error) -> Error {
+    if error.is_timeout() {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "Update request timed out").into()
+    } else {
+        // Never include the signed redirect URL or proxy details.
+        std::io::Error::other("Update transport failed").into()
+    }
+}
+
 fn validate_update_target(url: &Url, was_https: &mut bool) -> Result<()> {
     if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
         return Err(Error::message("Invalid native update URL"));
@@ -127,7 +142,7 @@ fn validate_update_target(url: &Url, was_https: &mut bool) -> Result<()> {
     Ok(())
 }
 
-fn env_prefer_lower(lower: &str, upper: &str) -> Result<Option<String>> {
+pub(crate) fn env_prefer_lower(lower: &str, upper: &str) -> Result<Option<String>> {
     for name in [lower, upper] {
         if let Some(value) = std::env::var_os(name) {
             let value = value
@@ -173,8 +188,15 @@ impl Network {
         Self::from_env_with_connect_timeout(Duration::from_secs(15))
     }
 
-    pub(crate) fn for_update() -> Result<Self> {
-        Self::from_env_with_connect_timeout(Duration::from_secs(5))
+    pub(crate) fn for_update(proxy: Option<String>, no: &str) -> Result<Self> {
+        let ca = std::env::var_os("RDH_CA_BUNDLE").filter(|value| !value.is_empty());
+        Self::with_connect_timeout(
+            None,
+            proxy,
+            no,
+            ca.as_deref().map(Path::new),
+            Duration::from_secs(5),
+        )
     }
 
     fn from_env_with_connect_timeout(connect_timeout: Duration) -> Result<Self> {
@@ -443,28 +465,20 @@ impl Network {
                 .checked_duration_since(tokio::time::Instant::now())
                 .filter(|remaining| !remaining.is_zero())
                 .ok_or_else(|| Error::message("Native update download timed out"))?;
-            let mut response = self
+            let request = self
                 .client
                 .get(url.clone())
                 .header(
                     header::USER_AGENT,
                     concat!("rdh/", env!("CARGO_PKG_VERSION")),
                 )
-                .timeout(remaining)
-                .send()
+                .timeout(remaining);
+            // A TCP connection alone is not progress. This also bounds TLS,
+            // proxy CONNECT and waiting for response headers on redirects.
+            let mut response = tokio::time::timeout(UPDATE_IDLE.min(remaining), request.send())
                 .await
-                .map_err(|error| {
-                    if error.is_timeout() {
-                        return Error::message(format!(
-                            "Native update request timed out ({}s limit)",
-                            timeout.as_secs()
-                        ));
-                    }
-                    Error::message(format!(
-                        "Native update download failed: {}",
-                        error.without_url()
-                    ))
-                })?;
+                .map_err(|_| update_stall())?
+                .map_err(update_transport)?;
             if response.status().is_redirection() {
                 if redirects == 5 {
                     return Err(Error::message("Too many native update redirects"));
@@ -478,6 +492,9 @@ impl Network {
                     .join(location)
                     .map_err(|_| Error::message("Invalid native update redirect"))?;
                 continue;
+            }
+            if matches!(response.status().as_u16(), 502..=504) {
+                return Err(std::io::Error::other("Release gateway unavailable").into());
             }
             if !response.status().is_success() {
                 return Err(Error::message(format!(
@@ -496,18 +513,11 @@ impl Network {
             let total = response.content_length();
             progress(0, total);
             let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|error| {
-                if error.is_timeout() {
-                    return Error::message(format!(
-                        "Native update download timed out ({}s limit)",
-                        timeout.as_secs()
-                    ));
-                }
-                Error::message(format!(
-                    "Native update download failed: {}",
-                    error.without_url()
-                ))
-            })? {
+            while let Some(chunk) = tokio::time::timeout(UPDATE_IDLE, response.chunk())
+                .await
+                .map_err(|_| update_stall())?
+                .map_err(update_transport)?
+            {
                 if bytes.len().saturating_add(chunk.len()) > limit {
                     return Err(Error::message(
                         "Native update download exceeds its size limit",

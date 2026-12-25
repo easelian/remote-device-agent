@@ -1,5 +1,7 @@
 //! Replace the standalone executable without changing binding or startup settings.
 //! Both stopped and managed updates serialize on the canonical installation.
+mod routes;
+pub(crate) use routes::RouteHint;
 use std::{
     fs,
     io::{IsTerminal, Write},
@@ -85,7 +87,25 @@ struct ReleaseSource<'a> {
 }
 
 impl ReleaseSource<'_> {
+    fn switching(&self, line: String) {
+        eprintln!("{line}");
+        if let Some(p) = self.progress {
+            p.switched(line);
+        }
+    }
+
     async fn index(&self, network: &Network) -> Result<Vec<u8>> {
+        if let Some(p) = self.progress {
+            p.report(
+                "lookup",
+                Url::parse(self.index)
+                    .unwrap()
+                    .host_str()
+                    .unwrap_or("release server"),
+                "",
+                None,
+            );
+        }
         network
             .get_update(&Url::parse(self.index).unwrap(), 1024 * 1024, INDEX_TIMEOUT)
             .await
@@ -118,6 +138,7 @@ impl ReleaseSource<'_> {
             limit,
             timeout,
             self.progress.map(|p| (p, source, version)),
+            self.base == RELEASE_BASE,
         )
         .await
     }
@@ -148,12 +169,33 @@ pub(crate) fn progress_line(bytes: usize, total: usize, elapsed: Duration) -> St
 
 // The timer also ticks while DNS, redirects or a stalled body are pending.
 // The HTTP read loop only updates counters. Formatting is rate-limited.
+// Reuse the progress ticker. No throughput sampling on the chunk hot path.
+#[derive(Default)]
+struct SpeedWindow {
+    at: Duration,
+    bytes: usize,
+}
+
+impl SpeedWindow {
+    fn slow(&mut self, now: Duration, bytes: usize, total: usize) -> bool {
+        let elapsed = now.saturating_sub(self.at);
+        if elapsed < Duration::from_secs(10) {
+            return false;
+        }
+        let delta = bytes.saturating_sub(self.bytes);
+        *self = Self { at: now, bytes };
+        (total == 0 || total.saturating_sub(bytes) > 512 * 1024)
+            && (delta as u64) < 32 * 1024 * elapsed.as_secs()
+    }
+}
+
 async fn download_progress(
     network: &Network,
     url: &Url,
     limit: usize,
     timeout: Duration,
     report: Option<(&crate::online_update::Progress<'_>, &str, &str)>,
+    can_switch: bool,
 ) -> Result<Vec<u8>> {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     let tty = std::io::stderr().is_terminal();
@@ -168,6 +210,7 @@ async fn download_progress(
     if let Some((p, source, version)) = report {
         p.report("download", source, version, Some((0, 0, Duration::ZERO)));
     }
+    let mut speed = SpeedWindow::default();
     let mut timer = tokio::time::interval_at(started + period, period);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let received = AtomicUsize::new(0);
@@ -184,6 +227,23 @@ async fn download_progress(
             result=&mut transfer=>Some(result),
             _=timer.tick()=>None,
         };
+        if can_switch
+            && result.is_none()
+            && speed.slow(
+                started.elapsed(),
+                received.load(Relaxed),
+                total.load(Relaxed),
+            )
+        {
+            if tty {
+                eprintln!();
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Update download too slow for 10s",
+            )
+            .into());
+        }
         if let Some((p, source, version)) = report {
             if let Some(Ok(bytes)) = &result {
                 let line = progress_line(bytes.len(), bytes.len(), started.elapsed());
@@ -235,10 +295,9 @@ async fn select_release(
     {
         Ok(version) => Ok((version, false)),
         Err(error) => {
-            eprintln!("GitHub release lookup failed ({error}). Checking the Easelian mirror.");
-            if let Some(p) = mirror.progress {
-                p.report("lookup", "Easelian mirror", "", None);
-            }
+            github.switching(format!(
+                "GitHub release lookup failed ({error}). Checking the Easelian mirror."
+            ));
             let bytes = mirror.index(network).await?;
             Ok((mirror_version(&bytes)?, true))
         }
@@ -280,7 +339,9 @@ async fn download_release(
             }
             Err(error) => error,
         };
-        eprintln!("GitHub download failed ({error}). Trying the Easelian mirror for {version}.");
+        github.switching(format!(
+            "GitHub download failed ({error}). Trying the Easelian mirror for {version}."
+        ));
     }
     let sums = mirror
         .asset(network, version, "SHA256SUMS", 65536, CHECKSUM_TIMEOUT)
@@ -703,6 +764,7 @@ pub(crate) async fn prepare(
     original: &str,
     current: &str,
     progress: Option<&crate::online_update::Progress<'_>>,
+    hint: Option<RouteHint>,
 ) -> Result<Option<PreparedUpdate>> {
     let lock = crate::binding::acquire(&[target.to_owned()])?;
     verify_target(config, target, original)?;
@@ -712,16 +774,7 @@ pub(crate) async fn prepare(
     }
     eprintln!("Checking GitHub for updates (current {current})...");
     let platform = platform()?;
-    if std::env::var_os("RDH_USE_ENV_PROXY").is_none_or(|v| v != "1")
-        && ["https_proxy", "HTTPS_PROXY"]
-            .iter()
-            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
-    {
-        eprintln!(
-            "Direct connection. Set RDH_USE_ENV_PROXY=1 to enable the configured HTTPS proxy."
-        );
-    }
-    let network = Network::for_update()?;
+    let network = routes::network(hint)?;
     let github = ReleaseSource {
         progress,
         index: RELEASE_API,
@@ -776,8 +829,15 @@ pub async fn run() -> Result<()> {
     let original = digest(&target)?;
     let (selected, floor) =
         crate::online_update::selected(&crate::binding::sidecar(&config, ".updates"))?;
-    let Some(update) =
-        prepare(&config, &target, &original, env!("CARGO_PKG_VERSION"), None).await?
+    let Some(update) = prepare(
+        &config,
+        &target,
+        &original,
+        env!("CARGO_PKG_VERSION"),
+        None,
+        None,
+    )
+    .await?
     else {
         if selected != target {
             return Err(Error::message(
@@ -939,7 +999,7 @@ mod tests {
             }
         });
         let network = Network::new(None, None, "", None).unwrap();
-        let data = download_progress(&network, &url, 1048576, Duration::from_secs(6), None)
+        let data = download_progress(&network, &url, 1048576, Duration::from_secs(6), None, true)
             .await
             .unwrap();
         server.await.unwrap();

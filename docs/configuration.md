@@ -4,13 +4,7 @@ English | [简体中文](configuration-zhCN.md) · [README](../README.md)
 
 [Proxy](#proxy-and-trust-settings) · [Connection issues](#diagnose-a-disconnection) · [Policy](#policy-file) · [Activity](#terminal-activity) · [Trace](#capture-a-single-run) · [Audit](#audit-logs)
 
-The Rust Agent connects directly unless `RDH_USE_ENV_PROXY=1` is set in its local
-launch environment. Pairing, native updates and WebSocket connections use the
-same proxy selection and certificate policy. TLS verification remains enabled.
-
-Proxy addresses, passwords and CA files are local operator settings. They do not
-belong in device pairing JSON, Hub requests or distributed artifacts. Changing
-the environment takes effect after restarting that Agent process.
+Pairing and Hub connections use a direct connection by default. Set `RDH_USE_ENV_PROXY=1` in the launch environment to enable the proxy for those connections. Restart the Agent after changing its launch environment. TLS verification stays enabled.
 
 ## Proxy and trust settings
 
@@ -18,6 +12,18 @@ With proxy support enabled, `HTTPS_PROXY` applies to HTTPS/WSS and `HTTP_PROXY` 
 HTTP/WS. `NO_PROXY` selects destinations that connect directly. Lowercase names
 take precedence over uppercase names; remove conflicting entries. HTTP and HTTPS
 proxy endpoints are supported. The Agent does not discover desktop proxy settings.
+
+**Native updates** use a separate policy for public release downloads.
+
+| `RDH_USE_ENV_PROXY` | Download route |
+|---|---|
+| Unset | Connect directly by default. The local update command can opt into a proxy. |
+| `0` | Connect directly. |
+| `1` | Require `HTTPS_PROXY`. Only destinations listed in `NO_PROXY` connect directly. |
+
+The launcher's explicit policy takes precedence. For one local update, `RDH_USE_ENV_PROXY=1 rdh-agent update` can pass a proxy address without credentials and its `NO_PROXY` list to the launcher in a private request. Conflicting explicit modes fail. Configure authenticated proxies and trusted CAs in the launch environment. Web updates use the launcher's settings. Earlier launchers need a restart after installation to pick up this behavior.
+
+The updater tries GitHub first, then the RDH mirror. A five-second wait for headers or the next chunk ends that download attempt. A download below 32 KiB/s over ten seconds can switch if another source is available and more than 512 KiB remain or the size is unknown. Downloads run sequentially. The selected version and any verified GitHub checksum stay fixed.
 
 For a foreground process, replace the proxy URL below with the local endpoint:
 

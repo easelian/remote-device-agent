@@ -225,7 +225,7 @@ rdh-agent update
 - Older launchers may require one stopped update. Direct Gateway connections always require a stopped update. If work is active or receipts are pending, let them finish first.
 - After 30 seconds without progress the CLI prints a notice. After 15 minutes it stops waiting. Run `rdh-agent update` again to follow a background update.
 - Compare installed and running versions with `rdh-agent doctor`. The launcher may show its previous version until restart. On Linux, `installed-local` after a disconnection confirms installation only. Check that the device comes back online.
-- Online updates use the running launcher's network settings. For a stopped update with a configured HTTPS proxy, use `RDH_USE_ENV_PROXY=1 rdh-agent update` in a POSIX shell. See [Configuration](docs/configuration.md).
+- `rdh-agent update` can use the shell's HTTPS proxy with `RDH_USE_ENV_PROXY=1` while the Agent is running. The launcher enforces its explicit proxy policy. Older launchers use their own environment until restarted with the new version. See [Configuration](docs/configuration.md#proxy-and-trust-settings).
 
 </details>
 
