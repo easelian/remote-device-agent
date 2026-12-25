@@ -720,7 +720,7 @@ impl Runtime {
             "shell_authority":"Agent OS user; file roots do not sandbox shell commands",
             "capabilities":{"handoff":1,"agent_update":if crate::online_update::supports_install(){json!({"protocol":1,"version":env!("CARGO_PKG_VERSION")})}else{Value::Null},"operation_receipts":{"version":1,"instance_id":self.receipts.instance_id,
                 "max_records":self.receipts.max_records,"ttl_seconds":self.receipts.ttl.as_secs(),"response_ack":1,"sequence":u8::from(self.receipts.sequence_path.is_some())},
-                "request_budget":1,"chunk_encoding":1,"browser":browser,"process_tree_termination":Processes::TREE_TERMINATION,
+                "request_budget":1,"device_info_match":1,"chunk_encoding":1,"browser":browser,"process_tree_termination":Processes::TREE_TERMINATION,
                 "operations":operations},
             "search_limits":{"max_concurrent":2,"max_entries":1000,"max_depth":30,"max_visited":10000,
                 "max_result_bytes":256 * 1024,"task_ttl_seconds":30},
@@ -1278,6 +1278,15 @@ impl Runtime {
         };
         let response_sender = sender.clone();
         let response_id = id.to_owned();
+        let info_tag = (operation == "device_info")
+            .then(|| {
+                message
+                    .get("if_info_sha256")?
+                    .as_str()
+                    .filter(|s| s.len() == 64)
+                    .map(str::to_owned)
+            })
+            .flatten();
         let inline_requested = crate::operations::MUTATIONS.contains(&operation)
             && message
                 .pointer("/operation_receipt/response_ack")
@@ -1368,7 +1377,16 @@ impl Runtime {
             }
             match reply {
                 Ok(Ok((Outcome::Success(value), elapsed, receipt))) => {
-                    send_success(&response_sender, &response_id, value, elapsed, receipt.as_deref(),activity).await
+                    // Policy, fencing, local audit and execution have already completed.
+                    // Only the wire encoding may refer to the current socket's hello.
+                    if let Some(tag) = info_tag.as_deref().filter(|tag| info_matches(&value, tag)) {
+                        if let Some(call) = activity {
+                            call.success(&value, elapsed);
+                        }
+                        send_success(&response_sender, &response_id, json!({"unchanged_info_sha256":tag}), elapsed, None, None).await
+                    } else {
+                        send_success(&response_sender, &response_id, value, elapsed, receipt.as_deref(), activity).await
+                    }
                 }
                 Ok(Ok((Outcome::Failure(error), elapsed, _))) => {
                     send_failure_wait(&response_sender, &response_id, &error, Some(elapsed)).await
@@ -1462,6 +1480,10 @@ async fn send_response(sender: &Sender, message: Message) {
     ) {
         sender.fail();
     }
+}
+
+fn info_matches(info: &Value, expected: &str) -> bool {
+    serde_json::to_vec(info).is_ok_and(|data| sha256_hex(&data) == expected)
 }
 
 async fn send_success(
@@ -1754,6 +1776,39 @@ mod tests {
         })
         .await
         .expect("worker did not finish");
+    }
+
+    #[tokio::test]
+    async fn live_device_info_uses_only_a_matching_validator() {
+        let fixture = Fixture::new();
+        let runtime = fixture.runtime(None);
+        let (sender, mut rx, _) = channel();
+        let ids = ids();
+        let full = runtime.info();
+        let tag = sha256_hex(&serde_json::to_vec(&full).unwrap());
+        for (id, hint) in [
+            ("legacy", None),
+            ("same", Some(tag.clone())),
+            ("changed", Some("0".repeat(64))),
+        ] {
+            let mut request = json!({"id":id,"operation":"device_info","params":{}});
+            if let Some(value) = hint {
+                request["if_info_sha256"] = json!(value);
+            }
+            runtime.receive(&request, &sender, &ids).unwrap();
+            let reply = result(&mut rx, id).await;
+            wait_finished(&runtime).await;
+            assert!(reply["execution_ms"].is_number());
+            if id == "same" {
+                assert_eq!(reply["result"], json!({"unchanged_info_sha256":tag}));
+                let wire = serde_json::to_vec(&reply).unwrap().len();
+                let raw = serde_json::to_vec(&full).unwrap().len();
+                eprintln!("device_info result bytes {raw}, match frame {wire}");
+                assert!(wire < raw);
+            } else {
+                assert_eq!(reply["result"], full);
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
