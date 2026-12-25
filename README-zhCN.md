@@ -213,7 +213,7 @@ rdh-agent update
 - 旧版启动器可能需要先停机更新一次。直连 Gateway 时需要停机更新。有任务或回执待处理时，等处理结束后再试。
 - 连续 30 秒无进展会提示等待。15 分钟后命令停止等待，后台升级可能仍在继续。再次运行 `rdh-agent update` 可跟踪进度。
 - 用 `rdh-agent doctor` 核对安装版本与运行版本。启动器版本可保留至下次重启。Linux 断连升级报告 `installed-local` 时只确认了本机安装，请检查设备是否重新上线。
-- 在线升级沿用运行中启动器的网络设置。停机更新时，已配置 HTTPS 代理的 POSIX Shell 可用 `RDH_USE_ENV_PROXY=1 rdh-agent update`。详见[配置指南](docs/configuration-zhCN.md)。
+- Agent 运行时，`rdh-agent update` 可通过 `RDH_USE_ENV_PROXY=1` 使用当前终端的 HTTPS 代理。启动器明确指定的代理策略优先。旧启动器在以新版本重启前仍只使用自己的环境。详见[配置指南](docs/configuration-zhCN.md#代理和信任设置)。
 
 </details>
 

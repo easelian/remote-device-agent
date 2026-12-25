@@ -123,6 +123,14 @@ fn clear_completed(dir: &Path, status: &Value) -> Result<()> {
 }
 
 fn slot_status(dir: &Path, id: Option<&str>) -> Result<Value> {
+    queue_status(dir, id, None)
+}
+
+fn queue_status(
+    dir: &Path,
+    id: Option<&str>,
+    route: Option<&self_update::RouteHint>,
+) -> Result<Value> {
     let root = dir.parent().unwrap();
     let failure = read(&dir.join("failed"))?;
     let status = if let Some(last) = failure {
@@ -167,16 +175,24 @@ fn slot_status(dir: &Path, id: Option<&str>) -> Result<Value> {
         clear_completed(dir, &status)?;
         let file = dir.join("request");
         binding::remove_private(&dir.join("failed"))?;
-        match storage::write_private_new(&file, &serde_json::to_vec(&json!(id))?) {
+        let request = match route {
+            None => json!(id),
+            Some(route) => json!({"id":id, "route":route}),
+        };
+        match storage::write_private_new(&file, &serde_json::to_vec(&request)?) {
             Ok(()) => {}
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
         let pending = read(&file)?.unwrap_or(json!(id));
-        if !pending.is_string() {
+        if pending.get("outage").is_some() {
             return Err(Error::message("A local offline update is queued"));
         }
-        return Ok(json!({"state":"queued","id":pending}));
+        let pending_id = pending
+            .as_str()
+            .or_else(|| pending["id"].as_str())
+            .ok_or_else(|| Error::message("Invalid queued update"))?;
+        return Ok(json!({"state":"queued","id":pending_id}));
     }
     Ok(status)
 }
@@ -298,6 +314,14 @@ pub(crate) async fn request_local(config: &Path, outage: Option<&str>) -> Result
         ));
     }
     let id = crate::random::hex_token::<16>()?;
+    // Web requests contain an ID only. Local route hints go into the private
+    // one-shot request, never the public task, recent results or worker env.
+    let route = if parent["update_route_protocol"] == 1 {
+        self_update::RouteHint::local()?
+    } else {
+        eprintln!("This launcher uses its own update network settings.");
+        None
+    };
     let initial = if let Some(token) = outage {
         if parent["offline_protocol"] != 1 {
             return Err(Error::message(
@@ -325,12 +349,12 @@ pub(crate) async fn request_local(config: &Path, outage: Option<&str>) -> Result
         } else {
             storage::write_private_new(
                 &file,
-                &serde_json::to_vec(&json!({"id":id,"outage":token}))?,
+                &serde_json::to_vec(&json!({"id":id,"outage":token,"route":route}))?,
             )?;
             json!({"state":"queued","id":id})
         }
     } else {
-        slot_status(&dir, Some(&id))?
+        queue_status(&dir, Some(&id), route.as_ref())?
     };
     let identity =
         json!({"pid":parent["pid"],"birth":parent["birth"],"launcher":parent["launcher"]});
@@ -357,7 +381,7 @@ impl Worker {
         directory(&dir)?;
         put(
             &dir.join("parent"),
-            &json!({"pid":std::process::id(),"birth":crate::process_identity::current()?,"trial":trial,"launcher":launcher_executable()?,"launcher_version":env!("CARGO_PKG_VERSION"),"install_protocol":1,"offline_protocol":u8::from(cfg!(target_os="linux")),"offline_id":offline_id}),
+            &json!({"pid":std::process::id(),"birth":crate::process_identity::current()?,"trial":trial,"launcher":launcher_executable()?,"launcher_version":env!("CARGO_PKG_VERSION"),"install_protocol":1,"update_route_protocol":1,"offline_protocol":u8::from(cfg!(target_os="linux")),"offline_id":offline_id}),
         )?;
         if local {
             return Ok(Self {
@@ -392,7 +416,11 @@ impl Worker {
     }
     async fn state(&mut self, expected: &str, limit: Duration) -> Result<()> {
         let until = Instant::now() + limit;
+        // Arm before reading so a transition just after the read also wakes
+        // us. Keep the original bounded rescan if notifications are lost.
+        let mut changes = Changes::new(&self.dir, TICK);
         loop {
+            changes.changed().await;
             if self.owner.finished()? {
                 return Err(Error::message("Update worker exited"));
             }
@@ -408,7 +436,6 @@ impl Worker {
                     "Timed out waiting for worker to become {expected}"
                 )));
             }
-            sleep(TICK).await;
         }
     }
     async fn stop(&mut self) -> Result<()> {
@@ -545,7 +572,9 @@ async fn worker(
             "prepared"
         };
         put(&dir.join("state"), &json!(prepared))?;
+        let mut transition = Changes::new(dir, TICK);
         loop {
+            transition.changed().await;
             match command()?.as_str() {
                 "start" => break,
                 "stop" => return Ok(()),
@@ -554,7 +583,6 @@ async fn worker(
             if *shutdown.borrow() {
                 return Ok(());
             }
-            sleep(TICK).await;
         }
     }
     loop {
@@ -609,7 +637,9 @@ async fn worker(
             Err(_) => return Ok(()),
         };
         put(&dir.join("state"), &json!("paused"))?;
+        let mut transition = Changes::new(dir, TICK);
         loop {
+            transition.changed().await;
             match command()?.as_str() {
                 "resume" => {
                     expected = Some(fingerprint);
@@ -622,7 +652,6 @@ async fn worker(
             if *shutdown.borrow() {
                 return Ok(());
             }
-            sleep(TICK).await;
         }
     }
 }
@@ -665,7 +694,12 @@ pub(crate) async fn await_publication(
     let image = std::env::current_exe()?;
     put(&dir.join("state"), &json!("awaiting-commit"))?;
     let mut check_at = Instant::now() + Duration::from_secs(2);
+    let mut changes = Changes::new(&dir, TICK);
     loop {
+        tokio::select! {
+            _ = shutdown.changed() => return Err(Error::message("Update interrupted")),
+            _ = changes.changed() => {}
+        }
         if *shutdown.borrow() {
             return Err(Error::message("Update interrupted"));
         }
@@ -681,10 +715,6 @@ pub(crate) async fn await_publication(
                 break;
             }
             check_at = Instant::now() + Duration::from_secs(2);
-        }
-        tokio::select! {
-            _ = shutdown.changed() => return Err(Error::message("Update interrupted")),
-            _ = sleep(TICK) => {}
         }
     }
     PENDING_COMMIT.store(false, Ordering::Release);
@@ -1115,11 +1145,7 @@ pub async fn launch_with_trace(
             }
         };
         let outage = wanted["outage"].as_str();
-        let request_id = if outage.is_some() {
-            wanted["id"].as_str()
-        } else {
-            wanted.as_str()
-        };
+        let request_id = wanted.as_str().or_else(|| wanted["id"].as_str());
         let Some(id) = request_id.filter(|s| crate::cluster::identifier(s)) else {
             let _ = binding::remove_private(&request);
             continue;
@@ -1132,6 +1158,7 @@ pub async fn launch_with_trace(
             offline: outage.is_some(),
             owner: &identity,
             summary: Default::default(),
+            switches: Default::default(),
         };
         let consumed = {
             let Ok(_guard) = tracking::lock(&root, tracking::deadline()) else {
@@ -1160,6 +1187,7 @@ pub async fn launch_with_trace(
         };
         let operation = async {
             consumed?;
+            let hint = serde_json::from_value(wanted["route"].clone())?;
             let fingerprint = self_update::digest(&config)?;
             if let Some(token) = outage {
                 offline::verify_outage(&config, &active, token)?;
@@ -1169,7 +1197,7 @@ pub async fn launch_with_trace(
                 biased;
                 _ = cancel.changed() => return Err(Error::message("Agent is stopping")),
                 _ = async {while !active.owner.finished().unwrap_or(true) { sleep(TICK).await; }} => return Err(Error::message("Agent exited during download")),
-                result = self_update::prepare(&config, &base, &installed_digest, &installed,Some(&progress)) => result?,
+                result = self_update::prepare(&config, &base, &installed_digest, &installed,Some(&progress),hint) => result?,
             };
             let Some(update) = ready else {
                 if version != installed {
@@ -1263,9 +1291,7 @@ pub async fn launch_with_trace(
         changes = Changes::new(&active.dir, Duration::from_secs(5));
         let mut status =
             json!({"id":id,"version":version,"owner":identity,"offline":outage.is_some()});
-        if let Some(line) = progress.summary.get() {
-            status["download_summary"] = json!(line);
-        }
+        progress.annotate(&mut status);
         match outcome {
             Ok(state) => {
                 status["state"] = json!(state);
@@ -1334,6 +1360,33 @@ mod tests {
         clear_completed(&dir, &old).unwrap();
         assert_eq!(read(&file).unwrap(), Some(json!("next")));
         drop(_guard);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn local_update_route_stays_private_when_a_web_update_joins() {
+        let root = std::env::temp_dir().join(crate::random::hex_token::<16>().unwrap());
+        let dir = root.join("c".repeat(32));
+        directory(&root).unwrap();
+        directory(&dir).unwrap();
+        let guard = tracking::lock(&root, tracking::deadline()).unwrap();
+        put(&dir.join("parent"), &tracking::owner().unwrap()).unwrap();
+        put(&dir.join("state"), &json!("active")).unwrap();
+        let route =
+            json!({"mode":true,"proxy":"http://proxy.invalid:3128","no_proxy":"private.invalid"});
+        let hint = serde_json::from_value(route.clone()).unwrap();
+        let queued = queue_status(&dir, Some("local"), Some(&hint)).unwrap();
+        assert_eq!(queued, json!({"state":"queued","id":"local"}));
+        let web = slot_status(&dir, Some("web")).unwrap();
+        assert_eq!(web, queued);
+        let file = dir.join("request");
+        assert_eq!(
+            read(&file).unwrap(),
+            Some(json!({"id":"local","route":route}))
+        );
+        clear_completed(&dir, &json!({"id":"local","state":"updated"})).unwrap();
+        assert!(!file.exists());
+        drop(guard);
         fs::remove_dir_all(root).unwrap();
     }
 
