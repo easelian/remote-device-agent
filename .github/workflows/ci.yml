@@ -303,7 +303,7 @@ jobs:
           name: native-development-${{ matrix.target }}
           path: ${{ runner.temp }}/rdh-native-artifacts/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   semantic-browser:
     name: Native semantic browser (Linux x86_64)
@@ -341,7 +341,7 @@ jobs:
             ${{ runner.temp }}/rdh-semantic/evidence/*.jsonl
             ${{ runner.temp }}/rdh-semantic/*.log
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 2
 
   assemble-candidate:
     if: needs.plan.outputs.full == 'true'
@@ -363,10 +363,11 @@ jobs:
           node packaging/prepare-release.cjs "$RUNNER_TEMP/native-inputs" "$RUNNER_TEMP/rdh-assembled" "$version" "$GITHUB_SHA" "$GITHUB_REPOSITORY"
           node packaging/npm/smoke-install.cjs "$RUNNER_TEMP/rdh-assembled" "$version"
       - name: Retain checked release candidates
+        if: inputs.release_candidate
         uses: actions/upload-artifact@v7
         with:
           name: release-candidate-${{ github.sha }}
           path: ${{ runner.temp }}/rdh-assembled/
           overwrite: true
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
