@@ -265,32 +265,64 @@ struct Timing<'a> {
     rtt_ms: u32,
 }
 
+enum CatalogPage {
+    Changed,
+    Data(serde_json::Value),
+}
+
 impl Network {
+    async fn pairing_page(&self, url: &Url, cursor: &str, cold: bool) -> Option<CatalogPage> {
+        let fetch = || async {
+            let response = self
+                .client
+                .get(url.clone())
+                .header("x-rdh-pair-page", cursor)
+                .send()
+                .await
+                .ok()?;
+            if response.status().as_u16() == 409 {
+                return Some(CatalogPage::Changed);
+            }
+            Self::response_json(response.error_for_status().ok()?)
+                .await
+                .ok()
+                .map(CatalogPage::Data)
+        };
+        if !cold {
+            return fetch().await;
+        }
+        // A stalled first GET may have received headers but no body. Keep the
+        // original alive and race one extra read within the same catalog deadline.
+        let original = fetch();
+        tokio::pin!(original);
+        if let Ok(answer) = timeout(Duration::from_secs(2), &mut original).await {
+            return answer;
+        }
+        let extra = fetch();
+        tokio::pin!(extra);
+        tokio::select! {
+            result=&mut original => if result.is_some() {result} else {extra.await},
+            result=&mut extra => if result.is_some() {result} else {original.await},
+        }
+    }
     async fn pairing_regions(&self, origin: &str) -> Option<Vec<Region>> {
         let url = Url::parse(origin).ok()?.join("/api/pair/regions").ok()?;
         // The first request on a new installation includes DNS and a cold TLS
         // handshake. Keep its deadline separate from the parallel WSS probes.
         timeout(Duration::from_secs(6), async {
             use sha2::{Digest, Sha256};
-            for _ in 0..2 {
+            for attempt in 0..2 {
                 let mut regions = Vec::new();
                 let mut tag = String::new();
                 let mut version = None;
                 let mut seen = std::collections::HashSet::new();
                 loop {
-                    let res = self
-                        .client
-                        .get(url.clone())
-                        .header("x-rdh-pair-page", format!("{}:{}", regions.len(), tag))
-                        .send()
-                        .await
-                        .ok()?;
-                    if res.status().as_u16() == 409 {
+                    let cursor = format!("{}:{}", regions.len(), tag);
+                    let cold = attempt == 0 && regions.is_empty();
+                    let CatalogPage::Data(reply) = self.pairing_page(&url, &cursor, cold).await?
+                    else {
                         break;
-                    }
-                    let reply = Self::response_json(res.error_for_status().ok()?)
-                        .await
-                        .ok()?;
+                    };
                     let page: Vec<Region> =
                         serde_json::from_value(reply["candidates"].clone()).ok()?;
                     if page.iter().any(|r| {
@@ -425,6 +457,45 @@ mod tests {
     use super::*;
     use axum::{Json, Router, http::StatusCode, routing::post};
     use serde_json::{Value, json};
+
+    #[tokio::test]
+    async fn pairing_retries_only_a_stalled_first_catalog_read() {
+        use axum::{body::Body, routing::get};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let requests = calls.clone();
+        let server = Router::new().route(
+            "/api/pair/regions",
+            get(move |headers: axum::http::HeaderMap| {
+                let n = requests.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_eq!(headers["x-rdh-pair-page"], "0:");
+                    assert!(!headers.contains_key("authorization"));
+                    if n == 0 {
+                        return Body::from_stream(futures_util::stream::pending::<
+                            std::io::Result<String>,
+                        >());
+                    }
+                    Body::from(r#"{"version":1,"candidates":[]}"#)
+                }
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let network = Network::new(None, None, "", None).unwrap();
+        assert!(
+            timeout(Duration::from_secs(5), network.pairing_regions(&origin))
+                .await
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(network.pairing_regions(&origin).await.unwrap().is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        task.abort();
+    }
 
     #[tokio::test]
     async fn pairing_catalog_pages_are_atomic() {
