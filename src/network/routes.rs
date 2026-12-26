@@ -246,13 +246,14 @@ impl Network {
 
 // Pair before a binding exists. Only send latency samples to the Hub that
 // issued the catalog. The probe never receives a token or device description.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Region {
     cell_id: String,
     node_id: String,
     boot_id: String,
     agent_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     connect_ip: Option<std::net::IpAddr>,
 }
 
@@ -269,43 +270,100 @@ impl Network {
         let url = Url::parse(origin).ok()?.join("/api/pair/regions").ok()?;
         // The first request on a new installation includes DNS and a cold TLS
         // handshake. Keep its deadline separate from the parallel WSS probes.
-        let reply = timeout(Duration::from_secs(6), async {
-            let res = self
-                .client
-                .get(url)
-                .send()
-                .await
-                .ok()?
-                .error_for_status()
-                .ok()?;
-            Self::response_json(res).await.ok()
+        timeout(Duration::from_secs(6), async {
+            use sha2::{Digest, Sha256};
+            for _ in 0..2 {
+                let mut regions = Vec::new();
+                let mut tag = String::new();
+                let mut version = None;
+                let mut seen = std::collections::HashSet::new();
+                loop {
+                    let res = self
+                        .client
+                        .get(url.clone())
+                        .header("x-rdh-pair-page", format!("{}:{}", regions.len(), tag))
+                        .send()
+                        .await
+                        .ok()?;
+                    if res.status().as_u16() == 409 {
+                        break;
+                    }
+                    let reply = Self::response_json(res.error_for_status().ok()?)
+                        .await
+                        .ok()?;
+                    let page: Vec<Region> =
+                        serde_json::from_value(reply["candidates"].clone()).ok()?;
+                    if page.iter().any(|r| {
+                        !identifier(&r.cell_id)
+                            || !identifier(&r.node_id)
+                            || !identifier(&r.boot_id)
+                            || !seen.insert((
+                                r.cell_id.clone(),
+                                r.node_id.clone(),
+                                r.boot_id.clone(),
+                            ))
+                    }) {
+                        return None;
+                    }
+                    if reply["version"] == 1 && regions.is_empty() && page.len() <= 8 {
+                        return Some(page);
+                    }
+                    let total = usize::try_from(reply["total"].as_u64()?).ok()?;
+                    let digest = reply["digest"].as_str()?;
+                    let revision = reply["revision"].as_u64()?;
+                    if reply["version"] != 2
+                        || reply["offset"] != regions.len()
+                        || page.len() > 32
+                        || (page.is_empty() && total != 0)
+                        || digest.len() != 64
+                        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+                        || regions.len() + page.len() > total
+                    {
+                        return None;
+                    }
+                    if let Some(meta) = version {
+                        if meta != (revision, total) || tag != digest {
+                            break;
+                        }
+                    } else {
+                        version = Some((revision, total));
+                        tag = digest.to_owned()
+                    }
+                    regions.extend(page);
+                    if regions.len() == total {
+                        let hash = Sha256::digest(serde_json::to_vec(&regions).ok()?);
+                        if format!("{hash:x}") != tag {
+                            return None;
+                        }
+                        return Some(regions);
+                    }
+                }
+            }
+            None
         })
         .await
-        .ok()??;
-        if reply["version"] != 1 {
-            return None;
-        }
-        let regions: Vec<Region> = serde_json::from_value(reply["candidates"].clone()).ok()?;
-        if regions.len() > 8
-            || regions.iter().any(|r| {
-                !identifier(&r.cell_id) || !identifier(&r.boot_id) || !identifier(&r.node_id)
-            })
-        {
-            return None;
-        }
-        Some(regions)
+        .ok()?
     }
 
     pub(crate) async fn pairing_timings(&self, origin: &str) -> Option<String> {
-        let regions = self.pairing_regions(origin).await?;
+        let mut regions = self.pairing_regions(origin).await?;
         if regions.is_empty() {
             return None;
         }
+        // Do not systematically starve the last region on slow connections.
+        if regions.len() > 16 {
+            let n = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .subsec_nanos() as usize
+                % regions.len();
+            regions.rotate_left(n);
+        }
         let mut times = vec![Vec::new(); regions.len()];
         let _ = timeout(Duration::from_millis(2100), async {
-            let mut probes = stream::FuturesUnordered::new();
+            let mut jobs = Vec::new();
             for (r, samples) in regions.iter().zip(times.iter_mut()) {
-                probes.push(async move {
+                jobs.push(async move {
                     for _ in 0..3 {
                         let target = Candidate {
                             node_id: r.node_id.clone(),
@@ -324,10 +382,11 @@ impl Network {
                     }
                 });
             }
+            let mut probes = stream::iter(jobs).buffer_unordered(16);
             while probes.next().await.is_some() {}
         })
         .await;
-        let measured: Vec<_> = regions
+        let mut measured: Vec<_> = regions
             .iter()
             .zip(times)
             .filter_map(|(r, mut v)| {
@@ -346,8 +405,18 @@ impl Network {
         if measured.is_empty() {
             return None;
         }
-        let header = serde_json::to_string(&measured).ok()?;
-        (header.len() <= 4096).then_some(header)
+        measured.sort_by_key(|s| s.rtt_ms);
+        // An older Router accepts at most eight RTT samples. Only the fastest
+        // valid sample is used, the rest are fallbacks for a concurrent drain.
+        measured.truncate(8);
+        while !measured.is_empty() {
+            let header = serde_json::to_string(&measured).ok()?;
+            if header.len() <= 4096 {
+                return Some(header);
+            }
+            measured.pop();
+        }
+        None
     }
 }
 
@@ -356,6 +425,32 @@ mod tests {
     use super::*;
     use axum::{Json, Router, http::StatusCode, routing::post};
     use serde_json::{Value, json};
+
+    #[tokio::test]
+    async fn pairing_catalog_pages_are_atomic() {
+        use axum::routing::get;
+        use sha2::{Digest, Sha256};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server=Router::new().route("/api/pair/regions",get(move |headers:axum::http::HeaderMap|async move{
+            assert!(!headers.contains_key("authorization"));
+            let (index,previous)=headers["x-rdh-pair-page"].to_str().unwrap().split_once(':').unwrap();
+            let offset:usize=index.parse().unwrap();
+            let entries:Vec<_>=(0..77).map(|i|Region{cell_id:format!("region-{i}"),node_id:"one".into(),boot_id:"boot".into(),agent_url:format!("ws://127.0.0.1:{}/",2000+i),connect_ip:None}).collect();
+            let digest=format!("{:x}",Sha256::digest(serde_json::to_vec(&entries).unwrap()));
+            assert!(offset==0 && previous.is_empty() || previous==digest);
+            Json(json!({"version":2,"offset":offset,"revision":10,"digest":digest,"total":entries.len(),"candidates":&entries[offset..entries.len().min(offset+32)]}))
+        }));
+        let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let network = Network::new(None, None, "", None).unwrap();
+        let entries = network
+            .pairing_regions(&format!("http://{addr}"))
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 77);
+        assert_eq!(entries[76].cell_id, "region-76");
+        task.abort();
+    }
 
     #[tokio::test]
     async fn warm_probe_binds_identity_and_excludes_slow_upgrade() {
