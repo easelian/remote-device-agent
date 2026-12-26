@@ -253,6 +253,14 @@ pub fn result_summary(value: &Value) -> Value {
             out.insert(key.into(), json!(value));
         }
     }
+    // Preserve only an explicit MCP error bit. Missing is not a successful result.
+    let tool_error = match value.get("result") {
+        Some(upstream) => upstream.get("isError"),
+        None => value.get("tool_is_error"),
+    };
+    if let Some(flag) = tool_error.and_then(Value::as_bool) {
+        out.insert("tool_is_error".into(), Value::Bool(flag));
+    }
     // Browser input can be acknowledged even if the site processes several requests.
     if source.get("input_acknowledged").and_then(Value::as_bool) == Some(true)
         && source
@@ -490,6 +498,24 @@ impl Receipts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_receipt_has_only_the_explicit_error_bit() {
+        for error in [true, false] {
+            let result = json!({"result":{"isError":error,"content":["private"],
+                "structuredContent":{"job_id":"untrusted","tool_is_error":!error}}});
+            let summary = result_summary(&result);
+            assert_eq!(summary, json!({"tool_is_error":error}));
+            assert_eq!(result_summary(&summary), summary);
+        }
+        for value in [json!(null), json!("false"), json!(0)] {
+            assert_eq!(
+                result_summary(&json!({"result":{"isError":value}})),
+                json!({})
+            );
+        }
+        assert_eq!(result_summary(&json!({"result":{"content":[]}})), json!({}));
+    }
 
     #[test]
     fn browser_input_receipt_preserves_only_observed_acknowledgment() {
