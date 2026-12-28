@@ -37,7 +37,15 @@ pub(crate) fn sidecar(config: &Path, suffix: &str) -> PathBuf {
 }
 
 pub(crate) fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
-    match storage::read_private(path) {
+    optional(storage::read_private(path))
+}
+
+pub(crate) fn read_instance(config: &Path) -> Result<Option<Vec<u8>>> {
+    optional(storage::read_instance(&sidecar(config, ".instance.json")))
+}
+
+fn optional(result: Result<Vec<u8>>) -> Result<Option<Vec<u8>>> {
+    match result {
         Ok(value) => Ok(Some(value)),
         Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),

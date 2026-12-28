@@ -797,7 +797,9 @@ fn prune_images(root: &Path, current: &Path, previous: &Path) -> Result<()> {
 }
 
 fn confirm_active(config: &Path, worker: &Worker, version: &str) -> Result<()> {
-    let instance = read(&binding::sidecar(config, ".instance.json"))?
+    let instance = binding::read_instance(config)?
+        .map(|raw| serde_json::from_slice::<Value>(&raw))
+        .transpose()?
         .ok_or_else(|| Error::message("Missing active worker"))?;
     let status = &instance["status"];
     let pid = worker

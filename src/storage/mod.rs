@@ -47,6 +47,11 @@ pub use windows::{
 #[path = "posix/mod.rs"]
 mod platform;
 
+#[cfg(not(unix))]
+pub(crate) use self::read_private as read_instance;
+#[cfg(unix)]
+pub(crate) use platform::read_instance;
+
 #[cfg(unix)]
 pub use platform::{
     create_private_dir, create_private_file, ensure_parent, open_private_file, private_metadata,

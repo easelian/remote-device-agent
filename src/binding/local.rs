@@ -13,7 +13,7 @@ struct Instance {
 }
 
 pub(super) fn instance_process(config: &Path) -> Result<Option<(u32, String)>> {
-    read_optional(&sidecar(config, ".instance.json"))?
+    read_instance(config)?
         .map(|raw| {
             let value: Instance = serde_json::from_slice(&raw)?;
             if value.nonce.len() != 32 {
@@ -25,7 +25,7 @@ pub(super) fn instance_process(config: &Path) -> Result<Option<(u32, String)>> {
 }
 
 pub(crate) fn active_nonce(config: &Path) -> Result<Option<String>> {
-    let Some(raw) = read_optional(&sidecar(config, ".instance.json"))? else {
+    let Some(raw) = read_instance(config)? else {
         return Ok(None);
     };
     let instance: Instance = serde_json::from_slice(&raw)?;
@@ -36,7 +36,7 @@ pub(crate) fn active_nonce(config: &Path) -> Result<Option<String>> {
 }
 
 pub(crate) fn active(config: &Path) -> Result<Option<(u32, Value)>> {
-    let Some(raw) = read_optional(&sidecar(config, ".instance.json"))? else {
+    let Some(raw) = read_instance(config)? else {
         return Ok(None);
     };
     let value: Instance = serde_json::from_slice(&raw)?;
