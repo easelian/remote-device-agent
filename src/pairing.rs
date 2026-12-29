@@ -312,6 +312,9 @@ pub(crate) async fn pair(
         // header and returns 202, preserving its ordinary polling interval.
         let mut next_poll = Instant::now();
         let mut wait_for_decision = true;
+        let warmup = network.warm_pairing_routes(server);
+        tokio::pin!(warmup);
+        let mut warming = true;
         while Instant::now() < deadline {
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => break,
@@ -328,9 +331,21 @@ pub(crate) async fn pair(
                 // A stalled ordinary poll must not consume the general 20s HTTP timeout.
                 poll = poll.timeout(Duration::from_secs(4));
             }
+            let send = async {
+                let sending = poll.send();
+                tokio::pin!(sending);
+                tokio::select! {
+                    biased;
+                    reply = &mut sending => reply,
+                    () = &mut warmup, if warming => {
+                        warming = false;
+                        sending.await
+                    }
+                }
+            };
             let response = tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => break,
-                result = poll.send() => match result {
+                result = send => match result {
                     Ok(value) => value,
                     Err(error) => {
                         warnings.failed(error.without_url());

@@ -388,6 +388,23 @@ impl Network {
             .then_some(cached.samples)
     }
 
+    pub(crate) async fn warm_pairing_routes(&self, origin: &str) {
+        // A cold catalog can time out before the code is shown. Retry once
+        // alongside the approval wait, never ahead of it or after it ends.
+        if self
+            .pairing_routes
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|cached| {
+                cached.origin == origin && cached.measured.elapsed() < Duration::from_secs(120)
+            })
+        {
+            return;
+        }
+        let _ = self.pairing_timings(origin).await;
+    }
+
     pub(crate) async fn pairing_timings(&self, origin: &str) -> Option<String> {
         *self.pairing_routes.lock().unwrap() = None;
         let mut regions = self.pairing_regions(origin).await?;
@@ -615,6 +632,7 @@ mod tests {
         assert!(samples[0].get("agent_url").is_none());
         assert!(samples[0]["rtt_ms"].as_u64().unwrap() < 100);
         let origin = format!("http://{addr}");
+        net.warm_pairing_routes(&origin).await;
         let reused = net.take_pairing_routes(&origin).unwrap();
         assert_eq!(reused.len(), 1);
         assert_eq!(reused[0].boot_id, "boot");
