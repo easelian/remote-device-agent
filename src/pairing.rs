@@ -308,7 +308,10 @@ pub(crate) async fn pair(
         let deadline = Instant::now() + request.expires;
         let mut warnings = PollWarnings::default();
         let poll_body = json!({"device_code":request.device_code});
-        let mut next_poll = Instant::now() + request.interval;
+        // Register as soon as the code is shown. An older Hub ignores the
+        // header and returns 202, preserving its ordinary polling interval.
+        let mut next_poll = Instant::now();
+        let mut wait_for_decision = true;
         while Instant::now() < deadline {
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => break,
@@ -316,13 +319,26 @@ pub(crate) async fn pair(
                 _ = interrupted(&mut shutdown) => return Err(Error::message("Operation canceled")),
             }
             let sent_at = Instant::now();
+            let mut poll = network.json_post(server, "/api/pair/poll", &poll_body)?;
+            if wait_for_decision {
+                poll = poll
+                    .header("x-rdh-pair-wait", "1")
+                    .timeout(Duration::from_secs(7));
+            }
             let response = tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => break,
-                result = network.post_json(server, "/api/pair/poll", &poll_body) => match result {
+                result = poll.send() => match result {
                     Ok(value) => value,
                     Err(error) => {
-                        warnings.failed(error);
-                        next_poll = Instant::now() + request.interval;
+                        warnings.failed(error.without_url());
+                        next_poll = if wait_for_decision {
+                            // The Router may have restarted while the decision
+                            // was pending. Use ordinary polls for this code.
+                            wait_for_decision = false;
+                            next_pending_poll(sent_at, Instant::now(), request.interval)
+                        } else {
+                            Instant::now() + request.interval
+                        };
                         continue;
                     }
                 },
@@ -381,15 +397,26 @@ pub(crate) async fn pair(
                 }
                 202 => {
                     warnings.recovered();
-                    // Keep the interval between starts, without adding every RTT.
-                    // Drain the bounded pending body during the wait for connection reuse.
-                    next_poll = next_pending_poll(sent_at, Instant::now(), request.interval);
+                    let waited = wait_for_decision
+                        && response
+                            .headers()
+                            .get("x-rdh-pair-wait")
+                            .is_some_and(|v| v == "1");
+                    if waited {
+                        // The wait already counts towards the polling interval.
+                        next_poll = sent_at + request.interval;
+                    } else {
+                        wait_for_decision = false;
+                        next_poll = next_pending_poll(sent_at, Instant::now(), request.interval);
+                    }
+                    let drain_until = next_poll.max(Instant::now() + Duration::from_millis(250));
                     tokio::select! {
-                        _ = tokio::time::timeout_at(next_poll.min(deadline),Network::response_json(response)) => {},
+                        _ = tokio::time::timeout_at(drain_until.min(deadline),Network::response_json(response)) => {},
                         _ = interrupted(&mut shutdown) => return Err(Error::message("Operation canceled")),
                     }
                 }
                 status @ (408 | 429 | 500 | 502..=504) => {
+                    wait_for_decision = false;
                     warnings.failed(format_args!("HTTP {status}"));
                 }
                 403 | 410 => break,

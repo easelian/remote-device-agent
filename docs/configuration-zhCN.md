@@ -6,6 +6,8 @@
 
 配对和 Hub 连接默认直连。在启动环境中设置 `RDH_USE_ENV_PROXY=1` 可为这些连接启用代理。更改启动环境后需重启 Agent。始终验证 TLS。
 
+配对时，Agent 会等待 Hub 通知批准结果。等待中断或服务仅支持轮询时，Agent 会定期查询同一份申请，直到取得结果或申请过期。无需重复批准。
+
 ## 代理和信任设置
 
 启用代理后，HTTPS/WSS 使用 `HTTPS_PROXY`，HTTP/WS 使用 `HTTP_PROXY`，`NO_PROXY` 指定直连目标。小写变量优先，请清除冲突项。支持 HTTP 和 HTTPS 代理端点，不自动读取桌面代理配置。
