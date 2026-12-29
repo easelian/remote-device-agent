@@ -65,11 +65,22 @@ async fn poll(
     if value["device_code"] != "fixture-code" {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    if state.polls.fetch_add(1, Ordering::SeqCst) == 0 {
-        assert_eq!(headers["x-rdh-pair-wait"], "1");
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    match state.polls.fetch_add(1, Ordering::SeqCst) {
+        0 => {
+            assert_eq!(headers["x-rdh-pair-wait"], "1");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        1 => {
+            assert!(!headers.contains_key("x-rdh-pair-wait"));
+            return (
+                StatusCode::ACCEPTED,
+                [("x-rdh-pair-wait", "supported")],
+                Json(json!({"error":"authorization_pending"})),
+            )
+                .into_response();
+        }
+        _ => assert_eq!(headers["x-rdh-pair-wait"], "1"),
     }
-    assert!(!headers.contains_key("x-rdh-pair-wait"));
     Json(json!({"status":"approved", "config":{
         "gateway_url":state.origin, "device_id":"fixture-device", "roots":{"work":state.root},
         "allow_shell":true, "allow_write":true, "shell":"/bin/sh", "max_processes":4,

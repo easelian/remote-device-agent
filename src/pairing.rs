@@ -324,6 +324,9 @@ pub(crate) async fn pair(
                 poll = poll
                     .header("x-rdh-pair-wait", "1")
                     .timeout(Duration::from_secs(7));
+            } else {
+                // A stalled ordinary poll must not consume the general 20s HTTP timeout.
+                poll = poll.timeout(Duration::from_secs(4));
             }
             let response = tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => break,
@@ -335,9 +338,9 @@ pub(crate) async fn pair(
                             // The Router may have restarted while the decision
                             // was pending. Use ordinary polls for this code.
                             wait_for_decision = false;
-                            next_pending_poll(sent_at, Instant::now(), request.interval)
+                            (sent_at + request.interval).max(Instant::now()+Duration::from_millis(250))
                         } else {
-                            Instant::now() + request.interval
+                            (sent_at + request.interval).max(Instant::now()+Duration::from_millis(500))
                         };
                         continue;
                     }
@@ -406,7 +409,12 @@ pub(crate) async fn pair(
                         // The wait already counts towards the polling interval.
                         next_poll = sent_at + request.interval;
                     } else {
-                        wait_for_decision = false;
+                        // Re-arm the wait after a successful fallback poll.
+                        // Legacy servers never advertise this capability.
+                        wait_for_decision = response
+                            .headers()
+                            .get("x-rdh-pair-wait")
+                            .is_some_and(|v| v == "supported");
                         next_poll = next_pending_poll(sent_at, Instant::now(), request.interval);
                     }
                     let drain_until = next_poll.max(Instant::now() + Duration::from_millis(250));

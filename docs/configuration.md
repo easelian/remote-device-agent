@@ -6,7 +6,7 @@ English | [简体中文](configuration-zhCN.md) · [README](../README.md)
 
 Pairing and Hub connections use a direct connection by default. Set `RDH_USE_ENV_PROXY=1` in the launch environment to enable the proxy for those connections. Restart the Agent after changing its launch environment. TLS verification stays enabled.
 
-During pairing, the Agent waits for the Hub to report approval. If the wait is interrupted or the Hub only supports polling, the Agent checks the same request periodically until it expires. You do not need to approve it again.
+During pairing, the Agent waits for the Hub to report approval. If the wait is interrupted or the Hub only supports polling, the Agent checks the same request periodically until it expires. When polling confirms the Hub supports notifications, the Agent resumes waiting. You do not need to approve it again.
 
 ## Proxy and trust settings
 
