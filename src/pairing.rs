@@ -197,6 +197,11 @@ pub(crate) async fn cancel_saved(network: &Network, path: &Path) -> Result<()> {
             "The Hub did not confirm pairing cancellation",
         ));
     }
+    // Before approval there is no device route. Only a Hub that verified
+    // the cancellation and closed this exact reservation can confirm that.
+    if cancelled.get("unbound_device_id").and_then(Value::as_str) == Some(device_id) {
+        return Ok(());
+    }
     // An approved pairing can outlive its short-lived polling record. Its
     // reserved identity is persisted before the browser is opened.
     let result = pairing_step(
