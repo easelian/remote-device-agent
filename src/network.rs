@@ -104,6 +104,7 @@ impl ProxyPolicy {
 
 pub struct Network {
     client: reqwest::Client,
+    pairing_routes: std::sync::Mutex<Option<routes::PairingRoutes>>,
     policy: Arc<ProxyPolicy>,
     tls: Arc<rustls::ClientConfig>,
 }
@@ -238,8 +239,22 @@ impl Network {
     ) -> Result<Self> {
         let policy = Arc::new(ProxyPolicy::new(http, https, no)?);
         let tls = tls_config(ca_file)?;
-        let proxy_policy = Arc::clone(&policy);
-        let client = reqwest::Client::builder()
+        let client = Self::http_client(&policy, &tls, connect_timeout)?;
+        Ok(Self {
+            client,
+            policy,
+            tls: Arc::new(tls),
+            pairing_routes: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn http_client(
+        policy: &Arc<ProxyPolicy>,
+        tls: &rustls::ClientConfig,
+        connect_timeout: Duration,
+    ) -> Result<reqwest::Client> {
+        let proxy_policy = Arc::clone(policy);
+        reqwest::Client::builder()
             .no_proxy()
             .proxy(reqwest::Proxy::custom(move |target| {
                 proxy_policy.proxy_for_http(target)
@@ -254,12 +269,7 @@ impl Network {
                     "Unable to initialize network client: {}",
                     error.without_url()
                 ))
-            })?;
-        Ok(Self {
-            client,
-            policy,
-            tls: Arc::new(tls),
-        })
+            })
     }
 
     pub(crate) fn json_post(
@@ -302,13 +312,22 @@ impl Network {
         request: &crate::cluster::AssignmentRequest<'_>,
         probe: bool,
     ) -> std::result::Result<crate::cluster::Assignment, AssignmentError> {
+        let started = tokio::time::Instant::now();
         let mut body = serde_json::to_value(request)
             .map_err(|_| AssignmentError::Unavailable("Invalid assignment request"))?;
+        let mut candidates_timed_out = false;
         if probe {
-            let routes = self
-                .routes(origin, token, request)
-                .await
-                .unwrap_or_default();
+            let routes = if let Some(samples) = self.take_pairing_routes(origin) {
+                samples
+            } else {
+                match self.routes(origin, token, request).await {
+                    Ok(samples) => samples,
+                    Err(error) => {
+                        candidates_timed_out = matches!(error, Error::Io(source) if source.kind() == std::io::ErrorKind::TimedOut);
+                        Vec::new()
+                    }
+                }
+            };
             if !routes.is_empty() {
                 if crate::cli::verbose() {
                     eprintln!("Core connection samples: {}", serde_json::json!(routes));
@@ -316,7 +335,19 @@ impl Network {
                 body["route_samples"] = serde_json::json!(routes);
             }
         }
-        self.assign_body(origin, token, request, body).await
+        let assigning = tokio::time::Instant::now();
+        let result = self
+            .assign_body(origin, token, request, body, candidates_timed_out)
+            .await;
+        if crate::cli::verbose() {
+            eprintln!(
+                "Connection timing: probes_ms={} assign_ms={} assigned={}",
+                (assigning - started).as_millis(),
+                assigning.elapsed().as_millis(),
+                result.is_ok()
+            );
+        }
+        result
     }
 
     pub(crate) async fn return_assignment(
@@ -328,7 +359,7 @@ impl Network {
     ) -> std::result::Result<crate::cluster::Assignment, AssignmentError> {
         let mut body = serde_json::json!(request);
         body["preferred_node_id"] = serde_json::json!(preferred);
-        self.assign_body(origin, token, request, body).await
+        self.assign_body(origin, token, request, body, false).await
     }
 
     async fn assign_body(
@@ -337,25 +368,44 @@ impl Network {
         token: &str,
         request: &crate::cluster::AssignmentRequest<'_>,
         mut body: serde_json::Value,
+        candidates_timed_out: bool,
     ) -> std::result::Result<crate::cluster::Assignment, AssignmentError> {
         let url = url::Url::parse(origin)
             .and_then(|url| url.join("/agent/assign"))
             .map_err(|_| AssignmentError::Unavailable("Invalid discovery URL"))?;
-        let send = |payload: &serde_json::Value| {
-            self.client
+        let send = |client: &reqwest::Client, payload: &serde_json::Value| {
+            client
                 .post(url.clone())
                 .header("x-rdh-agent-transport", "direct-ip-v2")
                 .bearer_auth(token)
                 .json(payload)
                 .send()
         };
-        let unavailable =
-            |_: reqwest::Error| AssignmentError::Unavailable("Cluster discovery unavailable");
-        let mut response = send(&body).await.map_err(unavailable)?;
+        let unavailable = |error: reqwest::Error| {
+            AssignmentError::Unavailable(match (error.is_connect(), error.is_timeout()) {
+                (true, true) => "Hub connection timed out during discovery",
+                (true, false) => "Hub connection failed during discovery",
+                (false, true) => "Cluster discovery response timed out",
+                _ => "Cluster discovery unavailable",
+            })
+        };
+        // A cold, stalled candidate fetch leaves no reusable connection.
+        // Only retry an actual connection timeout, before HTTP was sent.
+        let fast = candidates_timed_out
+            .then(|| Self::http_client(&self.policy, &self.tls, Duration::from_secs(3)))
+            .and_then(Result::ok);
+        let first = send(fast.as_ref().unwrap_or(&self.client), &body).await;
+        let mut response = match first {
+            Err(err) if fast.is_some() && err.is_connect() && err.is_timeout() => {
+                if crate::cli::verbose() { eprintln!("Connection timing: discovery connect timed out, retrying with normal budget"); }
+                send(&self.client, &body).await
+            }
+            other => other,
+        }.map_err(unavailable)?;
         // Discovery can reach an older Gate during a rolling upgrade.
         if response.status().as_u16() == 400 && body.get("route_samples").is_some() {
             body.as_object_mut().unwrap().remove("route_samples");
-            response = send(&body).await.map_err(unavailable)?;
+            response = send(&self.client, &body).await.map_err(unavailable)?;
         }
         let status = response.status().as_u16();
         if matches!(status, 401 | 403) {

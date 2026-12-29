@@ -141,7 +141,7 @@ impl SessionState {
             if recovering {
                 eprintln!("Connection interrupted. Reconnecting automatically...");
             } else {
-                eprintln!("Still connecting to the Hub. Retrying automatically...");
+                eprintln!("Still connecting to the Hub...");
             }
             if let Ok(elapsed) = receive.await
                 && recovering
@@ -324,6 +324,7 @@ async fn session(
         && state.discovery_attempt.is_none()
         && state.recovery_started.is_none()
         && state.failed_assignment.is_none();
+    let attempt_start = Instant::now();
     let assignment = if let Some(discovery) = &config.discovery_url {
         if state.discovery_attempt.is_none() {
             match random::hex_token::<16>() {
@@ -391,6 +392,7 @@ async fn session(
             assignment.access_ticket.as_str()
         });
     state.core_attempted = true;
+    let assigned_at = Instant::now();
     let recovery_deadline = state.fast_deadline();
     let connect_deadline = recovery_deadline.map(|deadline| {
         state.fast_core_attempts = state.fast_core_attempts.saturating_add(1);
@@ -425,6 +427,8 @@ async fn session(
         },
         _ = interrupted(shutdown) => return End::Stop,
     };
+    let websocket_at = Instant::now();
+    let mut ready_at = websocket_at;
     let (mut stream, mut sender, mut send_failed, mut writer) =
         start_transport(socket, state.trace.clone());
     let mut generation = runtime.next_generation();
@@ -727,6 +731,7 @@ async fn session(
                             {
                                 ready_deadline.as_mut().reset(deadline);
                             }
+                            ready_at = Instant::now();
                             accepted=Some(identity);
                             continue;
                         }
@@ -742,6 +747,10 @@ async fn session(
                         state.reconnects+=1;
                         state.last_recovery_ms=Some(start.elapsed().as_millis() as u64);
                     }
+                    let active_at = Instant::now();
+                    if accepted.is_none() {
+                        ready_at = active_at;
+                    }
                     publish_ready(state,config,runtime,accepted.is_some());
                     if accepted.is_some() && crate::online_update::await_publication(shutdown,false).await.is_err() {
                         break End::Stop;
@@ -750,7 +759,15 @@ async fn session(
                     pending_receipts = runtime.receipts.pending().into();
                     state.failed_assignment=None;
                     state.previous_connection=runtime.last_cluster_identity();
-                    state.report("ready", json!({"recovery_elapsed_ms":state.recovery_started.map(|started|started.elapsed().as_millis())}));
+                    if crate::cli::verbose() {
+                        state.report("ready", json!({
+                            "recovery_elapsed_ms":state.recovery_started.map(|started|started.elapsed().as_millis()),
+                            "discovery_ms":(assigned_at-attempt_start).as_millis(),
+                            "ws_ms":(websocket_at-assigned_at).as_millis(),
+                            "ready_ms":(ready_at-websocket_at).as_millis(),
+                            "active_ms":(active_at-ready_at).as_millis(),
+                        }));
+                    }
                     if state.recovery_started.is_none() || crate::cli::verbose(){
                         println!("Device {} connected", config.device_id);
                     }

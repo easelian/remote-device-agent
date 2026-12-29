@@ -12,6 +12,12 @@ use crate::config::{DeviceConfig, same_hub, sha256_hex};
 use crate::error::{Error, Result};
 use crate::{network::Network, random, system};
 
+fn next_pending_poll(sent: Instant, received: Instant, interval: Duration) -> Instant {
+    // Gate tolerates 500 ms of arrival jitter. Even if this response was
+    // delayed, the next request must stay outside its slow_down window.
+    (sent + interval).max(received + interval.saturating_sub(Duration::from_millis(500)))
+}
+
 // Report a failed poll immediately, then at most once per 30 seconds during an outage.
 #[derive(Default)]
 struct PollWarnings {
@@ -297,23 +303,34 @@ pub(crate) async fn pair(
         let deadline = Instant::now() + request.expires;
         let mut warnings = PollWarnings::default();
         let poll_body = json!({"device_code":request.device_code});
+        let mut next_poll = Instant::now() + request.interval;
         while Instant::now() < deadline {
             tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => break,
-                _ = tokio::time::sleep(request.interval) => {},
+                _ = tokio::time::sleep_until(next_poll) => {},
                 _ = interrupted(&mut shutdown) => return Err(Error::message("Operation canceled")),
             }
+            let sent_at = Instant::now();
             let response = tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => break,
                 result = network.post_json(server, "/api/pair/poll", &poll_body) => match result {
                     Ok(value) => value,
                     Err(error) => {
                         warnings.failed(error);
+                        next_poll = Instant::now() + request.interval;
                         continue;
                     }
                 },
                 _ = interrupted(&mut shutdown) => return Err(Error::message("Operation canceled")),
             };
+            next_poll = Instant::now() + request.interval;
+            if crate::cli::verbose() {
+                eprintln!(
+                    "Pairing timing: poll_headers_ms={} status={}",
+                    sent_at.elapsed().as_millis(),
+                    response.status().as_u16()
+                );
+            }
             match response.status().as_u16() {
                 200 => {
                     let body = tokio::select! {
@@ -357,7 +374,16 @@ pub(crate) async fn pair(
                     }
                     return Ok(model);
                 }
-                202 => warnings.recovered(),
+                202 => {
+                    warnings.recovered();
+                    // Keep the interval between starts, without adding every RTT.
+                    // Drain the bounded pending body during the wait for connection reuse.
+                    next_poll = next_pending_poll(sent_at, Instant::now(), request.interval);
+                    tokio::select! {
+                        _ = tokio::time::timeout_at(next_poll.min(deadline),Network::response_json(response)) => {},
+                        _ = interrupted(&mut shutdown) => return Err(Error::message("Operation canceled")),
+                    }
+                }
                 status @ (408 | 429 | 500 | 502..=504) => {
                     warnings.failed(format_args!("HTTP {status}"));
                 }
@@ -383,6 +409,20 @@ pub(crate) async fn pair(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_poll_respects_interval_and_does_not_catch_up_in_a_burst() {
+        let sent = Instant::now();
+        for (interval, latency, expected) in
+            [(3000, 400, 3000), (6000, 400, 6000), (3000, 4700, 7200)]
+        {
+            let ms = Duration::from_millis;
+            assert_eq!(
+                next_pending_poll(sent, sent + ms(latency), ms(interval)),
+                sent + ms(expected)
+            );
+        }
+    }
 
     #[tokio::test]
     async fn creation_reuses_key_and_body_after_an_interrupted_reply() {

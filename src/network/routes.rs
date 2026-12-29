@@ -13,6 +13,12 @@ struct Candidate {
     connect_ip: Option<std::net::IpAddr>,
 }
 
+pub(super) struct PairingRoutes {
+    origin: String,
+    measured: Instant,
+    samples: Vec<Sample>,
+}
+
 #[derive(Serialize)]
 pub(super) struct Sample {
     node_id: String,
@@ -200,8 +206,7 @@ impl Network {
             Self::response_json(response).await.ok()
         })
         .await
-        .ok()
-        .flatten()
+        .map_err(|_| Error::Io(std::io::ErrorKind::TimedOut.into()))?
         .ok_or_else(|| Error::message("Core candidates unavailable"))?;
         let rtt = reply["probe_version"] == 2;
         if reply["version"] != 1 || (!rtt && reply["probe_version"] != 1) {
@@ -377,7 +382,14 @@ impl Network {
         .ok()?
     }
 
+    pub(super) fn take_pairing_routes(&self, origin: &str) -> Option<Vec<Sample>> {
+        let cached = self.pairing_routes.lock().unwrap().take()?;
+        (cached.origin == origin && cached.measured.elapsed() < Duration::from_secs(120))
+            .then_some(cached.samples)
+    }
+
     pub(crate) async fn pairing_timings(&self, origin: &str) -> Option<String> {
+        *self.pairing_routes.lock().unwrap() = None;
         let mut regions = self.pairing_regions(origin).await?;
         if regions.is_empty() {
             return None;
@@ -391,7 +403,7 @@ impl Network {
                 % regions.len();
             regions.rotate_left(n);
         }
-        let mut times = vec![Vec::new(); regions.len()];
+        let mut times: Vec<_> = regions.iter().map(|_| Vec::new()).collect();
         let _ = timeout(Duration::from_millis(2100), async {
             let mut jobs = Vec::new();
             for (r, samples) in regions.iter().zip(times.iter_mut()) {
@@ -403,14 +415,10 @@ impl Network {
                             agent_url: r.agent_url.clone(),
                             connect_ip: r.connect_ip,
                         };
-                        let Some(ms) = self
-                            .measure(origin, target, true)
-                            .await
-                            .and_then(|v| v.rtt_ms)
-                        else {
+                        let Some(sample) = self.measure(origin, target, true).await else {
                             break;
                         };
-                        samples.push(ms);
+                        samples.push(sample);
                     }
                 });
             }
@@ -425,25 +433,41 @@ impl Network {
                 if v.is_empty() {
                     return None;
                 }
-                v.sort_unstable();
-                Some(Timing {
-                    cell_id: &r.cell_id,
-                    node_id: &r.node_id,
-                    boot_id: &r.boot_id,
-                    rtt_ms: v[v.len() / 2],
-                })
+                v.sort_unstable_by_key(|s| s.rtt_ms);
+                let sample = v.swap_remove(v.len() / 2);
+                Some((
+                    Timing {
+                        cell_id: &r.cell_id,
+                        node_id: &r.node_id,
+                        boot_id: &r.boot_id,
+                        rtt_ms: sample.rtt_ms?,
+                    },
+                    sample,
+                ))
             })
             .collect();
         if measured.is_empty() {
             return None;
         }
-        measured.sort_by_key(|s| s.rtt_ms);
+        measured.sort_by_key(|(s, _)| s.rtt_ms);
         // An older Router accepts at most eight RTT samples. Only the fastest
         // valid sample is used, the rest are fallbacks for a concurrent drain.
         measured.truncate(8);
         while !measured.is_empty() {
-            let header = serde_json::to_string(&measured).ok()?;
+            let header =
+                serde_json::to_string(&measured.iter().map(|(s, _)| s).collect::<Vec<_>>()).ok()?;
             if header.len() <= 4096 {
+                // Reuse only the verified RTTs from this pairing. The Gate matches
+                // node and boot IDs to its current roster and still assigns the Core.
+                *self.pairing_routes.lock().unwrap() = Some(PairingRoutes {
+                    origin: origin.to_owned(),
+                    measured: Instant::now(),
+                    samples: measured
+                        .into_iter()
+                        .take(4)
+                        .map(|(_, sample)| sample)
+                        .collect(),
+                });
                 return Some(header);
             }
             measured.pop();
@@ -590,6 +614,154 @@ mod tests {
         assert_eq!(samples[0]["boot_id"], "boot");
         assert!(samples[0].get("agent_url").is_none());
         assert!(samples[0]["rtt_ms"].as_u64().unwrap() < 100);
+        let origin = format!("http://{addr}");
+        let reused = net.take_pairing_routes(&origin).unwrap();
+        assert_eq!(reused.len(), 1);
+        assert_eq!(reused[0].boot_id, "boot");
+        assert_eq!(reused[0].node_id, "one");
+        assert_eq!(json!(reused[0].rtt_ms), samples[0]["rtt_ms"]);
+        assert!(reused[0].connect_ms >= 95);
+        assert!(net.take_pairing_routes(&origin).is_none());
+        server.abort();
+    }
+
+    fn seed_routes(net: &Network, origin: &str) {
+        *net.pairing_routes.lock().unwrap() = Some(PairingRoutes {
+            origin: origin.into(),
+            measured: Instant::now(),
+            samples: vec![Sample {
+                node_id: "sampled".into(),
+                boot_id: "boot".into(),
+                connect_ms: 45,
+                rtt_ms: Some(8),
+            }],
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pairing_routes_expire_and_never_cross_origins() {
+        let net = Network::new(None, None, "", None).unwrap();
+        let origin = "https://one.invalid";
+        seed_routes(&net, origin);
+        assert!(net.take_pairing_routes("https://two.invalid").is_none());
+        assert!(net.take_pairing_routes(origin).is_none());
+        seed_routes(&net, origin);
+        tokio::time::advance(Duration::from_secs(120)).await;
+        assert!(net.take_pairing_routes(origin).is_none());
+    }
+
+    fn assignment_request() -> AssignmentRequest<'static> {
+        AssignmentRequest {
+            device_id: "one",
+            instance_id: "instance",
+            attempt_id: "attempt",
+            failed_assignment_id: None,
+            previous_connection: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn only_first_assignment_skips_probing_and_gate_still_chooses_node() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", gate.local_addr().unwrap());
+        let probes = Arc::new(AtomicUsize::new(0));
+        let count = probes.clone();
+        let router = Router::new()
+            .route("/agent/candidates", post(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                async { StatusCode::NOT_FOUND }
+            }))
+            .route("/agent/assign",post(|Json(body): Json<Value>|async move {
+                if body["attempt_id"] == "attempt" {
+                    assert_eq!(body["route_samples"][0]["node_id"], "sampled");
+                } else {
+                    assert!(body.get("route_samples").is_none());
+                }
+                Json(json!({"version":2,"node_id":"other","boot_id":"new","assignment_id":"fresh",
+                    "agent_url":"ws://127.0.0.1/","expires_at":1.0,"access_ticket":"x".repeat(43)}))
+            }));
+        let server = tokio::spawn(async move { axum::serve(gate, router).await.unwrap() });
+        let net = Network::new(None, None, "", None).unwrap();
+        seed_routes(&net, &origin);
+        for (attempt_id, expected) in [("attempt", 0), ("next", 1)] {
+            let request = AssignmentRequest {
+                attempt_id,
+                ..assignment_request()
+            };
+            let result = net
+                .assign_routed(&origin, "test", &request, true)
+                .await
+                .ok()
+                .unwrap();
+            assert_eq!(result.node_id, "other");
+            assert_eq!(probes.load(Ordering::SeqCst), expected);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stalled_candidate_and_connect_get_an_early_second_dial() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let net = Network::new(None, Some(proxy), "", None).unwrap();
+        // Hold the candidate request and the first assignment dial before TLS.
+        let server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            for _ in 0..3 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 256];
+                socket.read_exact(&mut buf[..8]).await.unwrap();
+                assert_eq!(&buf[..8], b"CONNECT ");
+                held.push(socket);
+            }
+            held.last_mut()
+                .unwrap()
+                .write_all(b"HTTP/1.1 502 Failed\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let before = Instant::now();
+        let result = timeout(
+            Duration::from_secs(7),
+            net.assign_routed("https://one.invalid", "test", &assignment_request(), true),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_err());
+        assert!(before.elapsed() >= Duration::from_secs(3));
+        timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_assignment_response_is_not_reposted() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", gate.local_addr().unwrap());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let router = Router::new().route(
+            "/agent/assign",
+            post(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                async {
+                    tokio::time::sleep(Duration::from_millis(3200)).await;
+                    StatusCode::FORBIDDEN
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(gate, router).await.unwrap() });
+        let net = Network::new(None, None, "", None).unwrap();
+        let req = assignment_request();
+        let result = net
+            .assign_body(&origin, "test", &req, json!(req), true)
+            .await;
+        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         server.abort();
     }
 

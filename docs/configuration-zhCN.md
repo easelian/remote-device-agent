@@ -55,6 +55,8 @@ RDH_CA_BUNDLE=/absolute/private/company-ca.pem
 
 ## 排查断连
 
+首次启动时，`Device bound` 表示本地已保存配对结果，`Device … connected` 表示设备已上线。等候超过 5 秒时，`Still connecting to the Hub...` 只表示连接尚未完成。开启 `--verbose` 后，`Pairing timing` 显示轮询耗时和 HTTP 状态，`202` 表示仍在等候。查看 `Connection timing` 中的线路探测和分配耗时，以及 `ready` 事件中的 WebSocket 建连、就绪和激活耗时。各段单位为毫秒，`discovery_ms` 已包含探测和分配。
+
 使用 `rdh-agent --verbose` 或 `rdh-agent --debug` 启动才会显示 `Connection lifecycle` 记录。在同一进程内，用后续 `ready` 的 `monotonic_ms` 减去 `disconnected` 的值。该间隔不含检测丢包所需的时间。
 
 检测到断连后，快速恢复预算为 12 秒。发现和连接 Core 各阶段的单次上限为 3 秒。握手与激活还受剩余预算限制。初始快速重试增加 0～199 ms 的随机延迟，之后按 1～30 秒指数退避并额外增加不足 1 秒的随机延迟。恢复依赖 Gate、数据库与可用的 Core。归属冲突不会导致健康的 Core 被标为不可达。

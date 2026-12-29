@@ -66,6 +66,8 @@ changes. `rdh-agent update` preserves the executable path and startup registrati
 
 ## Diagnose a disconnection
 
+On first use, `Device bound` means the Agent saved the pairing result. `Device … connected` means the device is online. After five seconds, `Still connecting to the Hub...` means the connection is still pending. With `--verbose`, `Pairing timing` shows the poll duration and HTTP status. A `202` means the decision is pending. Check `Connection timing` for probe and assignment durations and the `ready` event for WebSocket, readiness and activation times. All durations are in milliseconds. `discovery_ms` includes both probes and assignment.
+
 Start the Agent with `rdh-agent --verbose` or `rdh-agent --debug` to see `Connection lifecycle` records. In one process, subtract the `monotonic_ms` of `disconnected` from the subsequent `ready` value. This excludes the time needed to detect packet loss.
 
 The fast recovery budget is 12 seconds from detection. Discovery and Core connection attempts each have a 3-second cap. Handshake and activation also depend on the remaining budget. Initial fast retries add 0–199 ms of jitter. Later retries back off from 1 to 30 seconds with less than one second of additional jitter. Recovery depends on Gate, its database and an available Core. Ownership conflicts do not mark a healthy Core unreachable.
