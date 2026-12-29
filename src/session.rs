@@ -88,6 +88,7 @@ struct SessionState {
     running: Option<Arc<crate::binding::Running>>,
     failed_assignment: Option<String>,
     discovery_attempt: Option<String>,
+    pairing_discovery: u8,
     previous_connection: Option<crate::cluster::Identity>,
     recovery_started: Option<Instant>,
     process_started: Instant,
@@ -109,6 +110,7 @@ impl SessionState {
             trace: None,
             failed_assignment: None,
             discovery_attempt: None,
+            pairing_discovery: 0,
             previous_connection: None,
             recovery_started: None,
             process_started: Instant::now(),
@@ -149,6 +151,22 @@ impl SessionState {
                 println!("Connection restored after {:.1}s", elapsed.as_secs_f64());
             }
         });
+    }
+
+    // Only the first allocation after a successful pairing uses this budget.
+    // A lost reply re-enters the normal serial retry path with the same attempt
+    // ID. Never race two allocation requests or alter reconnect deadlines.
+    fn discovery_deadline(&mut self, now: Instant) -> Instant {
+        if let Some(deadline) = self.fast_deadline() {
+            return deadline.min(now + Duration::from_secs(3));
+        }
+        let seconds = match self.pairing_discovery {
+            2 => 5,
+            1 => 7,
+            _ => 20,
+        };
+        self.pairing_discovery = self.pairing_discovery.saturating_sub(1);
+        now + Duration::from_secs(seconds)
     }
 
     fn fast_deadline(&self) -> Option<Instant> {
@@ -325,13 +343,14 @@ async fn session(
         && state.recovery_started.is_none()
         && state.failed_assignment.is_none();
     let attempt_start = Instant::now();
-    let assignment = if let Some(discovery) = &config.discovery_url {
+    let (assignment, prepared) = if let Some(discovery) = &config.discovery_url {
         if state.discovery_attempt.is_none() {
             match random::hex_token::<16>() {
                 Ok(id) => state.discovery_attempt = Some(id),
                 Err(_) => return End::Fatal("Unable to create discovery attempt".into()),
             }
         }
+        let deadline = state.discovery_deadline(Instant::now());
         let request = crate::cluster::AssignmentRequest {
             device_id: &config.device_id,
             instance_id: &runtime.receipts.instance_id,
@@ -339,20 +358,16 @@ async fn session(
             failed_assignment_id: state.failed_assignment.as_deref(),
             previous_connection: state.previous_connection.as_ref(),
         };
-        let deadline = state
-            .fast_deadline()
-            .map_or(Instant::now() + Duration::from_secs(20), |deadline| {
-                deadline.min(Instant::now() + Duration::from_secs(3))
-            });
         let assigned = tokio::select! {
-            value=tokio::time::timeout_at(deadline, network.assign_routed(discovery,&config.token,&request,cold_start))=>value.unwrap_or(Err(AssignmentError::Unavailable("Cluster discovery timed out"))),
+            value=tokio::time::timeout_at(deadline, network.assign_session(discovery,&config.token,&request,cold_start))=>value.unwrap_or(Err(AssignmentError::Unavailable("Cluster discovery timed out"))),
             _=interrupted(shutdown)=>return End::Stop,
         };
         match assigned {
-            Ok(assignment) => {
+            Ok((assignment, prepared)) => {
+                state.pairing_discovery = 0;
                 state.discovery_attempt = None;
                 state.failed_assignment = Some(assignment.assignment_id.clone());
-                Some(assignment)
+                (Some(assignment), prepared)
             }
             Err(AssignmentError::Unauthorized(status)) => {
                 return End::Authorization(format!(
@@ -376,7 +391,7 @@ async fn session(
             }
         }
     } else {
-        None
+        (None, None)
     };
     let target = if let Some(assignment) = &assignment {
         match assignment.target(config.discovery_url.as_deref().unwrap()) {
@@ -399,11 +414,12 @@ async fn session(
         deadline.min(Instant::now() + Duration::from_secs(3))
     });
     let connect = async {
-        let connect = network.websocket_at(
+        let connect = network.websocket_prepared(
             &target,
             assignment.as_ref().and_then(|a| a.connect_ip),
             &config.device_id,
             credential,
+            prepared,
         );
         match connect_deadline {
             Some(deadline) => tokio::time::timeout_at(deadline, connect)
@@ -898,7 +914,7 @@ pub async fn run(
     runtime: &Arc<Runtime>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    run_with_status(network, config, runtime, shutdown, None, None).await
+    run_with_status(network, config, runtime, shutdown, None, None, false).await
 }
 
 pub(crate) async fn run_with_status(
@@ -908,9 +924,13 @@ pub(crate) async fn run_with_status(
     mut shutdown: watch::Receiver<bool>,
     running: Option<Arc<crate::binding::Running>>,
     trace: Option<crate::trace::Trace>,
+    just_paired: bool,
 ) -> Result<()> {
     let mut delays = RetryDelays::new();
     let mut state = SessionState::new();
+    if just_paired {
+        state.pairing_discovery = 2;
+    }
     state.running = running;
     state.trace = trace;
     state.start_notice();
@@ -978,6 +998,22 @@ pub(crate) async fn run_with_status(
 
 #[cfg(all(test, target_os = "linux"))]
 mod admission_tests {
+    #[test]
+    fn pairing_deadlines_do_not_shortchange_saved_bindings_or_recovery() {
+        let now = Instant::now();
+        let mut state = SessionState::new();
+        assert_eq!(state.discovery_deadline(now) - now, Duration::from_secs(20));
+        state.pairing_discovery = 2;
+        for seconds in [5, 7, 20, 20] {
+            assert_eq!(
+                state.discovery_deadline(now) - now,
+                Duration::from_secs(seconds)
+            );
+        }
+        state.recovery_started = Some(now);
+        assert_eq!(state.discovery_deadline(now) - now, Duration::from_secs(3));
+    }
+
     #[test]
     fn activation_deadline_preserves_attempt_window_and_absolute_budget() {
         let now = Instant::now();
@@ -1197,7 +1233,7 @@ mod admission_tests {
         let outcome = tokio::time::timeout(
             Duration::from_secs(9),
             crate::trace::capture(Some(&trace_path), |trace| {
-                run_with_status(&network, &config, &runtime, shutdown, None, trace)
+                run_with_status(&network, &config, &runtime, shutdown, None, trace, false)
             }),
         )
         .await

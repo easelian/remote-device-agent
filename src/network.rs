@@ -102,6 +102,26 @@ impl ProxyPolicy {
     }
 }
 
+struct WarmTarget {
+    node: String,
+    boot: String,
+    url: Url,
+    ip: Option<std::net::IpAddr>,
+}
+
+impl WarmTarget {
+    fn matches(&self, origin: &str, assigned: &crate::cluster::Assignment) -> bool {
+        self.node == assigned.node_id
+            && self.boot == assigned.boot_id
+            && self.ip == assigned.connect_ip
+            && assigned
+                .target(origin)
+                .is_ok_and(|target| self.url.origin().ascii_serialization() == target)
+    }
+}
+
+pub(crate) type WarmSocket = tokio_rustls::client::TlsStream<Box<dyn Socket>>;
+
 pub struct Network {
     client: reqwest::Client,
     pairing_routes: std::sync::Mutex<Option<routes::PairingRoutes>>,
@@ -312,12 +332,42 @@ impl Network {
         request: &crate::cluster::AssignmentRequest<'_>,
         probe: bool,
     ) -> std::result::Result<crate::cluster::Assignment, AssignmentError> {
+        self.assign_session(origin, token, request, probe)
+            .await
+            .map(|(assigned, _)| assigned)
+    }
+
+    // Handshake with at most one already-probed Core while the Hub selects
+    // the real target. No WebSocket, device identifier or ticket is sent yet.
+    async fn preconnect(&self, hint: &WarmTarget) -> Option<WarmSocket> {
+        if hint.url.scheme() != "https" || self.policy.intercept(&hint.url).ok()?.is_some() {
+            return None;
+        }
+        let server_name =
+            ServerName::try_from(hint.url.host_str()?.trim_matches(['[', ']']).to_owned()).ok()?;
+        let tcp = self.dial(&hint.url, hint.ip).await.ok()?;
+        tokio_rustls::TlsConnector::from(self.tls.clone())
+            .connect(server_name, tcp)
+            .await
+            .ok()
+    }
+
+    pub(crate) async fn assign_session(
+        &self,
+        origin: &str,
+        token: &str,
+        request: &crate::cluster::AssignmentRequest<'_>,
+        probe: bool,
+    ) -> std::result::Result<(crate::cluster::Assignment, Option<WarmSocket>), AssignmentError>
+    {
         let started = tokio::time::Instant::now();
+        let mut hint = None;
         let mut body = serde_json::to_value(request)
             .map_err(|_| AssignmentError::Unavailable("Invalid assignment request"))?;
         let mut candidates_timed_out = false;
         if probe {
-            let routes = if let Some(samples) = self.take_pairing_routes(origin) {
+            let routes = if let Some(mut samples) = self.take_pairing_routes(origin) {
+                hint = samples.first_mut().and_then(|s| s.target.take());
                 samples
             } else {
                 match self.routes(origin, token, request).await {
@@ -336,9 +386,23 @@ impl Network {
             }
         }
         let assigning = tokio::time::Instant::now();
-        let result = self
-            .assign_body(origin, token, request, body, candidates_timed_out)
-            .await;
+        let assignment = self.assign_body(origin, token, request, body, candidates_timed_out);
+        tokio::pin!(assignment);
+        let (result, prepared) = if let Some(hint) = hint {
+            // Never wait for a speculative connection after assignment.
+            tokio::select! {
+                biased;
+                result = &mut assignment => (result, None),
+                stream = self.preconnect(&hint) => {
+                    let result = assignment.await;
+                    let prepared = stream.filter(|_| assigning.elapsed() < Duration::from_secs(3)
+                        && result.as_ref().is_ok_and(|a| hint.matches(origin, a)));
+                    (result, prepared)
+                }
+            }
+        } else {
+            (assignment.await, None)
+        };
         if crate::cli::verbose() {
             eprintln!(
                 "Connection timing: probes_ms={} assign_ms={} assigned={}",
@@ -347,7 +411,7 @@ impl Network {
                 result.is_ok()
             );
         }
-        result
+        result.map(|assigned| (assigned, prepared))
     }
 
     pub(crate) async fn return_assignment(
@@ -663,6 +727,18 @@ impl Network {
         device_id: &str,
         token: &str,
     ) -> std::result::Result<WebSocket, WebSocketError> {
+        self.websocket_prepared(origin, connect_ip, device_id, token, None)
+            .await
+    }
+
+    pub(crate) async fn websocket_prepared(
+        &self,
+        origin: &str,
+        connect_ip: Option<std::net::IpAddr>,
+        device_id: &str,
+        token: &str,
+        prepared: Option<WarmSocket>,
+    ) -> std::result::Result<WebSocket, WebSocketError> {
         let mut destination =
             Url::parse(origin).map_err(|_| WebSocketError::Network("Invalid Hub URL".into()))?;
         if connect_ip.is_some_and(|ip| {
@@ -698,15 +774,27 @@ impl Network {
             .max_frame_size(Some(2 * 1024 * 1024))
             .max_write_buffer_size(4 * 1024 * 1024);
         let result = tokio::time::timeout(Duration::from_secs(15), async {
-            let stream = self.dial(&target, connect_ip).await?;
-            let (socket, _) = tokio_tungstenite::client_async_tls_with_config(
-                request,
-                stream,
-                Some(config),
-                Some(Connector::Rustls(Arc::clone(&self.tls))),
-            )
-            .await
-            .map_err(|error| match error {
+            let handshake = if let Some(stream) = prepared {
+                if crate::cli::verbose() {
+                    eprintln!("Connection timing: core_tls_prepared=true");
+                }
+                tokio_tungstenite::client_async_with_config(
+                    request,
+                    MaybeTlsStream::Rustls(stream),
+                    Some(config),
+                )
+                .await
+            } else {
+                let stream = self.dial(&target, connect_ip).await?;
+                tokio_tungstenite::client_async_tls_with_config(
+                    request,
+                    stream,
+                    Some(config),
+                    Some(Connector::Rustls(Arc::clone(&self.tls))),
+                )
+                .await
+            };
+            let (socket, _) = handshake.map_err(|error| match error {
                 tokio_tungstenite::tungstenite::Error::Http(response)
                     if matches!(response.status().as_u16(), 401 | 403) =>
                 {

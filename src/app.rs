@@ -63,6 +63,7 @@ pub(crate) async fn launch_with_trace(
     let running = Arc::new(binding::Running::start(path, stop)?);
     let network = Network::from_env()?;
     let mut new_pairing = false;
+    let mut just_paired = false;
     let config = match DeviceConfig::read(path) {
         Ok(config) => {
             if !same_hub(&config.gateway_url, &options.server) {
@@ -114,6 +115,7 @@ pub(crate) async fn launch_with_trace(
             };
             config.write_new(path)?;
             binding::remove_private(&binding::sidecar(path, ".pairing.json"))?;
+            just_paired = true;
             println!("Device bound: {}", config.device_id);
             config
         }
@@ -209,6 +211,7 @@ pub(crate) async fn launch_with_trace(
         shutdown,
         Some(running.clone()),
         trace,
+        just_paired,
     );
     let outcome = tokio::select! {
         result = session => result,

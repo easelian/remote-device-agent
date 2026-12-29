@@ -21,6 +21,9 @@ pub(super) struct PairingRoutes {
 
 #[derive(Serialize)]
 pub(super) struct Sample {
+    // Only locally verified probe destinations are eligible for a TLS warmup.
+    #[serde(skip)]
+    pub(super) target: Option<WarmTarget>,
     node_id: String,
     boot_id: String,
     connect_ms: u32,
@@ -96,6 +99,12 @@ impl Network {
                 return None;
             }
             return Some(Sample {
+                target: (scheme == "https").then(|| WarmTarget {
+                    node: c.node_id.clone(),
+                    boot: c.boot_id.clone(),
+                    url: target,
+                    ip: c.connect_ip,
+                }),
                 node_id: c.node_id,
                 boot_id: c.boot_id,
                 connect_ms,
@@ -127,6 +136,7 @@ impl Network {
             return None;
         }
         Some(Sample {
+            target: None,
             node_id: c.node_id,
             boot_id: c.boot_id,
             rtt_ms: None,
@@ -388,6 +398,24 @@ impl Network {
             .then_some(cached.samples)
     }
 
+    // Refresh in the background before the existing 120s expiry. Keep the
+    // last good sample if an approval arrives midway through a refresh.
+    pub(crate) async fn maintain_pairing_routes(&self, origin: &str) {
+        self.warm_pairing_routes(origin).await;
+        loop {
+            let wait = self
+                .pairing_routes
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|cached| cached.origin == origin)
+                .map(|cached| Duration::from_secs(95).saturating_sub(cached.measured.elapsed()))
+                .unwrap_or(Duration::from_secs(30));
+            tokio::time::sleep(wait.max(Duration::from_secs(15))).await;
+            let _ = self.measure_pairing_routes(origin).await;
+        }
+    }
+
     pub(crate) async fn warm_pairing_routes(&self, origin: &str) {
         // A cold catalog can time out before the code is shown. Retry once
         // alongside the approval wait, never ahead of it or after it ends.
@@ -407,6 +435,10 @@ impl Network {
 
     pub(crate) async fn pairing_timings(&self, origin: &str) -> Option<String> {
         *self.pairing_routes.lock().unwrap() = None;
+        self.measure_pairing_routes(origin).await
+    }
+
+    async fn measure_pairing_routes(&self, origin: &str) -> Option<String> {
         let mut regions = self.pairing_regions(origin).await?;
         if regions.is_empty() {
             return None;
@@ -498,6 +530,34 @@ mod tests {
     use super::*;
     use axum::{Json, Router, http::StatusCode, routing::post};
     use serde_json::{Value, json};
+
+    #[test]
+    fn tls_warmup_requires_the_same_assignment_endpoint_and_identity() {
+        let hint = WarmTarget {
+            node: "alpha".into(),
+            boot: "first".into(),
+            url: Url::parse("https://core.example").unwrap(),
+            ip: Some("192.0.2.12".parse().unwrap()),
+        };
+        let base = json!({"version":2,"access_ticket":"x".repeat(43),"assignment_id":"one",
+            "node_id":"alpha","boot_id":"first","agent_url":"wss://core.example/",
+            "connect_ip":"192.0.2.12","expires_at":5.0});
+        let valid = |v| hint.matches("https://hub.example", &serde_json::from_value(v).unwrap());
+        assert!(valid(base.clone()));
+        for (field, wrong) in [
+            ("agent_url", json!("wss://other.example/")),
+            ("agent_url", json!("wss://core.example:9090/")),
+            ("node_id", json!("beta")),
+            ("boot_id", json!("replacement")),
+            ("connect_ip", json!("192.0.2.13")),
+            ("connect_ip", Value::Null),
+            ("access_ticket", json!("invalid")),
+        ] {
+            let mut changed = base.clone();
+            changed[field] = wrong;
+            assert!(!valid(changed), "{field}");
+        }
+    }
 
     #[tokio::test]
     async fn pairing_retries_only_a_stalled_first_catalog_read() {
@@ -648,12 +708,37 @@ mod tests {
             origin: origin.into(),
             measured: Instant::now(),
             samples: vec![Sample {
+                target: None,
                 node_id: "sampled".into(),
                 boot_id: "boot".into(),
                 connect_ms: 45,
                 rtt_ms: Some(8),
             }],
         });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interrupted_background_refresh_does_not_erase_valid_samples() {
+        let net = Network::new(None, None, "", None).unwrap();
+        let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", gate.local_addr().unwrap());
+        seed_routes(&net, &origin);
+        let maintain = net.maintain_pairing_routes(&origin);
+        tokio::pin!(maintain);
+        tokio::select! {
+            biased;
+            _=&mut maintain => panic!("refresh loop stopped"),
+            _=tokio::time::sleep(Duration::from_secs(96))=>{}
+        }
+        tokio::select! {
+            _=gate.accept()=>{},
+            _=&mut maintain=>panic!("refresh loop stopped"),
+            _=tokio::time::sleep(Duration::from_secs(8))=>panic!("no background refresh")
+        }
+        assert_eq!(
+            net.take_pairing_routes(&origin).unwrap()[0].node_id,
+            "sampled"
+        );
     }
 
     #[tokio::test(start_paused = true)]
