@@ -195,6 +195,7 @@ type Watch = Box<dyn FnOnce() + Send>;
 struct Inner {
     idle: Mutex<Vec<mpsc::Sender<Watch>>>,
     config: DeviceConfig,
+    shell_enabled: AtomicBool,
     files: Arc<Files>,
     sandbox: Arc<Sandbox>,
     inherit_env: Vec<String>,
@@ -299,6 +300,9 @@ fn integer(
     }
 }
 impl Processes {
+    pub(crate) fn set_shell(&self, enabled: bool) {
+        self.inner.shell_enabled.store(enabled, Ordering::Release)
+    }
     /// The compiled backend's cleanup mechanism, independent of shell policy.
     pub(crate) const TREE_TERMINATION: &str = platform::TREE_TERMINATION;
 
@@ -346,6 +350,7 @@ impl Processes {
         Ok(Self {
             inner: Arc::new(Inner {
                 config: config.clone(),
+                shell_enabled: config.allow_shell.into(),
                 files,
                 sandbox,
                 inherit_env,
@@ -424,7 +429,7 @@ impl Processes {
         deadline: Instant,
         closing: &AtomicBool,
     ) -> Result<Value, ProcessFailure> {
-        if !self.inner.config.allow_shell {
+        if !self.inner.shell_enabled.load(Ordering::Acquire) {
             return Err(ProcessFailure::new(
                 "policy_denied",
                 "Shell execution is disabled in this device's configuration",

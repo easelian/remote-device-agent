@@ -125,6 +125,10 @@ fn read_saved(path: &Path) -> Result<Option<Saved>> {
         .transpose()
 }
 
+pub(crate) fn pending_options(path: &Path) -> Result<Option<(String, BTreeMap<String, String>)>> {
+    Ok(read_saved(path)?.map(|saved| (saved.server, saved.roots)))
+}
+
 // Each stage retries its own buffered request, preserving the proposal identity
 // and leaving the saved pairing intact until both cleanup calls are confirmed.
 async fn pairing_step(
@@ -334,6 +338,13 @@ pub(crate) async fn pair(
                     #[cfg(windows)]
                     if config.get("shell").and_then(Value::as_str) == Some("/bin/sh") {
                         config.remove("shell");
+                    }
+                    if roots.contains_key("rdh_personal")
+                        && config.remove("personal_confirmed") != Some(Value::Bool(true))
+                    {
+                        return Err(Error::message(
+                            "This Hub does not support personal access. Use a project directory or update the Hub.",
+                        ));
                     }
                     let model = DeviceConfig::parse(Value::Object(config))?;
                     if !same_hub(&model.gateway_url, server)

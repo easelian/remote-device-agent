@@ -139,7 +139,76 @@ fn private_trees() -> Result<Vec<PathBuf>> {
     Ok(trees)
 }
 
+/// Personal file access excludes private system/application folders. Project
+/// bindings retain their existing policy, including the overlap rejection.
+pub(crate) fn personal_entry(name: &str) -> bool {
+    let key = name.to_ascii_lowercase();
+    !(key.starts_with('.')
+        || key.starts_with("ntuser.")
+        || matches!(
+            key.as_str(),
+            "appdata" | "library" | "remote-device-hub" | "remote-device-host"
+        )
+        || (cfg!(windows) && name.contains('~')))
+}
+
+fn protected_home(home: &Path, config: Option<&Path>) -> Result<()> {
+    let canonical = home.canonicalize()?;
+    if canonical.parent().is_none() || canonical != home_directory()?.canonicalize()? {
+        return Err(Error::message(
+            "Personal access requires the current user profile",
+        ));
+    }
+    // A relocated state directory must still be outside the visible tree.
+    let mut paths = private_trees()?;
+    if let Some(parent) = config.and_then(Path::parent) {
+        paths.push(parent.to_owned());
+    }
+    for path in paths {
+        let reject =
+            || Error::message("Private Agent state overlaps personal files. Use --work-dir PATH.");
+        if path
+            .components()
+            .any(|p| p == std::path::Component::ParentDir)
+        {
+            return Err(reject());
+        }
+        let mut prefix = path.as_path();
+        let resolved = loop {
+            match prefix.canonicalize() {
+                Ok(p) => break p.join(path.strip_prefix(prefix).map_err(|_| reject())?),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    prefix = prefix.parent().ok_or_else(reject)?
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        for candidate in [&path, &resolved] {
+            for base in [home, &canonical] {
+                if base.starts_with(candidate) {
+                    return Err(reject());
+                }
+                if let Ok(relative) = candidate.strip_prefix(base)
+                    && let Some(part) = relative.iter().next()
+                    && personal_entry(part.to_str().ok_or_else(reject)?)
+                {
+                    return Err(reject());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check(roots: &BTreeMap<String, String>, config: Option<&Path>) -> Result<()> {
+    if let Some(root) = roots.get("rdh_personal") {
+        if roots.len() != 1 {
+            return Err(Error::message(
+                "Personal and project roots cannot be combined",
+            ));
+        }
+        return protected_home(Path::new(root), config);
+    }
     let unresolved = |e: io::Error| {
         Error::message(format!(
             "Cannot verify shared roots against Agent private state ({e}); check local directory paths and permissions"
@@ -175,7 +244,7 @@ pub(crate) fn check(roots: &BTreeMap<String, String>, config: Option<&Path>) -> 
     for (name, root) in roots {
         if boundaries.overlaps(Path::new(root)).map_err(unresolved)? {
             return Err(Error::message(format!(
-                "Shared root '{name}' overlaps Agent private configuration or state. Choose a separate project directory, not the entire home or profile directory. For an existing binding, run {command} unbind and then {command} to choose a new directory.",
+                "Shared root '{name}' overlaps Agent private configuration or state. Choose a separate project directory, not the entire home or profile directory. For an existing binding, run {command} unbind and then {command} --work-dir PATH to choose a new directory.",
                 command = crate::COMMAND
             )));
         }

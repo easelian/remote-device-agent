@@ -648,7 +648,7 @@ fn bootstrap_verifies_native_artifact_and_preserves_existing_installation() {
 
 #[cfg(unix)]
 #[test]
-fn bootstrap_without_a_terminal_installs_and_defers_directory_selection() {
+fn bootstrap_without_a_terminal_installs_and_defers_pairing() {
     use std::os::unix::process::CommandExt;
     let fixture = Fixture::new();
     let version = env!("CARGO_PKG_VERSION");
@@ -673,7 +673,7 @@ fn bootstrap_without_a_terminal_installs_and_defers_directory_selection() {
     let output = command.output().unwrap();
     assert!(
         String::from_utf8_lossy(&output.stdout)
-            .contains("Run rdh-agent in an interactive terminal")
+            .contains("Run rdh-agent in a terminal to pair this device")
     );
     success(output);
     assert!(selected_binary(&prefix, version).is_file());

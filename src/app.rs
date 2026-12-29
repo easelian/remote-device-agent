@@ -93,6 +93,9 @@ pub(crate) async fn launch_with_trace(
                     .collect::<Vec<_>>()
                     .join(", ")
             );
+            println!(
+                "File tools stay within the listed directories. Approved shell commands use your OS account permissions."
+            );
             // A saved request could have been issued before the login-startup notice.
             new_pairing = !binding::sidecar(path, ".pairing.json").try_exists()?;
             let config = match pairing::pair(

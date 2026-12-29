@@ -42,6 +42,8 @@ pub const KNOWN_OPERATIONS: &[&str] = &[
     "terminate_process",
     "write_file",
     "write_process_stdin",
+    "get_device_access",
+    "set_device_access",
     "browser_human",
     "get_startup",
     "set_startup",

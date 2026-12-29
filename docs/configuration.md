@@ -85,7 +85,7 @@ On Linux, look for `Local browser policy` at startup. It prints the path of this
 
 ## Make a shared directory read-only
 
-Interactive pairing names the directory `work` regardless of its folder name. This example restricts file tools only. Shell commands still have the OS user’s permissions.
+Personal files use the root `rdh_personal`. Projects selected with `--work-dir` use `work`. Match the example to the root reported by `device_info`. This policy restricts file tools only. Shell commands still have the OS user’s permissions.
 
 ```json
 {

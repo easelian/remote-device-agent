@@ -42,25 +42,30 @@ fn main() {
     match parse(&args) {
         Ok(Action::Help) => print!("{}", rdh_agent::cli::help()),
         Ok(Action::Version) => println!("{}", env!("CARGO_PKG_VERSION")),
-        Ok(action @ (Action::Launch | Action::Trace(_))) => run_async(async move {
-            let (stop, shutdown) = tokio::sync::watch::channel(false);
-            let signal = tokio::spawn(async move {
-                wait_for_shutdown().await;
-                let _ = stop.send(true);
-            });
-            let result = match action {
-                Action::Trace(path) => {
-                    rdh_agent::online_update::launch_with_trace(
-                        shutdown,
-                        Some(std::path::Path::new(&path)),
-                    )
-                    .await
+        Ok(action @ (Action::Launch | Action::Trace(_) | Action::WorkDir(_))) => {
+            run_async(async move {
+                if let Action::WorkDir(directory) = &action {
+                    rdh_agent::binding::select_work_dir(std::path::Path::new(directory))?;
                 }
-                _ => rdh_agent::online_update::launch(shutdown).await,
-            };
-            signal.abort();
-            result
-        }),
+                let (stop, shutdown) = tokio::sync::watch::channel(false);
+                let signal = tokio::spawn(async move {
+                    wait_for_shutdown().await;
+                    let _ = stop.send(true);
+                });
+                let result = match action {
+                    Action::Trace(path) => {
+                        rdh_agent::online_update::launch_with_trace(
+                            shutdown,
+                            Some(std::path::Path::new(&path)),
+                        )
+                        .await
+                    }
+                    _ => rdh_agent::online_update::launch(shutdown).await,
+                };
+                signal.abort();
+                result
+            })
+        }
         Ok(Action::Mcp(command)) => run_async(rdh_agent::cli::run_mcp(command)),
         Ok(Action::Unbind) => run_async(rdh_agent::binding::unbind()),
         Ok(Action::Update) => run_async(rdh_agent::binding::update()),

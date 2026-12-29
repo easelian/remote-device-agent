@@ -525,6 +525,7 @@ mod tests {
                 device_id: "test".into(),
                 token: "test".into(),
                 roots: BTreeMap::from([("work".into(), path.to_str().unwrap().into())]),
+                access_state: None,
                 allow_shell: true,
                 allow_write: true,
                 shell: "/bin/sh".into(),

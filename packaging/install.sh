@@ -274,10 +274,10 @@ if [ "$rdh_no_start" = 0 ]; then
         printf 'Starting Remote Device Hub. Press Ctrl+C to stop.\n'
         exec "$rdh_bin_dir/rdh-agent"
     elif ( : < /dev/tty ) >/dev/null 2>&1; then
-        # A piped installer must give the directory prompt the user's terminal.
+        # Keep the terminal available for local approval prompts after installation.
         printf 'Starting Remote Device Hub. Press Ctrl+C to stop.\n'
         exec "$rdh_bin_dir/rdh-agent" < /dev/tty
     else
-        printf 'Installation complete. Run rdh-agent in an interactive terminal to choose the shared directory and connect.\n'
+        printf 'Installation complete. Run rdh-agent in a terminal to pair this device.\n'
     fi
 fi

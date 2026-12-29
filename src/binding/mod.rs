@@ -3,7 +3,6 @@ mod local;
 mod unbind;
 
 use std::collections::BTreeMap;
-use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -86,7 +85,7 @@ pub(crate) fn request_unbind(config: &Path) -> Result<()> {
 
 /// Resolve the saved Hub before selecting the default configuration. Existing
 /// default configurations keep their path; callers never have to choose it.
-pub fn prepare_options(choose_directory: bool) -> Result<Options> {
+pub fn prepare_options(for_launch: bool) -> Result<Options> {
     let base = config_base()?;
     let settings_path = base.join("remote-device-hub/settings.json");
     let path = ProfilePaths::resolve(&base, DEFAULT_SERVER, "default", None)?.destination;
@@ -95,7 +94,7 @@ pub fn prepare_options(choose_directory: bool) -> Result<Options> {
         config: path.clone(),
         roots: BTreeMap::new(),
     };
-    if !choose_directory {
+    if !for_launch || pending_unbind(&path)? {
         return Ok(options);
     }
     if let Some(raw) = read_optional(&path)? {
@@ -105,78 +104,78 @@ pub fn prepare_options(choose_directory: bool) -> Result<Options> {
         // Never substitute different roots for an existing authorization.
         return Ok(options);
     }
-    let pending = read_optional(&sidecar(&path, ".pairing.json"))?;
     let saved = read_optional(&settings_path)?
         .map(|raw| serde_json::from_slice::<Settings>(&raw))
-        .transpose()?;
-    if let Some(saved) = saved.filter(|s| !s.roots.is_empty()) {
-        let roots = local_roots(
-            &saved
-                .roots
-                .iter()
-                .map(|(name, path)| format!("{name}={path}"))
-                .collect::<Vec<_>>(),
-        )?;
-        match crate::private_roots::check(&roots, Some(&path)) {
-            Ok(()) => options.roots = roots,
-            Err(error) if pending.is_some() => {
-                return Err(Error::message(format!(
-                    "{error} Run {command} unbind to cancel the pending binding before choosing different roots.",
-                    command = crate::COMMAND
-                )));
-            }
-            Err(error) => eprintln!("The previously selected directory cannot be reused: {error}"),
+        .transpose()?
+        .map(|settings| settings.roots);
+    if let Some((server, roots)) = crate::pairing::pending_options(&path)? {
+        options.server = crate::config::validate_gateway(&server)?;
+        if roots.is_empty()
+            || saved.as_ref().is_some_and(|prior| prior != &roots)
+            || checked_roots(&roots, &path)? != roots
+        {
+            return Err(Error::message(format!(
+                "Pending pairing directories changed. Run {} unbind before pairing again.",
+                crate::COMMAND
+            )));
         }
-    }
-    if options.roots.is_empty() {
-        options.roots = prompt_roots(&path)?;
-    }
-    if let Some(raw) = pending {
-        let pending: serde_json::Value = serde_json::from_slice(&raw)?;
-        options.server = crate::config::validate_gateway(
-            pending["server"]
-                .as_str()
-                .ok_or_else(|| Error::message("Invalid pending Hub"))?,
+        options.roots = roots;
+    } else if let Some(roots) = saved.filter(|roots| !roots.is_empty()) {
+        options.roots = checked_roots(&roots, &path).map_err(|error| {
+            Error::message(format!(
+                "Cannot reuse the saved directory ({error}). Run {} --work-dir PATH to select an existing project directory.",
+                crate::COMMAND
+            ))
+        })?;
+    } else {
+        let home = crate::config::home_directory()?;
+        let home = home
+            .to_str()
+            .ok_or_else(|| Error::message("Home directory is not valid Unicode"))?;
+        options.roots = checked_roots(
+            &BTreeMap::from([("rdh_personal".into(), home.into())]),
+            &path,
         )?;
     }
     Ok(options)
 }
 
-fn prompt_roots(config: &Path) -> Result<BTreeMap<String, String>> {
-    if !std::io::stdin().is_terminal() {
-        return Err(Error::message(concat!(
-            "Run ",
-            env!("RDH_COMMAND"),
-            " once in an interactive terminal to choose the directory to share"
+fn checked_roots(
+    roots: &BTreeMap<String, String>,
+    config: &Path,
+) -> Result<BTreeMap<String, String>> {
+    let items = roots
+        .iter()
+        .map(|(name, path)| format!("{name}={path}"))
+        .collect::<Vec<_>>();
+    let resolved = local_roots(&items)?;
+    crate::private_roots::check(&resolved, Some(config))?;
+    Ok(resolved)
+}
+
+fn work_root(directory: &Path, config: &Path) -> Result<BTreeMap<String, String>> {
+    let path = directory
+        .to_str()
+        .ok_or_else(|| Error::message("File root is not valid Unicode"))?;
+    checked_roots(&BTreeMap::from([("work".into(), path.to_owned())]), config)
+}
+
+/// An explicit choice only applies before pairing. The launcher and worker
+/// locks also cover the interval before a new pairing request is persisted.
+pub fn select_work_dir(directory: &Path) -> Result<()> {
+    let config = prepare_options(false)?.config;
+    let mut locks = acquire(&[sidecar(&config, ".launcher"), config.clone()])?;
+    if read_optional(&config)?.is_some()
+        || read_optional(&sidecar(&config, ".pairing.json"))?.is_some()
+        || pending_unbind(&config)?
+    {
+        return Err(Error::message(format!(
+            "Cannot change a bound or pending directory. Run {} unbind first.",
+            crate::COMMAND
         )));
     }
-    println!(
-        "Choose the directory this device may expose. File tools stay within this directory; shell access, if approved, uses your OS account permissions."
-    );
-    let default = local_roots(&[])?;
-    let offer_default = crate::private_roots::check(&default, Some(config)).is_ok();
-    if offer_default {
-        print!("Directory [{}]: ", default["work"]);
-    } else {
-        print!("Enter an existing project directory outside Agent private state (no default): ");
-    }
-    std::io::stdout().flush()?;
-    let mut line = String::new();
-    if std::io::stdin().read_line(&mut line)? == 0 {
-        return Err(Error::message("Directory selection cancelled"));
-    }
-    if line.trim().is_empty() {
-        return if offer_default {
-            Ok(default)
-        } else {
-            Err(Error::message(concat!(
-                "No directory selected. Run ",
-                env!("RDH_COMMAND"),
-                " again and enter an existing project directory separate from Agent private state."
-            )))
-        };
-    }
-    local_roots(&[format!("work={}", line.trim())])
+    save_roots(&work_root(directory, &config)?)?;
+    locks.release()
 }
 
 pub(crate) fn save_roots(roots: &BTreeMap<String, String>) -> Result<()> {

@@ -55,7 +55,7 @@ pub struct Files {
         all(target_os = "macos", feature = "experimental-macos-files"),
         all(windows, feature = "experimental-windows-files")
     ))]
-    allow_write: bool,
+    pub(crate) allow_write: std::sync::atomic::AtomicBool,
     // The RPC admission limit bounds callers waiting on this single lock.
     // Ownership stays with the actual blocking operation through commit/cleanup.
     #[cfg(any(
@@ -80,6 +80,16 @@ pub(crate) struct SearchEntry {
 }
 
 impl Files {
+    pub(crate) fn set_write(&self, enabled: bool) {
+        #[cfg(any(
+            target_os = "linux",
+            all(target_os = "macos", feature = "experimental-macos-files"),
+            all(windows, feature = "experimental-windows-files")
+        ))]
+        self.allow_write
+            .store(enabled, std::sync::atomic::Ordering::Release);
+        let _ = enabled;
+    }
     pub fn new(roots: &BTreeMap<String, String>, allow_write: bool) -> Result<Self, String> {
         #[cfg(any(
             target_os = "linux",
@@ -93,7 +103,7 @@ impl Files {
             }
             Ok(Self {
                 roots: handles,
-                allow_write,
+                allow_write: allow_write.into(),
                 mutation: std::sync::Mutex::new(()),
             })
         }
@@ -401,7 +411,7 @@ mod tests {
                 path,
                 files: Files {
                     roots: BTreeMap::new(),
-                    allow_write,
+                    allow_write: allow_write.into(),
                     mutation: std::sync::Mutex::new(()),
                 },
             };
@@ -1164,7 +1174,7 @@ mod mutation_tests {
                 path,
                 files: Files {
                     roots: BTreeMap::new(),
-                    allow_write,
+                    allow_write: allow_write.into(),
                     mutation: std::sync::Mutex::new(()),
                 },
             };

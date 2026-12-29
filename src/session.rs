@@ -437,6 +437,8 @@ async fn session(
     let mut failed_target = None;
     let mut retry_at = Instant::now();
     let mut source_closed = false;
+    let mut permissions = runtime.access_changed.subscribe();
+    let mut refresh_permissions = None;
     let mut capabilities = runtime.mcp_changes();
     let information = runtime.info();
     if serde_json::to_vec(&information).map_or(true, |bytes| bytes.len() > 16 * 1024) {
@@ -484,7 +486,17 @@ async fn session(
     let outcome = loop {
         tokio::select! {
             _ = interrupted(shutdown) => break End::Stop,
-            // Only switching the entire MCP feature on/off changes hello.
+            // Publish the new hello after the management reply and concurrent calls drain.
+            _ = permissions.changed() => {
+                refresh_permissions = Some(Instant::now() + Duration::from_millis(350));
+            },
+            _ = tokio::time::sleep_until(refresh_permissions.unwrap_or_else(Instant::now)),
+                if refresh_permissions.is_some() && pending.is_none() => {
+                if active_ids.lock().is_ok_and(|tasks| tasks.is_empty()) {
+                    break End::Rediscover
+                }
+                refresh_permissions = Some(Instant::now() + Duration::from_millis(350));
+            },
             _ = capabilities.changed() => break End::Rediscover,
             change=async{assessment.as_mut().unwrap().await}, if assessment.is_some() && pending.is_none() && ready && !source_closed => {
                 assessment=None;
@@ -1240,6 +1252,7 @@ mod admission_tests {
             )])
             .unwrap(),
             allow_write: false,
+            access_state: None,
             allow_shell: false,
             shell: "/bin/sh".into(),
             max_processes: 1,

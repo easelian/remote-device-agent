@@ -335,6 +335,7 @@ async fn files_and_searches_survive_reconnection_and_release_their_owners() {
         token: TOKEN.into(),
         roots: local_roots(&[format!("work={}", fixture.0.display())]).unwrap(),
         allow_write: true,
+        access_state: None,
         allow_shell: false,
         shell: if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.into(),
         max_processes: 1,

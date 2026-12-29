@@ -35,6 +35,7 @@ pub(super) fn working_directory(files: &Files, name: &str, path: &str) -> Result
         .roots
         .get(name)
         .ok_or_else(|| "Unknown root; use device_info to discover configured roots".to_owned())?;
+    check_visible(name, path)?;
     let directory = root.open(path, true)?;
     root.verify()?;
     Ok(directory)
@@ -50,6 +51,7 @@ pub(super) fn windows_working_directory(
         .roots
         .get(name)
         .ok_or_else(|| "Unknown root; use device_info to discover configured roots".to_owned())?;
+    check_visible(name, path)?;
     let directory = root.working_directory(path)?;
     root.verify()?;
     Ok(directory)
@@ -59,6 +61,7 @@ pub(super) fn validate_search_path(files: &Files, name: &str, path: &str) -> Res
     if !files.roots.contains_key(name) {
         return Err("Unknown root; use device_info to discover configured roots".into());
     }
+    check_visible(name, path)?;
     normalize(path).map(|_| ())
 }
 
@@ -67,8 +70,24 @@ pub(super) fn check_search_directory(files: &Files, name: &str, path: &str) -> R
         .roots
         .get(name)
         .ok_or_else(|| "Unknown root; use device_info to discover configured roots".to_owned())?;
+    check_visible(name, path)?;
     let _directory = root.open(path, true)?;
     root.verify()
+}
+
+fn visible(name: &str, path: &str) -> bool {
+    name != "rdh_personal"
+        || path
+            .split('/')
+            .find(|p| !p.is_empty() && *p != ".")
+            .is_none_or(crate::private_roots::personal_entry)
+}
+
+fn check_visible(name: &str, path: &str) -> Result<(), String> {
+    if name == "rdh_personal" && !visible(name, &normalize(path)?) {
+        return Err("Private folders are outside personal file access".into());
+    }
+    Ok(())
 }
 
 fn normalize(path: &str) -> Result<String, String> {
@@ -297,7 +316,7 @@ fn info(files: &Files, p: &Value) -> Result<Value, String> {
     Ok(
         json!({"path":path,"type":if m.is_file {"file"} else {"directory"},
         "size_bytes":m.size,"mode":m.mode & 0o777,"mtime_ms":m.modified_ms,
-        "read_only":!files.allow_write,"fingerprint":m.fingerprint()}),
+        "read_only":!files.allow_write.load(std::sync::atomic::Ordering::Acquire),"fingerprint":m.fingerprint()}),
     )
 }
 fn chunk(files: &Files, p: &Value) -> Result<Value, String> {
@@ -376,6 +395,7 @@ pub(super) fn search_entries(
     cancelled: &std::sync::atomic::AtomicBool,
     deadline: Instant,
 ) -> Result<(Vec<SearchEntry>, bool), String> {
+    check_visible(name, path)?;
     let root = files.roots.get(name).ok_or("Unknown root")?;
     let (mut entries, truncated) = entries_bounded(
         root.open(path, true)?,
@@ -384,6 +404,9 @@ pub(super) fn search_entries(
     )?;
     root.verify()?;
     entries.retain(|entry| !entry.name.eq_ignore_ascii_case(".rdh-browser"));
+    if normalize(path)? == "." {
+        entries.retain(|entry| visible(name, &entry.name));
+    }
     entries.sort_by(|a, b| a.name.encode_utf16().cmp(b.name.encode_utf16()));
     Ok((
         entries
@@ -398,6 +421,7 @@ pub(super) fn search_entries(
 }
 
 pub(super) fn search_read(files: &Files, name: &str, path: &str) -> Result<Vec<u8>, String> {
+    check_visible(name, path)?;
     let root = files.roots.get(name).ok_or("Unknown root")?;
     let result = read_full(&mut root.open(path, false)?)?;
     root.verify()?;
@@ -416,6 +440,9 @@ fn list(files: &Files, p: &Value) -> Result<Value, String> {
     };
     let mut entries = entries(root.open(path, true)?)?;
     root.verify()?;
+    if normalize(path)? == "." {
+        entries.retain(|entry| visible(p["root"].as_str().unwrap_or(""), &entry.name));
+    }
     // UTF-8 lexical order agrees with Unicode scalar-value order.
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     let total = entries.len();
@@ -518,6 +545,7 @@ fn multiple(files: &Files, p: &Value) -> Result<Value, String> {
 }
 
 struct Search<'a> {
+    name: &'a str,
     root: &'a Root,
     query: &'a str,
     folded: String,
@@ -538,6 +566,9 @@ impl Search<'_> {
             return;
         };
         for entry in entries {
+            if path == "." && !visible(self.name, &entry.name) {
+                continue;
+            }
             self.visited += 1;
             if self.visited > MAX_ENTRIES
                 || Instant::now() > self.deadline
@@ -630,6 +661,7 @@ fn search(files: &Files, p: &Value) -> Result<Value, String> {
     let path = normalize(path)?;
     drop(root.open(&path, true)?);
     let mut search = Search {
+        name: p["root"].as_str().unwrap_or(""),
         root,
         query,
         folded: casefold(query),
@@ -665,7 +697,7 @@ fn lock_mutation<'a>(
     files: &'a Files,
     control: Control<'_>,
 ) -> Result<std::sync::MutexGuard<'a, ()>, String> {
-    if !files.allow_write {
+    if !files.allow_write.load(std::sync::atomic::Ordering::Acquire) {
         return Err("File writes are disabled in this device's configuration".into());
     }
     let Some((deadline, closing)) = control else {
@@ -709,7 +741,7 @@ fn written(path: &str, bytes: &[u8]) -> Value {
     json!({"path":path,"size_bytes":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))})
 }
 fn write(files: &Files, p: &Value, control: Control<'_>) -> Result<Value, String> {
-    if !files.allow_write {
+    if !files.allow_write.load(std::sync::atomic::Ordering::Acquire) {
         return Err("File writes are disabled in this device's configuration".into());
     }
     let content = p
@@ -797,7 +829,7 @@ fn edit(files: &Files, p: &Value, control: Control<'_>) -> Result<Value, String>
     })())
 }
 fn mkdir(files: &Files, p: &Value, control: Control<'_>) -> Result<Value, String> {
-    if !files.allow_write {
+    if !files.allow_write.load(std::sync::atomic::Ordering::Acquire) {
         return Err("File writes are disabled".into());
     }
     let root = root(files, p)?;
@@ -821,7 +853,7 @@ fn move_file(files: &Files, p: &Value, control: Control<'_>) -> Result<Value, St
     };
     let source = move_parameter("source")?;
     let destination = move_parameter("destination")?;
-    if !files.allow_write {
+    if !files.allow_write.load(std::sync::atomic::Ordering::Acquire) {
         return Err("File writes are disabled in this device's configuration".into());
     }
     let root = root(files, p)?;
@@ -842,6 +874,18 @@ pub(super) fn dispatch(
 ) -> Result<Value, String> {
     if !p.is_object() {
         return Err("Parameters must be an object".into());
+    }
+    if p["root"] == "rdh_personal" {
+        for key in ["path", "source", "destination"] {
+            if let Some(path) = p[key].as_str() {
+                check_visible("rdh_personal", path)?
+            }
+        }
+        if let Some(paths) = p["paths"].as_array() {
+            for path in paths {
+                check_visible("rdh_personal", path.as_str().ok_or("Invalid paths")?)?
+            }
+        }
     }
     match operation {
         "read_file" => read(files, p),

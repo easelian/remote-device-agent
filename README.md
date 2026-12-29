@@ -52,11 +52,15 @@ The script selects the latest published release, including prereleases. It verif
 
 ### 2. Pair your device
 
-If you see a directory prompt or pairing code, continue in that terminal. If the Agent did not start, open a new terminal and run `rdh-agent`. You can also use the full path printed by the installer.
+If the Agent is running, keep that terminal open. If the Agent did not start, open a new terminal and run `rdh-agent`. You can also use the full path printed by the installer.
 
-1. Choose a project directory. Press Enter to accept a displayed default. Avoid sharing your home directory or the Agent’s private state.
+1. New pairings use your home directory by default. Check `File roots` in the terminal. File tools exclude top-level dot entries, `Library`, `AppData` and private Agent directories. Only the owner can access personal files. Existing bindings keep their original directories.
 2. Open the printed link if the browser does not open. Sign in and check the device, directory and permissions. **Shared directories limit file tools. If you allow shell access, commands can reach other files with your OS account’s permissions.**
-3. Approve pairing. Leave the Agent running and check that the device is online on the [Devices page](https://rdh.easelian.com/devices).
+3. Review the device and file scope. The default, “View only”, allows reading and searching files. “Manage device” also allows file changes and shell commands. Select “Approve pairing” to confirm. Leave the Agent running.
+
+While the device is online, its owner can open [Devices](https://rdh.easelian.com/devices), select the device and save changes under Permissions without pairing again. Changes take effect when confirmed by the Agent. Members keep their original access limits.
+
+To share an existing project, run `rdh-agent --work-dir "/path/to/project"` before pairing. If pairing has already started or the device is bound, run `rdh-agent unbind` first and wait for it to finish. This stops managed tasks and revokes the old binding. A normal restart keeps the saved folder.
 
 <a name="connect-an-ai-client"></a>
 

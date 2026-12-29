@@ -12,6 +12,16 @@ use crate::storage;
 
 pub const DEFAULT_SERVER: &str = PUBLIC_URL;
 
+/// The member ceiling is captured before the first online change. Older
+/// Agents reject the extra config field instead of silently losing the ceiling.
+#[derive(Clone, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessState {
+    pub revision: String,
+    pub member_write: bool,
+    pub member_shell: bool,
+}
+
 // Deliberately does not implement Debug: this object contains the device token.
 #[derive(Clone, Serialize)]
 pub struct DeviceConfig {
@@ -21,6 +31,8 @@ pub struct DeviceConfig {
     pub device_id: String,
     pub token: String,
     pub roots: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_state: Option<AccessState>,
     pub allow_shell: bool,
     pub allow_write: bool,
     pub shell: String,
@@ -205,6 +217,7 @@ impl DeviceConfig {
             "device_id",
             "token",
             "roots",
+            "access_state",
             "allow_shell",
             "allow_write",
             "shell",
@@ -264,6 +277,11 @@ impl DeviceConfig {
             device_id,
             token,
             roots,
+            access_state: map
+                .get("access_state")
+                .cloned()
+                .map(serde_json::from_value)
+                .transpose()?,
             allow_shell: optional_bool(map, "allow_shell", false)?,
             allow_write: optional_bool(map, "allow_write", false)?,
             shell,

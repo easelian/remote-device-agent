@@ -138,6 +138,7 @@ async fn crashed_binding_recovers_without_repair_and_unbind_keeps_its_intent() {
         token: "isolated-lifecycle-token-for-native-tests-1234".into(),
         roots: local_roots(&[format!("work={}", root.display())]).unwrap(),
         allow_write: false,
+        access_state: None,
         allow_shell: false,
         shell: if cfg!(windows) {
             "powershell.exe"

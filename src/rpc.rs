@@ -1,4 +1,5 @@
 //! Admission and execution live longer than any particular WebSocket session.
+mod access;
 mod activity;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -73,6 +74,7 @@ struct Request {
     deadline: Instant,
     receipt_id: Option<String>,
     browser_principal: Option<Principal>,
+    owner: bool,
 }
 
 pub type ActiveIds = Arc<Mutex<HashSet<String>>>;
@@ -168,6 +170,8 @@ struct Connection {
 pub struct Runtime {
     activity: Option<Arc<activity::Console>>,
     config: DeviceConfig,
+    access: access::Access,
+    pub(crate) access_changed: tokio::sync::watch::Sender<bool>,
     policy: Policy,
     files: Arc<Files>,
     searches: Arc<Searches>,
@@ -316,6 +320,8 @@ impl Runtime {
         receipts.sequence_path = config_path.map(|p| p.with_extension("sequence"));
         Ok(Arc::new(Self {
             activity,
+            access_changed: tokio::sync::watch::channel(false).0,
+            access: access::Access::new(&config, config_path)?,
             mcp: crate::mcp::local::Live::new(&policy, config_path, &config.token)?,
             config,
             policy,
@@ -671,12 +677,29 @@ impl Runtime {
         if crate::online_update::supports_install() {
             operations.extend_from_slice(&["get_agent_update", "update_agent"]);
         }
-        let effective = self.policy.effective_operations(&operations, &self.config);
+        let access = self.access.snapshot();
+        if self.access.path.is_some() {
+            operations.extend_from_slice(&["get_device_access", "set_device_access"]);
+        }
+        let effective = self.policy.effective_operations(&operations, &access);
+        let online_edit = self.access.path.is_some()
+            && ["get_device_access", "set_device_access"]
+                .iter()
+                .all(|op| effective.iter().any(|v| v == op));
+        let write = self
+            .config
+            .roots
+            .keys()
+            .any(|k| !self.policy.readonly_roots.contains(k))
+            && effective
+                .iter()
+                .any(|op| crate::policy::WRITE_OPERATIONS.contains(&op.as_str()));
+        let shell = effective.iter().any(|op| op == "start_process");
         let readonly: Vec<_> = self
             .config
             .roots
             .keys()
-            .filter(|root| !self.config.allow_write || self.policy.readonly_roots.contains(*root))
+            .filter(|root| !write || self.policy.readonly_roots.contains(*root))
             .cloned()
             .collect();
         let protected = self.policy.protected_paths();
@@ -713,7 +736,8 @@ impl Runtime {
             "inherit_env":inherit_env, "local_audit":audit_health, "policy_revision":revision});
         json!({"os":system.os, "release":system.release, "machine":system.machine, "hostname":system.hostname,
             "agent_version":env!("CARGO_PKG_VERSION"), "hardening":hardening, "roots":self.config.roots,
-            "allow_shell":self.config.allow_shell && !PROCESS_OPERATIONS.is_empty(), "allow_write":self.config.allow_write,
+            "allow_shell":shell, "allow_write":write,
+            "device_access": access::Access::summary(&access,write,shell,online_edit),
             "max_processes":self.config.max_processes, "max_process_seconds":self.config.max_process_seconds,
             "shell":self.config.shell, "file_limit_bytes":1024 * 1024,
             "process_output_limit_chars":256 * 1024,
@@ -847,7 +871,26 @@ impl Runtime {
                 "not_sent",
             ));
         }
+        let operation = request.operation.as_str();
+        // Keep a read lease through write/launch. A completed revocation cannot
+        // leave previously queued mutations waiting to start under the old grant.
+        let _lease = if crate::policy::WRITE_OPERATIONS.contains(&operation)
+            || PROCESS_OPERATIONS.contains(&operation)
+            || self.config.roots.contains_key("rdh_personal")
+                && (FILE_OPERATIONS.contains(&operation) || SEARCH_OPERATIONS.contains(&operation))
+                && !request.owner
+        {
+            match self.access.authorize(request) {
+                Ok(lease) => Some(lease),
+                Err(failure) => return Outcome::Failure(failure),
+            }
+        } else {
+            None
+        };
         let result = match request.operation.as_str() {
+            "get_device_access" | "set_device_access" if request.owner => {
+                self.device_access(request)
+            }
             "get_mcp_settings" if request.params == json!({}) => {
                 Ok(self.mcp.read().as_ref().map_or_else(
                     || json!({"revision":null,"writable":false,"services":[]}),
@@ -1196,7 +1239,10 @@ impl Runtime {
             &self.browser_control
         } else if BROWSER_OPERATIONS.contains(&operation) {
             &self.browser_work
-        } else if matches!(operation, "get_mcp_settings" | "set_mcp_settings") {
+        } else if matches!(
+            operation,
+            "get_device_access" | "set_device_access" | "get_mcp_settings" | "set_mcp_settings"
+        ) {
             // Revocation must remain reachable while all ordinary slots are
             // occupied by slow discovery requests. Checks use ordinary slots.
             &self.mcp_control
@@ -1275,6 +1321,7 @@ impl Runtime {
             deadline,
             receipt_id,
             browser_principal,
+            owner: message["device_owner"] == true,
         };
         let response_sender = sender.clone();
         let response_id = id.to_owned();

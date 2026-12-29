@@ -252,6 +252,7 @@ async fn process_rpc_receipts_reconnect_stdin_termination_and_shutdown() {
         device_id: "process-session".into(),
         token: TOKEN.into(),
         roots: local_roots(&[format!("work={}", fixture.0.display())]).unwrap(),
+        access_state: None,
         allow_shell: true,
         allow_write: false,
         shell: if cfg!(windows) {

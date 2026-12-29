@@ -71,6 +71,7 @@ pub struct Processes;
     all(windows, feature = "experimental-windows-processes")
 )))]
 impl Processes {
+    pub(crate) fn set_shell(&self, _: bool) {}
     pub(crate) const TREE_TERMINATION: &str = "unavailable";
 
     pub fn new(
