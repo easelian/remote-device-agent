@@ -135,9 +135,13 @@ Linux 上已绑定 Core 的独立版 `rdh-agent` 默认在同一进程内运行�
 
 公开命令为 `rdh-agent`。原始下载文件名为 `rdh-VERSION-PLATFORM`，Windows 追加 `.exe`，校验文件为 `SHA256SUMS`。npm 启动器调用平台包内部的 `rdh` 或 `rdh.exe`。
 
+[打包工具](../packaging/sfx/build.py) 使用 Node 24 和固定摘要的 Zstandard 源码包。原生 CI 在 Linux 上用 musl、macOS 上用系统编译器、Windows 上用静态 C 运行库构建独立解压程序。Windows 发布版 Agent 也静态链接 C 运行库。CI 拒绝超过 5,000,000 字节的自解压包，并在 PATH 为空时解压，与原始程序逐字节比较。
+
+安装脚本和新版 Agent 根据 `SHA256SUMS` 选择 `.sfx`（Windows 为 `.sfx.exe`），先校验包再解压，校验解压结果后再检查版本。切换到镜像时，两项已知摘要都必须一致。保留原始程序以支持旧客户端和旧版本。旧启动器重启前仍可能下载原始程序。
+
 ## 准备发布
 
-[prepare-release.cjs](../packaging/prepare-release.cjs) 检查八个平台的版本、源码提交、清单、校验和及许可证，汇集原始程序、归档、安装脚本、九个 npm 包与 `SHA256SUMS`。`rdh-agent update` 不依赖额外生成的元数据。
+[prepare-release.cjs](../packaging/prepare-release.cjs) 检查八个平台的版本、源码提交、清单、校验和及许可证，汇集自解压包、原始程序、归档、安装脚本、九个 npm 包与 `SHA256SUMS`。`rdh-agent update` 不依赖额外生成的元数据。
 
 日常推送和 PR 检查 Linux 及受影响平台，浏览器改动运行语义测试，安装与更新改动验证归档往返。定时任务（UTC 18:17）、手动任务、发布、共享构建及未分类变更执行完整回归。推送相对于上次成功的 main 推送计算变更，避免取消旧任务时遗漏检查。
 

@@ -132,6 +132,8 @@ https://rdh.easelian.com/mcp
 
 脚本默认在 Linux 和 macOS 安装到 `$HOME/.local/bin/rdh-agent`，在 Windows 安装到 `%LOCALAPPDATA%\RemoteDeviceAgent\rdh-agent.exe`。已有程序不会被覆盖，请按[更新](#更新)操作。
 
+发布版本提供自解压包时，安装脚本和 `rdh-agent update` 会自动使用它，分别校验下载包和解压后的程序。无需安装解压工具，安装后的 Agent 启动时直接运行。
+
 <details>
 <summary>通过 npm 安装</summary>
 
@@ -178,20 +180,20 @@ POSIX 可用 `RDH_SHELL_RC` 指定 Shell 启动文件，新终端会加载更新
 
 从 RDH 下载的脚本默认也优先查询 GitHub。查询失败后使用 RDH 索引，下载失败后尝试镜像上的同一版本。以下示例在仓库根目录执行。平台命名见[发布产物](docs/maintenance-zhCN.md#发布产物)。
 
-下载目标平台程序及其 `SHA256SUMS`。缺少汇总文件时可使用同目录下文件名带 `.sha256` 后缀的校验文件。在仓库根目录运行以下示例，先替换版本和绝对路径。
+将目标平台的 `.sfx` 或 `.sfx.exe` 与同一版本的 `SHA256SUMS` 放在同一目录。旧版本可使用原始程序和对应的 `SHA256SUMS` 或同名 `.sha256` 文件。请替换示例中的版本和绝对路径。
 
 Linux x64 musl 示例
 
 ```sh
 RDH_INSTALL_DIR=/absolute/new-bin sh packaging/install.sh \
-  --offline /absolute/artifacts/rdh-VERSION-linux-x64-musl --no-start
+  --offline /absolute/artifacts/rdh-VERSION-linux-x64-musl.sfx --no-start
 ```
 
 GNU Linux 加 `--libc gnu`，macOS 使用对应的 `darwin` 文件名。以下是 Windows x64 示例。
 
 ```powershell
 $env:RDH_INSTALL_DIR = 'C:\Path\NewInstall'
-.\packaging\install.ps1 -Offline 'C:\Artifacts\rdh-VERSION-win32-x64.exe' -NoStart
+.\packaging\install.ps1 -Offline 'C:\Artifacts\rdh-VERSION-win32-x64.sfx.exe' -NoStart
 ```
 
 HTTPS 镜像使用 `--version VERSION --base HTTPS_URL` 或 `-Version VERSION -Base HTTPS_URL`。下载及重定向要求 HTTPS。安装前会检查文件名、大小、SHA-256 和版本。来自同一来源的校验值可验证内容一致性，仍需信任产物来源。

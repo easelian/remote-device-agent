@@ -43,7 +43,8 @@ function fixture(temp) {
     fs.writeFileSync(path.join(tree, 'manifest.json'), JSON.stringify(manifest));
     const raw = `${base}${binary.endsWith('.exe') ? '.exe' : ''}`;
     const archive = `${base}${binary.endsWith('.exe') ? '.zip' : '.tar.gz'}`;
-    for (const [name, data] of [[raw, bytes], [archive, Buffer.from('synthetic archive')]]) {
+    const packed = base + (binary.endsWith('.exe') ? '.sfx.exe' : '.sfx');
+    for (const [name, data] of [[raw, bytes], [archive, Buffer.from('synthetic archive')], [packed, Buffer.from('sfx')]]) {
       fs.writeFileSync(path.join(dir, name), data);
       fs.writeFileSync(path.join(dir, `${name}.sha256`), `${digest(data)}  ${name}\n`);
     }
@@ -65,7 +66,7 @@ test('assembles eight checked inputs and rejects tampering or missing targets', 
     assert.equal(first.status, 0, first.stderr);
     const out = path.join(temp, 'ok');
     const outputNames = fs.readdirSync(out).sort();
-    assert.equal(outputNames.length, 29);
+    assert.equal(outputNames.length, 37);
     assert.ok(outputNames.includes('SHA256SUMS'));
     assert.ok(!outputNames.some((name) => name.endsWith('.sha256')));
     for (const name of ['install.sh', 'install.ps1']) {
@@ -110,6 +111,12 @@ test('assembles eight checked inputs and rejects tampering or missing targets', 
     }
     assert.equal(channel.platforms['linux-x64-gnu'].format, 'native-binary');
     const tree = path.join(inputs, 'native-development-x86_64-unknown-linux-gnu', 'verified', `rdh-${version}-linux-x64-gnu`);
+    const packed = path.join(path.dirname(path.dirname(tree)), path.basename(tree) + '.sfx');
+    fs.truncateSync(packed, 5_000_001);
+    const oversized = run(inputs, path.join(temp, 'oversized'), temp);
+    assert.notEqual(oversized.status, 0);
+    assert.match(oversized.stderr, /invalid self-extracting package size/);
+    fs.writeFileSync(packed, 'sfx');
     fs.writeFileSync(path.join(tree, 'rdh-agent'), 'tampered');
     const bad = run(inputs, path.join(temp, 'bad'), temp);
     assert.notEqual(bad.status, 0);

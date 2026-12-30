@@ -14,7 +14,7 @@ rdh_no_modify_path=${RDH_NO_MODIFY_PATH:-0}
 usage() {
     cat <<'USAGE'
 usage: install.sh [--version VERSION] [--base HTTPS_URL|DIRECTORY]
-                  [--offline BINARY] [--libc musl|gnu] [--no-start] [--no-modify-path]
+                  [--offline PACKAGE_OR_BINARY] [--libc musl|gnu] [--no-start] [--no-modify-path]
 
 Install the newest published release (including prereleases) as
 $HOME/.local/bin/rdh-agent, verify its SHA256SUMS entry and version, and launch rdh-agent.
@@ -61,6 +61,7 @@ esac
 if [ -n "$rdh_offline" ]; then
     case $rdh_offline in /*) ;; *) die '--offline requires an absolute path' ;; esac
     rdh_name=${rdh_offline##*/}
+    rdh_name=${rdh_name%.sfx}
     rdh_detected=${rdh_name#rdh-}
     rdh_detected=${rdh_detected%-$rdh_platform}
     [ "$rdh_name" = "rdh-$rdh_detected-$rdh_platform" ] || die 'offline binary name does not match this platform'
@@ -128,9 +129,10 @@ fetch() {
             fi
             rdh_fetch_limit=65536
             set --
-            if [ "$rdh_fetch_name" = "$rdh_name" ]; then
+            if [ "$rdh_fetch_name" = "$rdh_name" ] || [ "$rdh_fetch_name" = "$rdh_name.sfx" ]; then
                 rdh_fetch_timeout=300
                 rdh_fetch_limit=134217728
+                if [ "$rdh_fetch_name" = "$rdh_name.sfx" ]; then rdh_fetch_limit=5000000; fi
                 if [ "$rdh_primary" = 1 ]; then
                     rdh_fetch_timeout=120
                     set -- --speed-time 15 --speed-limit 1024
@@ -161,14 +163,39 @@ fetch_release() {
         fetch "$rdh_name.sha256" "$rdh_checksum_part" || return
     fi
     mv "$rdh_checksum_part" "$rdh_temporary/checksum" || return
-    fetch "$rdh_name" "$rdh_temporary/$rdh_name"
+    select_asset
+    fetch "$rdh_asset" "$rdh_temporary/$rdh_asset"
 }
-expected_hash() {
-    [ "$(wc -c < "$1")" -le 65536 ] || die 'checksum record is too large'
-    LC_ALL=C awk -v name="$rdh_name" '
-        NF != 2 || length($1) != 64 || $1 ~ /[^0-9a-f]/ { invalid=1 }
-        $2 == name { count++; hash=$1 }
-        END { if (invalid || count != 1) exit 1; print hash }' "$1"
+select_asset() {
+    rdh_record=$rdh_temporary/checksum
+    [ "$(wc -c < "$rdh_record")" -le 65536 ] || die 'checksum record is too large'
+    # Bind both hashes to the same release. Never silently switch to a raw
+    # download when a package is advertised but unavailable.
+    rdh_hashes=$(LC_ALL=C awk -v name="$rdh_name" '
+        { sub(/\r$/, "") }
+        NF != 2 || length($1) != 64 || $1 ~ /[^0-9a-f]/ || $0 != $1 "  " $2 { invalid=1 }
+        $2 == name { raw++; hash=$1 }
+        $2 == name ".sfx" { packed++; package=$1 }
+        END { if (invalid || raw != 1 || packed > 1) exit 1; print hash ":" package }' "$rdh_record") || die 'invalid checksum record'
+    [ -z "$rdh_github_hash" ] || [ "$rdh_github_hash" = "$rdh_hashes" ] || die 'mirror checksum differs from GitHub'
+    rdh_expected=${rdh_hashes%:*}
+    rdh_package_hash=${rdh_hashes#*:}
+    rdh_asset=$rdh_name
+    if [ -n "$rdh_offline" ]; then
+        rdh_asset=${rdh_offline##*/}
+    elif [ -n "$rdh_package_hash" ]; then
+        rdh_asset=$rdh_name.sfx
+    fi
+}
+verify_hash() {
+    if have sha256sum; then
+        rdh_actual=$(sha256sum "$1")
+    elif have shasum; then
+        rdh_actual=$(shasum -a 256 "$1")
+    else
+        die 'sha256sum or shasum is required'
+    fi
+    [ "${rdh_actual%% *}" = "$2" ] || die "$3 checksum mismatch"
 }
 rdh_github_hash=
 if [ -n "$rdh_offline" ]; then
@@ -178,31 +205,29 @@ if [ -n "$rdh_offline" ]; then
     else
         cp "$rdh_offline.sha256" "$rdh_temporary/checksum"
     fi
-    cp "$rdh_offline" "$rdh_temporary/$rdh_name"
+    select_asset
+    cp "$rdh_offline" "$rdh_temporary/$rdh_asset"
 elif [ "$rdh_primary" = 0 ]; then
     fetch_release || die 'download failed for the selected release'
 elif ! fetch_release; then
     if [ -f "$rdh_temporary/checksum" ]; then
-        rdh_github_hash=$(expected_hash "$rdh_temporary/checksum") || die 'invalid GitHub checksum record'
+        rdh_github_hash=$rdh_hashes
     fi
-    rm -f "$rdh_temporary/checksum" "$rdh_temporary/checksum.part" "$rdh_temporary/$rdh_name"
+    rm -f "$rdh_temporary/checksum" "$rdh_temporary/checksum.part" "$rdh_temporary/$rdh_name" "$rdh_temporary/$rdh_name.sfx"
     printf 'GitHub download failed. Trying Remote Device Hub for %s.\n' "$rdh_version" >&2
     rdh_primary=0
     rdh_base=$rdh_mirror_base
     fetch_release || die 'Remote Device Hub download failed for the selected release'
 fi
-[ "$(wc -c < "$rdh_temporary/$rdh_name")" -le 134217728 ] || die 'native executable is too large'
-rdh_expected=$(expected_hash "$rdh_temporary/checksum") || die 'invalid checksum record'
-[ -z "$rdh_github_hash" ] || [ "$rdh_github_hash" = "$rdh_expected" ] || die 'mirror checksum differs from GitHub'
-if have sha256sum; then
-    rdh_actual=$(sha256sum "$rdh_temporary/$rdh_name")
-elif have shasum; then
-    rdh_actual=$(shasum -a 256 "$rdh_temporary/$rdh_name")
-else
-    die 'sha256sum or shasum is required'
+if [ "$rdh_asset" = "$rdh_name.sfx" ]; then
+    rdh_package=$rdh_temporary/$rdh_asset
+    [ "$(wc -c < "$rdh_package")" -le 5000000 ] || die 'Agent package exceeds 5 MB'
+    verify_hash "$rdh_package" "$rdh_package_hash" 'Agent package'
+    chmod 700 "$rdh_package"
+    "$rdh_package" --extract > "$rdh_temporary/$rdh_name" || die 'Agent extraction failed'
 fi
-rdh_actual=${rdh_actual%% *}
-[ "$rdh_actual" = "$rdh_expected" ] || die 'native executable checksum mismatch'
+[ "$(wc -c < "$rdh_temporary/$rdh_name")" -le 134217728 ] || die 'native executable is too large'
+verify_hash "$rdh_temporary/$rdh_name" "$rdh_expected" 'native executable'
 chmod 700 "$rdh_temporary/$rdh_name"
 rdh_reported=$("$rdh_temporary/$rdh_name" --version) || die 'native executable self-check failed'
 [ "$rdh_reported" = "$rdh_version" ] || die 'native executable version mismatch'

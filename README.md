@@ -133,6 +133,8 @@ Choose your device in [Devices](https://rdh.easelian.com/devices) and open **MCP
 
 The scripts install `$HOME/.local/bin/rdh-agent` on Linux and macOS or `%LOCALAPPDATA%\RemoteDeviceAgent\rdh-agent.exe` on Windows. They preserve existing commands. For an existing installation, see [Update](#update).
 
+When the release includes a self-extracting download, the scripts and `rdh-agent update` use it automatically. They verify both the package and the extracted executable. No decompression utility is required. The installed Agent runs directly.
+
 <details>
 <summary>Use npm instead of the script</summary>
 
@@ -182,15 +184,15 @@ On POSIX, `RDH_SHELL_RC` selects a shell startup file. Open a new terminal to lo
 
 Even if you download the script from RDH, it normally queries GitHub first. If lookup fails it checks the RDH index. If a download fails it tries the same version on the mirror. Run the examples from the repository root. See [Release artifacts](docs/maintenance.md#release-artifacts) for platform names.
 
-Obtain the binary for the intended platform together with its `SHA256SUMS` file.
-A per-binary sibling `.sha256` is accepted when `SHA256SUMS` is absent. Replace the
-version and absolute paths below with the actual artifact and destination.
+Save the appropriate `.sfx` or `.sfx.exe` and the same release's `SHA256SUMS` in one directory.
+For older releases, use the raw executable and its `SHA256SUMS` or adjacent `.sha256` file.
+Replace the version and absolute paths in the examples below.
 
 For Linux x64 musl:
 
 ```sh
 RDH_INSTALL_DIR=/absolute/new-bin sh packaging/install.sh \
-  --offline /absolute/artifacts/rdh-VERSION-linux-x64-musl --no-start
+  --offline /absolute/artifacts/rdh-VERSION-linux-x64-musl.sfx --no-start
 ```
 
 For a GNU Linux binary, add `--libc gnu`. On macOS use the matching `darwin`
@@ -198,7 +200,7 @@ filename. For Windows x64:
 
 ```powershell
 $env:RDH_INSTALL_DIR = 'C:\Path\NewInstall'
-.\packaging\install.ps1 -Offline 'C:\Artifacts\rdh-VERSION-win32-x64.exe' -NoStart
+.\packaging\install.ps1 -Offline 'C:\Artifacts\rdh-VERSION-win32-x64.sfx.exe' -NoStart
 ```
 
 For an HTTPS mirror, use `--version VERSION --base HTTPS_URL` or

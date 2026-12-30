@@ -84,7 +84,10 @@ try {
     equal(manifest.binary.sha256, rawHash, `${platform}: binary digest differs from manifest`);
     equal(manifest.binary.bytes, fs.statSync(raw).size, `${platform}: binary size differs from manifest`);
     equal(sha(path.join(tree, binaryName)), rawHash, `${platform}: extracted executable differs`);
-    for (const name of [rawName, archiveName]) {
+    const packageName = base + (binaryName.endsWith('.exe') ? '.sfx.exe' : '.sfx');
+    const packageSize = fs.statSync(path.join(dir, packageName)).size;
+    if (!packageSize || packageSize > 5_000_000) fail(`${platform}: invalid self-extracting package size`);
+    for (const name of [rawName, archiveName, packageName]) {
       const file = path.join(dir, name);
       const expected = `${sha(file)}  ${name}\n`;
       equal(fs.readFileSync(`${file}.sha256`, 'utf8'), expected, `${platform}: invalid checksum for ${name}`);

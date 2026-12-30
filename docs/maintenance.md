@@ -154,11 +154,15 @@ Archives include the executable, provenance and dependency licenses. Match the t
 
 The public command is `rdh-agent`. Raw downloads use `rdh-VERSION-PLATFORM` with `.exe` on Windows. Verify against `SHA256SUMS`. The npm launcher invokes the internal `rdh` or `rdh.exe` file in its platform package.
 
+The [package builder](../packaging/sfx/build.py) uses Node 24 and a pinned Zstandard source archive. Native CI builds a standalone decoder with musl on Linux, the system compiler on macOS and the static CRT on Windows. Windows release builds also link the Agent's CRT statically. CI rejects packages over 5,000,000 bytes and checks that extraction with an empty PATH reproduces the exact executable.
+
+Scripts and updated Agents select `.sfx` (Windows `.sfx.exe`) from `SHA256SUMS`, verify the package before execution and verify the output before checking its version. A mirror must match both known digests. Keep the raw asset for old clients and releases. An older launcher may still fetch the raw file until restarted.
+
 ## Prepare a release
 
 [prepare-release.cjs](../packaging/prepare-release.cjs) assembles the eight native
 platform artifacts after checking their versions, source commits, inventories,
-checksums and licenses. It includes raw binaries, archives, bootstrap scripts,
+checksums and licenses. It includes self-extracting packages, raw binaries, archives, bootstrap scripts,
 nine npm tarballs and `SHA256SUMS`. Additional generated metadata is not the source
 used by `rdh-agent update`.
 

@@ -9,11 +9,9 @@ use std::{
     time::Duration,
 };
 
-#[cfg(not(all(windows, feature = "experimental-windows-processes")))]
 use std::process::Stdio;
 
 use sha2::{Digest, Sha256};
-#[cfg(not(all(windows, feature = "experimental-windows-processes")))]
 use tokio::io::AsyncReadExt;
 use url::Url;
 
@@ -311,7 +309,7 @@ async fn download_release(
     version: &str,
     name: &str,
     use_mirror: bool,
-) -> Result<(Vec<u8>, String)> {
+) -> Result<(Vec<u8>, Assets)> {
     let mut github_hash = None;
     if !use_mirror {
         let sums = github
@@ -319,15 +317,10 @@ async fn download_release(
             .await;
         let error = match sums {
             Ok(sums) => {
-                let expected = checksum(&sums, name)?;
+                let expected = Assets::parse(&sums, name)?;
+                let (file, limit) = expected.download(name);
                 match github
-                    .asset(
-                        network,
-                        version,
-                        name,
-                        MAX_BINARY_BYTES as usize,
-                        GITHUB_BINARY_TIMEOUT,
-                    )
+                    .asset(network, version, file, limit, GITHUB_BINARY_TIMEOUT)
                     .await
                 {
                     Ok(binary) => return Ok((binary, expected)),
@@ -346,43 +339,89 @@ async fn download_release(
     let sums = mirror
         .asset(network, version, "SHA256SUMS", 65536, CHECKSUM_TIMEOUT)
         .await?;
-    let expected = checksum(&sums, name)?;
+    let expected = Assets::parse(&sums, name)?;
+    let (file, limit) = expected.download(name);
     if github_hash.is_some_and(|hash| hash != expected) {
         return Err(Error::message(
             "Easelian mirror checksum differs from GitHub",
         ));
     }
     let binary = mirror
-        .asset(
-            network,
-            version,
-            name,
-            MAX_BINARY_BYTES as usize,
-            MIRROR_BINARY_TIMEOUT,
-        )
+        .asset(network, version, file, limit, MIRROR_BINARY_TIMEOUT)
         .await?;
     Ok((binary, expected))
 }
 
-fn checksum(bytes: &[u8], name: &str) -> Result<String> {
-    let text = std::str::from_utf8(bytes).map_err(|_| Error::message("Invalid checksum record"))?;
-    let mut selected = None;
-    for line in text.lines() {
-        let Some((digest, file)) = line.split_once("  ") else {
-            return Err(Error::message("Invalid checksum record"));
+// Older manifests only list the raw executable. With a package, pin both
+// digests before switching sources so a mirror cannot downgrade the transfer.
+#[derive(Debug, PartialEq)]
+struct Assets {
+    raw: String,
+    package: Option<(String, String)>,
+}
+
+const MAX_PACKAGE: usize = 5_000_000;
+
+impl Assets {
+    fn parse(bytes: &[u8], name: &str) -> Result<Self> {
+        let package_name = match name.strip_suffix(".exe") {
+            Some(base) => format!("{base}.sfx.exe"),
+            None => format!("{name}.sfx"),
         };
-        if digest.len() != 64
-            || !digest
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(Error::message("Invalid checksum record"));
+        let mut raw = None;
+        let mut package = None;
+        let text =
+            std::str::from_utf8(bytes).map_err(|_| Error::message("Invalid checksum record"))?;
+        for line in text.lines() {
+            let Some((digest, file)) = line.split_once("  ") else {
+                return Err(Error::message("Invalid checksum record"));
+            };
+            if digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || file.is_empty()
+                || file.bytes().any(|b| b.is_ascii_whitespace())
+            {
+                return Err(Error::message("Invalid checksum record"));
+            }
+            let slot = if file == name {
+                &mut raw
+            } else if file == package_name {
+                &mut package
+            } else {
+                continue;
+            };
+            if slot.replace(digest.to_owned()).is_some() {
+                return Err(Error::message("Duplicate checksum record"));
+            }
         }
-        if file == name && selected.replace(digest.to_owned()).is_some() {
-            return Err(Error::message("Duplicate checksum record"));
+        Ok(Self {
+            raw: raw.ok_or_else(|| Error::message("Release has no checksum for this platform"))?,
+            package: package.map(|hash| (package_name, hash)),
+        })
+    }
+
+    fn download<'a>(&'a self, name: &'a str) -> (&'a str, usize) {
+        match &self.package {
+            Some((file, _)) => (file, MAX_PACKAGE),
+            None => (name, MAX_BINARY_BYTES as usize),
         }
     }
-    selected.ok_or_else(|| Error::message("Release has no checksum for this platform"))
+
+    async fn unpack(&self, target: &Path, bytes: Vec<u8>) -> Result<Vec<u8>> {
+        let Some((_, expected)) = &self.package else {
+            return Ok(bytes);
+        };
+        if bytes.len() > MAX_PACKAGE {
+            return Err(Error::message("Agent package exceeds 5 MB"));
+        }
+        // stage verifies SHA-256 before creating an executable. The helper takes
+        // no paths, writes only to stdout and never runs the embedded Agent.
+        let package = stage(target, &bytes, expected)?;
+        eprintln!("Extracting verified Agent package...");
+        run_candidate(&package.0, "--extract", &bytes, MAX_BINARY_BYTES).await
+    }
 }
 
 struct Candidate(PathBuf);
@@ -408,7 +447,7 @@ fn stage_with(
         .parent()
         .ok_or_else(|| Error::message("Executable has no parent directory"))?;
     let path = parent.join(format!(
-        ".rdh-update-{}{}",
+        ".rdh-stage-{}{}",
         crate::random::hex_token::<16>()?,
         if cfg!(windows) { ".exe" } else { "" }
     ));
@@ -465,9 +504,37 @@ async fn validate_version(candidate: &Path, version: &str, _bytes: &[u8]) -> Res
 
 #[cfg(not(all(windows, feature = "experimental-windows-processes")))]
 async fn validate_version(candidate: &Path, version: &str, bytes: &[u8]) -> Result<()> {
+    let output = run_candidate(candidate, "--version", bytes, 1024).await?;
+    if std::str::from_utf8(&output).map(str::trim) != Ok(version) {
+        return Err(Error::message(
+            "Update executable version mismatch or self-check failed",
+        ));
+    }
+    Ok(())
+}
+
+async fn run_candidate(
+    candidate: &Path,
+    argument: &str,
+    bytes: &[u8],
+    limit: u64,
+) -> Result<Vec<u8>> {
     let mut command = tokio::process::Command::new(candidate);
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    if argument == "--extract" {
+        command.env_clear();
+        #[cfg(windows)]
+        {
+            for key in ["SystemRoot", "WINDIR"] {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
+                }
+            }
+        }
+    }
     command
-        .arg("--version")
+        .arg(argument)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -494,26 +561,27 @@ async fn validate_version(candidate: &Path, version: &str, bytes: &[u8]) -> Resu
             Err(error) => return Err(error.into()),
         }
     };
-    let mut stdout = child.stdout.take().expect("piped stdout").take(1025);
+    let mut stdout = child.stdout.take().expect("piped stdout").take(limit + 1);
     let check = async {
-        let mut bytes = Vec::new();
-        stdout.read_to_end(&mut bytes).await?;
-        if bytes.len() > 1024 {
+        let mut output = Vec::new();
+        stdout.read_to_end(&mut output).await?;
+        if output.len() as u64 > limit {
+            return Err(Error::message("Update executable output is too large"));
+        }
+        if !child.wait().await?.success() {
             return Err(Error::message(
-                "Update executable version output is too large",
+                "Agent package extraction or self-check failed",
             ));
         }
-        let status = child.wait().await?;
-        if !status.success() || std::str::from_utf8(&bytes).ok().map(str::trim) != Some(version) {
-            return Err(Error::message(
-                "Update executable version mismatch or self-check failed",
-            ));
-        }
-        Ok(())
+        Ok(output)
     };
-    tokio::time::timeout(Duration::from_secs(15), check)
-        .await
-        .map_err(|_| Error::message("Update executable self-check timed out"))?
+    match tokio::time::timeout(Duration::from_secs(15), check).await {
+        Ok(Ok(output)) => Ok(output),
+        failed => {
+            let _ = child.kill().await;
+            failed.unwrap_or_else(|_| Err(Error::message("Update executable timed out")))
+        }
+    }
 }
 
 #[cfg(all(windows, feature = "experimental-windows-private-storage"))]
@@ -798,7 +866,7 @@ pub(crate) async fn prepare(
         "rdh-{version}-{platform}{}",
         if cfg!(windows) { ".exe" } else { "" }
     );
-    let (bytes, expected) =
+    let (bytes, assets) =
         download_release(&network, &github, &mirror, &version, &name, use_mirror).await?;
     if let Some(p) = progress {
         p.report(
@@ -809,6 +877,8 @@ pub(crate) async fn prepare(
         );
     }
     eprintln!("Verifying SHA-256 and Agent version {version}...");
+    let bytes = assets.unpack(target, bytes).await?;
+    let expected = assets.raw;
     let candidate = stage(target, &bytes, &expected)?;
     validate_version(&candidate.0, &version, &bytes).await?;
     Ok(Some(PreparedUpdate {
@@ -871,6 +941,65 @@ pub async fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn package_selection_requires_one_raw_and_one_matching_package_digest() {
+        for (name, packed) in [
+            ("linux", "linux.sfx"),
+            ("darwin", "darwin.sfx"),
+            ("win.exe", "win.sfx.exe"),
+        ] {
+            let raw = format!("{}  {name}\r\n", "a".repeat(64));
+            let record = format!("{}  {packed}\n", "b".repeat(64));
+            let legacy = Assets::parse(raw.as_bytes(), name).unwrap();
+            assert_eq!(legacy.download(name), (name, MAX_BINARY_BYTES as usize));
+            let manifest = format!("{record}{raw}");
+            let selected = Assets::parse(manifest.as_bytes(), name).unwrap();
+            assert_eq!(selected.download(name), (packed, 5_000_000));
+            assert_ne!(selected, legacy);
+            for bad in [
+                record.clone(),
+                format!("{manifest}{record}"),
+                format!("{manifest}{raw}"),
+                format!("{raw}bad  {packed}\n"),
+            ] {
+                assert!(Assets::parse(bad.as_bytes(), name).is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn mirror_cannot_remove_or_change_an_advertised_package() {
+        let raw = format!("{}  agent.exe\n", "a".repeat(64));
+        let sums = format!("{raw}{}  agent.sfx.exe\n", "b".repeat(64));
+        for mirror_sums in [
+            raw.clone(),
+            format!("{raw}{}  agent.sfx.exe\n", "c".repeat(64)),
+        ] {
+            let (url, server) = update_fixture(vec![
+                ("/github/v1.0.0/SHA256SUMS", 200, sums.as_bytes().to_vec()),
+                ("/github/v1.0.0/agent.sfx.exe", 504, Vec::new()),
+                ("/mirror/v1.0.0/SHA256SUMS", 200, mirror_sums.into_bytes()),
+            ])
+            .await;
+            let github = ReleaseSource {
+                progress: None,
+                index: "",
+                base: &format!("{url}/github"),
+            };
+            let mirror = ReleaseSource {
+                progress: None,
+                index: "",
+                base: &format!("{url}/mirror"),
+            };
+            let network = Network::new(None, None, "", None).unwrap();
+            let error = download_release(&network, &github, &mirror, "1.0.0", "agent.exe", false)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("checksum differs from GitHub"));
+            server.await.unwrap();
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -940,10 +1069,10 @@ mod tests {
             assert!(release_version(value).is_err());
         }
         let record = format!("{}  rdh-agent\n", "a".repeat(64));
-        assert!(checksum(record.as_bytes(), "other").is_err());
-        assert!(checksum(format!("{record}{record}").as_bytes(), "rdh-agent").is_err());
+        assert!(Assets::parse(record.as_bytes(), "other").is_err());
+        assert!(Assets::parse(format!("{record}{record}").as_bytes(), "rdh-agent").is_err());
         assert_eq!(
-            checksum(record.as_bytes(), "rdh-agent").unwrap(),
+            Assets::parse(record.as_bytes(), "rdh-agent").unwrap().raw,
             "a".repeat(64)
         );
     }
@@ -1048,7 +1177,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(data, binary);
-        assert_eq!(hash, digest);
+        assert_eq!(hash.raw, digest);
         server.await.unwrap();
     }
 
@@ -1102,7 +1231,16 @@ mod tests {
             let result =
                 download_release(&network, &github, &mirror, "0.9.0-rc.11", name, false).await;
             if matching {
-                assert_eq!(result.unwrap(), (binary.to_vec(), digest.clone()));
+                assert_eq!(
+                    result.unwrap(),
+                    (
+                        binary.to_vec(),
+                        Assets {
+                            raw: digest.clone(),
+                            package: None
+                        }
+                    )
+                );
             } else {
                 assert!(
                     result

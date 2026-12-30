@@ -81,6 +81,9 @@ jobs:
         shell: bash
     env:
       RUSTUP_TOOLCHAIN: 1.93.0
+      # The installer and updater must work without an external VC redistributable.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+      CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
       - name: Preserve LF line endings on Windows
         if: runner.os == 'Windows'
@@ -89,7 +92,7 @@ jobs:
         with:
           fetch-depth: 0
       - uses: actions/setup-node@v6
-        if: endsWith(matrix.target, '-linux-gnu')
+        if: needs.plan.outputs.archive == 'true' || endsWith(matrix.target, '-linux-gnu')
         with:
           node-version: '24'
           package-manager-cache: false
@@ -119,7 +122,7 @@ jobs:
           rustup toolchain install 1.93.0 --profile minimal --component rustfmt --component clippy --target "$RDH_TARGET"
           rustc +1.93.0 -vV
       - name: Install musl tools
-        if: endsWith(matrix.target, '-linux-musl')
+        if: contains(matrix.target, '-linux-')
         env:
           RDH_TARGET: ${{ matrix.target }}
         run: |
@@ -194,6 +197,18 @@ jobs:
           artifact="$(cd "${extracted[0]}" && pwd -P)"
           if [[ "$RUNNER_OS" == Windows ]]; then artifact="$(cygpath -w "$artifact")"; fi
           printf 'RDH_NATIVE_ARTIFACT_DIR=%s\n' "$artifact" >> "$GITHUB_ENV"
+      - name: Build and verify the self-extracting download
+        if: steps.native_artifacts.outcome == 'success'
+        run: |
+          artifacts="$RUNNER_TEMP/rdh-native-artifacts"
+          extracted=("$artifacts"/verified/*)
+          raw="$artifacts/${extracted[0]##*/}"
+          python=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then raw+=.exe; python=python; fi
+          curl -fsSL --retry 3 --max-time 120 -o "$RUNNER_TEMP/zstd.tar.gz" \
+            https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz
+          "$python" packaging/sfx/build.py "$raw" "$RUNNER_TEMP/zstd.tar.gz"
+
       - name: Check the Linux GNU release binary's glibc baseline
         if: steps.native_artifacts.outcome == 'success' && endsWith(matrix.target, '-linux-gnu')
         run: |

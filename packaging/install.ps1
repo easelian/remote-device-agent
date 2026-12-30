@@ -13,7 +13,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($Help) {
     Write-Output @'
-usage: install.ps1 [-Version VERSION] [-Base HTTPS_URL|DIRECTORY] [-Offline BINARY]
+usage: install.ps1 [-Version VERSION] [-Base HTTPS_URL|DIRECTORY] [-Offline PACKAGE_OR_BINARY]
                   [-Update | -Force] [-NoStart] [-NoModifyPath]
 
 Install the newest published release (including prereleases) as
@@ -111,7 +111,7 @@ $Version = $Version -replace '^v', ''
 if ($Offline) {
     if (![IO.Path]::IsPathRooted($Offline)) { throw '-Offline requires an absolute path.' }
     $rdhName = [IO.Path]::GetFileName($Offline)
-    $rdhMatch = [regex]::Match($rdhName, ('^rdh-(.+)-' + [regex]::Escape($rdhPlatform) + '\.exe$'))
+    $rdhMatch = [regex]::Match($rdhName, ('^rdh-(.+)-' + [regex]::Escape($rdhPlatform) + '(\.sfx)?\.exe$'))
     if (!$rdhMatch.Success) { throw 'Offline binary name does not match this platform.' }
     $rdhDetected = $rdhMatch.Groups[1].Value
     if ($Version -and $Version -ne $rdhDetected) { throw 'Offline version differs from -Version.' }
@@ -183,6 +183,7 @@ if (!$Base) {
     }
 }
 $rdhName = "rdh-$Version-$rdhPlatform.exe"
+$rdhPackageName = "rdh-$Version-$rdhPlatform.sfx.exe"
 $rdhTemporary = Join-Path ([IO.Path]::GetTempPath()) ('rdh-install-' + [Guid]::NewGuid().ToString('N'))
 $rdhIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $rdhAcl = [Security.AccessControl.DirectorySecurity]::new()
@@ -190,20 +191,23 @@ $rdhAcl.SetOwner($rdhIdentity.User)
 $rdhAcl.SetAccessRuleProtection($true, $false)
 $rdhAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
     $rdhIdentity.User, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
-$rdhDirectory = [IO.DirectoryInfo]::new($rdhTemporary)
-if ($PSVersionTable.PSEdition -eq 'Core') {
-    [IO.FileSystemAclExtensions]::Create($rdhDirectory, $rdhAcl)
-} else {
-    $rdhDirectory.Create($rdhAcl)
+function New-PrivateDirectory([string]$Path) {
+    $rdhDirectory = [IO.DirectoryInfo]::new($Path)
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        [IO.FileSystemAclExtensions]::Create($rdhDirectory, $rdhAcl)
+    } else {
+        $rdhDirectory.Create($rdhAcl)
+    }
 }
+New-PrivateDirectory $rdhTemporary
 function Fetch-Native([string]$Source, [bool]$Primary, [string]$Name, [string]$Destination) {
     if ($Source -match '^https://') {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
         $rdhUri = [Uri]::new($Source.TrimEnd('/') + '/' + $Name)
         $rdhFileLimit = 65536
         $rdhTimeout = 20000
-        if ($Name -eq $rdhName) {
-            $rdhFileLimit = 134217728
+        if ($Name -eq $rdhName -or $Name -eq $rdhPackageName) {
+            $rdhFileLimit = if ($Name -eq $rdhPackageName) { 5000000 } else { 134217728 }
             $rdhTimeout = if ($Primary) { 120000 } else { 300000 }
         }
         $rdhClock = [Diagnostics.Stopwatch]::StartNew()
@@ -232,7 +236,7 @@ function Fetch-Native([string]$Source, [bool]$Primary, [string]$Name, [string]$D
                 if ($rdhStatus -ne 200) { throw "Download returned HTTP $rdhStatus." }
                 $rdhInput = $rdhResponse.GetResponseStream()
                 $rdhOutput = [IO.File]::Open($Destination, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
-                $rdhShowProgress = $Name -eq $rdhName
+                $rdhShowProgress = $Name -eq $rdhName -or $Name -eq $rdhPackageName
                 $rdhProgressClock = [Diagnostics.Stopwatch]::StartNew()
                 $rdhProgressAt = -200L
                 if ($rdhShowProgress) { Write-Host "Downloading Remote Device Hub $Version ($rdhPlatform)..." }
@@ -281,16 +285,20 @@ function Fetch-Native([string]$Source, [bool]$Primary, [string]$Name, [string]$D
 function Get-ExpectedHash([string]$Checksum) {
     if ((Get-Item -LiteralPath $Checksum).Length -gt 65536) { throw 'Checksum record is too large.' }
     $rdhExpected = $null
+    $rdhPacked = $null
     foreach ($rdhLine in [IO.File]::ReadAllLines($Checksum)) {
-        $rdhMatch = [regex]::Match($rdhLine, '\A([0-9a-f]{64})  ([^\r\n]+)\z')
+        $rdhMatch = [regex]::Match($rdhLine, '\A([0-9a-f]{64})  (\S+)\z')
         if (!$rdhMatch.Success) { throw 'Invalid checksum record.' }
         if ($rdhMatch.Groups[2].Value -ceq $rdhName) {
             if ($null -ne $rdhExpected) { throw 'Duplicate checksum record.' }
             $rdhExpected = $rdhMatch.Groups[1].Value
+        } elseif ($rdhMatch.Groups[2].Value -ceq $rdhPackageName) {
+            if ($null -ne $rdhPacked) { throw 'Duplicate package checksum record.' }
+            $rdhPacked = $rdhMatch.Groups[1].Value
         }
     }
     if ($null -eq $rdhExpected) { throw 'Invalid checksum record.' }
-    return $rdhExpected
+    return @{ Raw = $rdhExpected; Packed = $rdhPacked }
 }
 function Fetch-Release([string]$Source, [bool]$Primary, [string]$Checksum, [string]$Binary) {
     $rdhChecksumPart = $Checksum + '.part'
@@ -303,11 +311,44 @@ function Fetch-Release([string]$Source, [bool]$Primary, [string]$Checksum, [stri
         Fetch-Native $Source $Primary ($rdhName + '.sha256') $rdhChecksumPart
     }
     [IO.File]::Move($rdhChecksumPart, $Checksum)
-    Fetch-Native $Source $Primary $rdhName $Binary
+    $hashes = Get-ExpectedHash $Checksum
+    if ($rdhGitHubHash -and ($rdhGitHubHash.Raw -cne $hashes.Raw -or $rdhGitHubHash.Packed -cne $hashes.Packed)) {
+        throw 'Mirror checksum differs from GitHub.'
+    }
+    if ($hashes.Packed) {
+        Fetch-Native $Source $Primary $rdhPackageName $rdhPackage
+    } else {
+        Fetch-Native $Source $Primary $rdhName $Binary
+    }
+}
+function Invoke-AgentCheck([string]$Program, [string]$Argument, [IO.Stream]$Stream) {
+    # Read native bytes directly and never allocate a console for either check.
+    $p = [Diagnostics.Process]::new()
+    $p.StartInfo.FileName = $Program
+    $p.StartInfo.Arguments = $Argument
+    $p.StartInfo.UseShellExecute = $false
+    $p.StartInfo.CreateNoWindow = $true
+    $p.StartInfo.RedirectStandardOutput = $true
+    $p.StartInfo.RedirectStandardError = $true
+    try {
+        if (!$p.Start()) { throw 'Cannot start Agent check.' }
+        try {
+            $errors = $p.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+            $copy = $p.StandardOutput.BaseStream.CopyToAsync($Stream)
+            if (!$copy.Wait(30000) -or !$p.WaitForExit(5000) -or !$errors.Wait(1000) -or $p.ExitCode -ne 0) {
+                throw 'Agent extraction or self-check failed.'
+            }
+        } finally {
+            if (!$p.HasExited) { $p.Kill(); $p.WaitForExit() }
+        }
+    } finally {
+        $p.Dispose()
+    }
 }
 $rdhGitHubHash = $null
 try {
     $rdhBinary = Join-Path $rdhTemporary $rdhName
+    $rdhPackage = Join-Path $rdhTemporary $rdhPackageName
     $rdhChecksum = Join-Path $rdhTemporary 'checksum'
     if ($Offline) {
         $rdhSums = [IO.Path]::Combine([IO.Path]::GetDirectoryName($Offline), 'SHA256SUMS')
@@ -316,7 +357,8 @@ try {
         } else {
             Copy-Item -LiteralPath ($Offline + '.sha256') -Destination $rdhChecksum
         }
-        Copy-Item -LiteralPath $Offline -Destination $rdhBinary
+        $rdhLocal = if ($rdhName -ieq [IO.Path]::GetFileName($Offline)) { $rdhBinary } else { $rdhPackage }
+        Copy-Item -LiteralPath $Offline -Destination $rdhLocal
     } elseif ($rdhPrimary) {
         try {
             Fetch-Release $Base $true $rdhChecksum $rdhBinary
@@ -324,22 +366,41 @@ try {
             if ([IO.File]::Exists($rdhChecksum)) {
                 $rdhGitHubHash = Get-ExpectedHash $rdhChecksum
             }
-            Remove-Item -LiteralPath @($rdhChecksum, ($rdhChecksum + '.part'), $rdhBinary) -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath @($rdhChecksum, ($rdhChecksum + '.part'), $rdhBinary, $rdhPackage) -Force -ErrorAction SilentlyContinue
             Write-Warning "GitHub download failed. Trying Remote Device Hub for $Version."
             Fetch-Release $rdhMirrorBase $false $rdhChecksum $rdhBinary
         }
     } else {
         Fetch-Release $Base $false $rdhChecksum $rdhBinary
     }
-    if ((Get-Item -LiteralPath $rdhBinary).Length -gt 134217728) { throw 'Native executable is too large.' }
     $rdhExpected = Get-ExpectedHash $rdhChecksum
-    if ($rdhGitHubHash -and $rdhGitHubHash -cne $rdhExpected) { throw 'Mirror checksum differs from GitHub.' }
-    if ((Get-FileHash -LiteralPath $rdhBinary -Algorithm SHA256).Hash.ToLowerInvariant() -ne $rdhExpected) {
+    if ([IO.File]::Exists($rdhPackage)) {
+        if ((Get-Item -LiteralPath $rdhPackage).Length -gt 5000000) { throw 'Agent package exceeds 5 MB.' }
+        if ((Get-FileHash -LiteralPath $rdhPackage -Algorithm SHA256).Hash.ToLowerInvariant() -cne $rdhExpected.Packed) {
+            throw 'Agent package checksum mismatch.'
+        }
+        $rdhStream = [IO.File]::Open($rdhBinary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        try {
+            Invoke-AgentCheck $rdhPackage '--extract' $rdhStream
+        } finally {
+            $rdhStream.Dispose()
+        }
+    }
+    if ((Get-Item -LiteralPath $rdhBinary).Length -gt 134217728) { throw 'Native executable is too large.' }
+    if ((Get-FileHash -LiteralPath $rdhBinary -Algorithm SHA256).Hash.ToLowerInvariant() -cne $rdhExpected.Raw) {
         throw 'Native executable checksum mismatch.'
     }
-    $rdhReported = & $rdhBinary --version
-    if ($LASTEXITCODE -ne 0 -or $rdhReported -cne $Version) { throw 'Native executable version mismatch or self-check failed.' }
-    [IO.Directory]::CreateDirectory($rdhInstallPrefix) | Out-Null
+    $rdhOutput = [IO.MemoryStream]::new([byte[]]::new(1024))
+    try {
+        Invoke-AgentCheck $rdhBinary '--version' $rdhOutput
+        $rdhReported = [Text.Encoding]::UTF8.GetString($rdhOutput.ToArray(), 0, $rdhOutput.Position).TrimEnd([char[]]"`r`n")
+        if ($rdhReported -cne $Version) { throw 'Native executable version mismatch or self-check failed.' }
+    } finally {
+        $rdhOutput.Dispose()
+    }
+    # A new installation must allow the updater to create private lock files.
+    # Preserve the ACL on an existing user-selected directory.
+    if (![IO.Directory]::Exists($rdhInstallPrefix)) { New-PrivateDirectory $rdhInstallPrefix }
     $rdhStage = [IO.Path]::Combine($rdhInstallPrefix, ('.rdh-install-' + [Guid]::NewGuid().ToString('N') + '.exe'))
     try {
         [IO.File]::Copy($rdhBinary, $rdhStage, $false)

@@ -12,6 +12,12 @@ class Plan(unittest.TestCase):
         self.assertEqual({m["target"] for m in daily["matrix"]["include"]}, {LINUX, WINDOWS, MACOS})
         self.assertTrue(plan({"src/online_update.rs"})["archive"])
 
+    def test_package_paths(self):
+        for path in ("packaging/sfx/build.py", "src/self_update.rs"):
+            result = plan({path})
+            self.assertTrue(result["archive"])
+            self.assertEqual({m["target"] for m in result["matrix"]["include"]}, {LINUX, WINDOWS, MACOS})
+
     def test_all_build_inputs_and_unknowns(self):
         for paths in [None, {"Cargo.lock"}, {"build.rs"}, {"xtask/src/main.rs"}, {"new", "README.md"}]:
             result = plan(paths)

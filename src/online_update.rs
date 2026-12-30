@@ -391,6 +391,15 @@ impl Worker {
             });
         }
         let mut command = Command::new(image);
+        #[cfg(windows)]
+        {
+            // Keep interactive workers on the launcher's console (including Ctrl+C).
+            // A background launcher has no console for a new worker to inherit.
+            // SAFETY: GetConsoleWindow has no preconditions.
+            if unsafe { windows_sys::Win32::System::Console::GetConsoleWindow() }.is_null() {
+                command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+            }
+        }
         if let Some(path) = trace {
             // During takeover two workers can coexist. Never share a file.
             let mut name = path.as_os_str().to_owned();

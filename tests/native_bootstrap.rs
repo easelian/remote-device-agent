@@ -78,8 +78,18 @@ fn command_directory(prefix: &Path) -> PathBuf {
 }
 
 fn bootstrap(directory: &Path, version: &str, prefix: &Path, offline: bool) -> Output {
-    let repository = Path::new(env!("CARGO_MANIFEST_DIR"));
     let binary = directory.join(artifact_name(version));
+    bootstrap_file(directory, version, prefix, offline, &binary)
+}
+
+fn bootstrap_file(
+    directory: &Path,
+    version: &str,
+    prefix: &Path,
+    offline: bool,
+    binary: &Path,
+) -> Output {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"));
     #[cfg(unix)]
     let mut command = {
         let mut command = Command::new("/bin/sh");
@@ -94,7 +104,7 @@ fn bootstrap(directory: &Path, version: &str, prefix: &Path, offline: bool) -> O
             },
         ]);
         if offline {
-            command.arg("--offline").arg(&binary);
+            command.arg("--offline").arg(binary);
         } else {
             command
                 .args(["--version", version])
@@ -551,6 +561,49 @@ fn native_windows_bootstrap_persists_path_and_updates_the_current_shell() {
                 .env("RDH_TEST_USER_PATH", state)
                 .output()
                 .unwrap(),
+        );
+    }
+}
+
+// Native CI builds the package next to the raw release asset. Deliberately
+// publish only the package to this fixture to rule out an unnoticed raw fetch.
+#[test]
+fn bootstrap_verifies_both_digests_of_the_native_package() {
+    let Some(directory) = std::env::var_os("RDH_NATIVE_ARTIFACT_DIR") else {
+        return;
+    };
+    let version = env!("CARGO_PKG_VERSION");
+    let name = artifact_name(version);
+    let packed = match name.strip_suffix(".exe") {
+        Some(base) => format!("{base}.sfx.exe"),
+        None => format!("{name}.sfx"),
+    };
+    let root = PathBuf::from(directory);
+    let package = fs::read(root.parent().unwrap().parent().unwrap().join(&packed)).unwrap();
+    let bytes = fs::read(initial_binary::path()).unwrap();
+    let fixture = Fixture::new();
+    let file = fixture.0.join(&packed);
+    fs::write(&file, &package).unwrap();
+    let sums = fixture.0.join("SHA256SUMS");
+    let raw = sha256_hex(&bytes);
+    let digest = sha256_hex(&package);
+    let bad = "0".repeat(64);
+    for (expected, outer) in [(&raw, &bad), (&bad, &digest)] {
+        fs::write(&sums, format!("{expected}  {name}\n{outer}  {packed}\n")).unwrap();
+        let prefix = fixture.0.join("refused");
+        failure(
+            bootstrap(&fixture.0, version, &prefix, false),
+            "checksum mismatch",
+        );
+        assert!(!prefix.exists());
+    }
+    fs::write(&sums, format!("{raw}  {name}\n{digest}  {packed}\n")).unwrap();
+    for offline in [true, false] {
+        let prefix = fixture.0.join(format!("install-{offline}"));
+        success(bootstrap_file(&fixture.0, version, &prefix, offline, &file));
+        assert_eq!(
+            sha256_hex(&fs::read(selected_binary(&prefix, version)).unwrap()),
+            raw
         );
     }
 }

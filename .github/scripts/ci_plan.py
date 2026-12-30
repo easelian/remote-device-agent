@@ -35,6 +35,10 @@ def plan(paths):
             if path.startswith(("src/startup/", "src/storage/", "src/files/", "src/processes/")) and not any(
                     part in path.split("/") for part in ("windows", "macos", "linux", "posix")):
                 targets.update((MACOS, WINDOWS))
+            if path.startswith(("packaging/sfx/", "src/self_update")):
+                targets.update((MACOS, WINDOWS))
+            if path == "packaging/install.sh":
+                targets.add(MACOS)
             if path.startswith(("src/browser", "tests/browser", "src/sandbox")):
                 browser = True
             if path.startswith(("packaging/", "src/native_install", "src/installation", "src/self_update",
