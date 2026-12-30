@@ -2,7 +2,9 @@ name: Prepare native release
 
 on:
   push:
-    tags: ['v*']
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
   workflow_dispatch:
 
 permissions:
@@ -14,6 +16,7 @@ concurrency:
 
 jobs:
   preflight:
+    if: github.event_name == 'workflow_dispatch' || github.event.created
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -37,7 +40,6 @@ jobs:
       release_candidate: true
     permissions:
       contents: read
-      actions: read
   draft:
     needs: [preflight, native]
     runs-on: ubuntu-24.04

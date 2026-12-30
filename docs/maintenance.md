@@ -166,11 +166,9 @@ checksums and licenses. It includes self-extracting packages, raw binaries, arch
 nine npm tarballs and `SHA256SUMS`. Additional generated metadata is not the source
 used by `rdh-agent update`.
 
-Daily pushes and PRs select Linux plus affected native platforms. Browser
-changes include semantic fixtures. Installation and update changes include
-the archive round trip. Scheduled (18:17 UTC), manual, release, shared build
-and unclassified changes run full regression. Pushes compare with the last
-successful main push so cancelling a superseded run preserves its coverage.
+Creating a version tag such as `v1.0.0` or `v1.0.0-rc.1` starts release checks.
+Branch pushes and pull requests do not start CI. There is no scheduled run.
+Use the manual Agent CI entry point for a release rehearsal without publishing.
 
 The [release workflow](../.github/workflows/release.yml) checks the tag against the
 workspace version and invokes [Agent CI](../.github/workflows/ci.yml). Full runs

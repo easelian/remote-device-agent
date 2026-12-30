@@ -1,11 +1,6 @@
 name: Agent CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-  schedule:
-    - cron: '17 18 * * *'
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -17,10 +12,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: agent-ci-${{ !inputs.release_candidate && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && github.ref || github.run_id }}
-  cancel-in-progress: ${{ !inputs.release_candidate && (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
-
 jobs:
   plan:
     name: Select native coverage
@@ -28,7 +19,6 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      actions: read
     outputs:
       native: ${{ steps.plan.outputs.native }}
       full: ${{ steps.plan.outputs.full }}
@@ -44,7 +34,6 @@ jobs:
         run: python3 -B -m unittest discover -s .github/scripts -p 'test_ci*.py'
       - id: plan
         env:
-          GH_TOKEN: ${{ github.token }}
           RELEASE_CANDIDATE: ${{ inputs.release_candidate || false }}
         run: python3 -B .github/scripts/ci_plan.py
       - name: Check the patch
