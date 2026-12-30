@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 HERE = Path(__file__).resolve().parent
 SOURCE = "zstd-1.5.7"
@@ -103,13 +104,27 @@ def compile_native(work, binary, output, notices):
     shutil.copy2(product, output)
 
 
+def cleanup_build_dir(work):
+    # MSVC helpers can briefly hold the build directory after cl.exe exits.
+    # Retry cleanup only, without rerunning the compiler or the extractor.
+    for delay in (0.05, 0.15, 0.4, 1, 2, 4):
+        try:
+            shutil.rmtree(work)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32):
+                raise
+            time.sleep(delay)
+    shutil.rmtree(work)
+
+
 def build(binary, archive):
     suffix = ".sfx.exe" if binary.name.endswith(".exe") else ".sfx"
     output = binary.with_suffix(suffix) if suffix.endswith(".exe") else Path(str(binary) + suffix)
     if output.exists():
         raise FileExistsError(output)
-    with tempfile.TemporaryDirectory() as tmp:
-        work = Path(tmp).resolve()
+    work = Path(tempfile.mkdtemp()).resolve()
+    try:
         notices = prepare(archive, work)
         compile_native(work, binary, output, notices)
         # Exercise the exact shipped decoder without PATH or a client-side archiver.
@@ -117,6 +132,8 @@ def build(binary, archive):
         restored = subprocess.check_output([output, "--extract"], env=env, timeout=30)
         if restored != binary.read_bytes():
             raise ValueError("Self-extraction changed the Agent")
+    finally:
+        cleanup_build_dir(work)
     digest = hashlib.sha256(output.read_bytes()).hexdigest()
     Path(str(output) + ".sha256").write_bytes(f"{digest}  {output.name}\n".encode())
     print(f"{output.name}: {output.stat().st_size} bytes, exact native image verified")
