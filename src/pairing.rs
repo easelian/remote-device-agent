@@ -169,8 +169,7 @@ pub(crate) fn pending_options(path: &Path) -> Result<Option<(String, BTreeMap<St
     Ok(read_saved(path)?.map(|saved| (saved.server, saved.roots)))
 }
 
-// Each stage retries its own buffered request, preserving the proposal identity
-// and leaving the saved pairing intact until both cleanup calls are confirmed.
+// Retry the same buffered request without changing the proposal identity.
 async fn pairing_step(
     request: reqwest::RequestBuilder,
     expected: reqwest::StatusCode,
@@ -255,6 +254,36 @@ pub(crate) async fn cancel_saved(network: &Network, path: &Path) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn confirms_unused(reply: &Value, device_id: &str) -> bool {
+    reply["state"] == "expired_unused" && reply["device_id"] == device_id
+}
+
+// A poll may expire after an approval. Recovery must never unbind that
+// device, even if an older Hub ignores the additional request header.
+async fn confirm_unused(network: &Network, saved: &Saved, code: &str) -> Result<()> {
+    let device = saved.response["device_id"]
+        .as_str()
+        .ok_or_else(|| Error::message("Pending pairing has no device identity"))?;
+    let reply = pairing_step(
+        network
+            .json_post(
+                &saved.server,
+                "/api/pair/poll",
+                &json!({"device_code":code}),
+            )?
+            .header("x-rdh-pair-resume", device)
+            .bearer_auth(&saved.token),
+        reqwest::StatusCode::OK,
+    )
+    .await?;
+    if confirms_unused(&reply, device) {
+        return Ok(());
+    }
+    Err(Error::message(
+        "The Hub could not confirm that this pairing is unused. The saved pairing has been kept.",
+    ))
 }
 
 pub(crate) async fn pair(
@@ -489,7 +518,9 @@ pub(crate) async fn pair(
             }
         }
         tokio::select! {
-            result = cancel_saved(network, path) => result?,
+            // A local timeout may race a successful approval. Only explicit
+            // unbind may send /cancel or /unbind for a saved pairing.
+            result = confirm_unused(network, &saved, &request.device_code) => result?,
             _ = interrupted(&mut shutdown) => return Err(Error::message("Operation canceled")),
         }
         crate::binding::remove_private(&crate::binding::sidecar(path, ".pairing.json"))?;
@@ -599,6 +630,21 @@ mod tests {
                 assert!(matches!(error, Error::Json(_)));
             }
             server.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn recovery_requires_an_exact_unused_reply() {
+        let proof = json!({"state":"expired_unused","device_id":"local"});
+        assert!(confirms_unused(&proof, "local"));
+        assert!(!confirms_unused(&proof, "other"));
+        for reply in [
+            json!({"error":"expired_token"}),
+            json!({"state":"expired_unused"}),
+            json!({"state":"bound","device_id":"local"}),
+            json!({"state":"cancelled","unbound_device_id":"local"}),
+        ] {
+            assert!(!confirms_unused(&reply, "local"));
         }
     }
 
