@@ -6,13 +6,13 @@ pub struct SystemInfo {
 }
 
 /// Best-effort local browser launch with background child reaping.
-pub(crate) fn open_browser(uri: &str) {
+pub(crate) fn open_browser(uri: &str) -> Option<tokio::task::JoinHandle<()>> {
     if std::env::var_os("SSH_CONNECTION").is_some() {
-        return;
+        return None;
     }
     #[cfg(target_os = "linux")]
     if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
-        return;
+        return None;
     }
     #[cfg(target_os = "linux")]
     let command = ("xdg-open".to_owned(), vec![uri.to_owned()]);
@@ -38,10 +38,11 @@ pub(crate) fn open_browser(uri: &str) {
         .stderr(std::process::Stdio::null())
         .spawn()
     {
-        tokio::spawn(async move {
+        return Some(tokio::spawn(async move {
             let _ = child.wait().await;
-        });
+        }));
     }
+    None
 }
 
 #[cfg(unix)]

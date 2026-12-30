@@ -23,7 +23,7 @@ RDH_INSTALL_DIR overrides the absolute installation directory.
 RDH_VERSION, RDH_BASE and RDH_LIBC override release defaults (Linux: musl).
 RDH_NO_START=1 disables launch; RDH_NO_MODIFY_PATH=1 leaves shell files unchanged.
 RDH_SHELL_RC selects a custom shell startup file. Existing rdh-agent files are preserved;
-use rdh-agent update to update an installed executable.
+rerunning starts the same verified release. Use rdh-agent update to change versions.
 USAGE
 }
 die() { printf '%s\n' "Remote Device Hub installer: $*" >&2; exit 1; }
@@ -48,7 +48,26 @@ if [ "$rdh_no_modify_path" = 0 ]; then
     case $rdh_bin_dir in *:*|*'
 '*) die 'the command directory cannot contain a colon or newline when updating PATH' ;; esac
 fi
-[ ! -e "$rdh_bin_dir/rdh-agent" ] && [ ! -L "$rdh_bin_dir/rdh-agent" ] || die 'command path already exists; use rdh-agent update'
+launch_agent() {
+    if [ -t 0 ]; then
+        printf 'Starting Remote Device Hub. Press Ctrl+C to stop.\n'
+        exec "$rdh_bin_dir/rdh-agent"
+    elif ( : < /dev/tty ) >/dev/null 2>&1; then
+        # Keep the terminal available for local approval prompts after installation.
+        printf 'Starting Remote Device Hub. Press Ctrl+C to stop.\n'
+        exec "$rdh_bin_dir/rdh-agent" < /dev/tty
+    else
+        printf 'Installation complete. Run rdh-agent in a terminal to pair this device.\n'
+    fi
+}
+rdh_resume=0
+if [ -e "$rdh_bin_dir/rdh-agent" ] || [ -L "$rdh_bin_dir/rdh-agent" ]; then
+    if [ "$rdh_no_start" = 1 ] || [ -n "$rdh_offline" ] || [ -L "$rdh_bin_dir/rdh-agent" ] ||
+       [ ! -f "$rdh_bin_dir/rdh-agent" ] || [ ! -x "$rdh_bin_dir/rdh-agent" ]; then
+        die 'command path already exists; use rdh-agent update'
+    fi
+    rdh_resume=1
+fi
 case $rdh_libc in musl|gnu) ;; *) die '--libc must be musl or gnu' ;; esac
 rdh_system=$(uname -s)
 rdh_arch=$(uname -m)
@@ -164,6 +183,7 @@ fetch_release() {
     fi
     mv "$rdh_checksum_part" "$rdh_temporary/checksum" || return
     select_asset
+    if [ "$rdh_resume" = 1 ]; then return 0; fi
     fetch "$rdh_asset" "$rdh_temporary/$rdh_asset"
 }
 select_asset() {
@@ -218,6 +238,16 @@ elif ! fetch_release; then
     rdh_primary=0
     rdh_base=$rdh_mirror_base
     fetch_release || die 'Remote Device Hub download failed for the selected release'
+fi
+if [ "$rdh_resume" = 1 ]; then
+    rdh_target=$rdh_bin_dir/rdh-agent
+    [ -f "$rdh_target" ] && [ ! -L "$rdh_target" ] && [ -x "$rdh_target" ] || die 'installation changed; retry'
+    verify_hash "$rdh_target" "$rdh_expected" 'Existing file differs from this release. No files changed. For an older Agent use rdh-agent update. Installed file'
+    rm -rf "$rdh_temporary"
+    rdh_temporary=
+    printf 'Verified existing Agent %s. Reusing your settings.\n' "$rdh_version"
+    launch_agent
+    exit 0
 fi
 if [ "$rdh_asset" = "$rdh_name.sfx" ]; then
     rdh_package=$rdh_temporary/$rdh_asset
@@ -294,15 +324,4 @@ if [ "$rdh_no_modify_path" = 0 ]; then
     case ":${PATH-}:" in *:"$rdh_bin_dir":*) ;; *) PATH=$rdh_bin_dir:${PATH-}; export PATH ;; esac
     printf 'PATH saved for new terminals.\n'
 fi
-if [ "$rdh_no_start" = 0 ]; then
-    if [ -t 0 ]; then
-        printf 'Starting Remote Device Hub. Press Ctrl+C to stop.\n'
-        exec "$rdh_bin_dir/rdh-agent"
-    elif ( : < /dev/tty ) >/dev/null 2>&1; then
-        # Keep the terminal available for local approval prompts after installation.
-        printf 'Starting Remote Device Hub. Press Ctrl+C to stop.\n'
-        exec "$rdh_bin_dir/rdh-agent" < /dev/tty
-    else
-        printf 'Installation complete. Run rdh-agent in a terminal to pair this device.\n'
-    fi
-fi
+if [ "$rdh_no_start" = 0 ]; then launch_agent; fi

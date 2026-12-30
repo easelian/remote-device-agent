@@ -317,6 +317,18 @@ fn bootstrap_accepts_script_input_without_arguments() {
         bootstrap_defaults(&fixture.0, &prefix, version),
         "command path already exists",
     );
+    // An ordinary retry may only start an exact match. An older file is
+    // neither replaced nor executed even if a valid download is available.
+    let target = selected_binary(&prefix, version);
+    fs::write(&target, b"old executable").unwrap();
+    failure(
+        bootstrap_defaults_command(&fixture.0, &prefix, version)
+            .env("RDH_NO_START", "0")
+            .output()
+            .unwrap(),
+        "existing file differs",
+    );
+    assert_eq!(fs::read(target).unwrap(), b"old executable");
 }
 
 #[cfg(unix)]

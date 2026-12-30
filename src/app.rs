@@ -47,7 +47,7 @@ pub(crate) async fn launch_with_trace(
         return Ok(());
     }
     crate::startup::confirm_pending(path)?;
-    if binding::report_existing(path)? {
+    if binding::report_existing(path).await? {
         return Ok(());
     }
     let mut locks = binding::acquire(targets)?;

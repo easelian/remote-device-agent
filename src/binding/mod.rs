@@ -219,8 +219,8 @@ pub(crate) async fn await_worker_exit(config: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn report_existing(config: &Path) -> Result<bool> {
-    local::report_existing(config)
+pub(crate) async fn report_existing(config: &Path) -> Result<bool> {
+    local::report_existing(config).await
 }
 
 pub(crate) async fn finish_pending(config: &Path, paths: &[PathBuf]) -> Result<()> {

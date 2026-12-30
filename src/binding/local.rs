@@ -44,13 +44,14 @@ pub(crate) fn active(config: &Path) -> Result<Option<(u32, Value)>> {
         .then_some((value.pid, value.status)))
 }
 
-pub(super) fn report_existing(config: &Path) -> Result<bool> {
+pub(super) async fn report_existing(config: &Path) -> Result<bool> {
     let Some((pid, status)) = active(config)? else {
         return Ok(false);
     };
     let version = status["version"].as_str().unwrap_or("unknown");
     let state = status["state"].as_str().unwrap_or("unknown");
     println!("Agent is already running (PID {pid}, version {version}, {state}).");
+    crate::pairing::resume_browser(config, &status).await?;
     if crate::cli::verbose() {
         println!("{}", serde_json::to_string_pretty(&status)?);
     }

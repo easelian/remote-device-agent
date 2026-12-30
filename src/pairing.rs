@@ -131,6 +131,40 @@ fn read_saved(path: &Path) -> Result<Option<Saved>> {
         .transpose()
 }
 
+fn show(request: &Pending) {
+    println!(
+        "\nPairing code: {}\nOpen: {}\n",
+        request.user_code, request.verification_url
+    );
+    println!(
+        "Check the account, device and code in your browser, choose permissions, and approve binding."
+    );
+}
+
+// The launcher has already checked the worker identity. A status file by
+// itself is not authority to open an arbitrary URL on the desktop.
+pub(crate) async fn resume_browser(path: &Path, status: &Value) -> Result<()> {
+    if status["state"] != "waiting_for_binding" || crate::binding::pending_unbind(path)? {
+        return Ok(());
+    }
+    if let Some(saved) = read_saved(path)? {
+        let origin = crate::config::validate_gateway(&saved.server)?;
+        let request = pending(&saved.response, &origin)?;
+        if status["verification_url"] == request.verification_url
+            && status["user_code"] == request.user_code
+            && !path.exists()
+        {
+            show(&request);
+            if let Some(open) = system::open_browser(&request.verification_url) {
+                // A short-lived retry must give the desktop launcher time to
+                // hand off the URL before its terminal session closes.
+                let _ = tokio::time::timeout(Duration::from_secs(2), open).await;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn pending_options(path: &Path) -> Result<Option<(String, BTreeMap<String, String>)>> {
     Ok(read_saved(path)?.map(|saved| (saved.server, saved.roots)))
 }
@@ -236,7 +270,9 @@ pub(crate) async fn pair(
         if *shutdown.borrow() {
             return Err(Error::message("Operation canceled"));
         }
-        let saved = if let Some(saved) = read_saved(path)? {
+        let previous = read_saved(path)?;
+        let mut confirm_saved = previous.is_some();
+        let saved = if let Some(saved) = previous {
             if !same_hub(&saved.server, server) || &saved.roots != roots || saved.token.len() < 32 {
                 return Err(Error::message(
                     "Pending pairing does not match this Hub or the selected local roots",
@@ -293,17 +329,19 @@ pub(crate) async fn pair(
         if *shutdown.borrow() || crate::binding::pending_unbind(path)? {
             return Err(Error::message("Operation canceled"));
         }
-        running.status(json!({"state":"waiting_for_binding","verification_url":request.verification_url,"user_code":request.user_code}))?;
-        println!(
-            "\nPairing code: {}\nOpen: {}\n",
-            request.user_code, request.verification_url
-        );
-        println!(
-            "Check the account, device and code in your browser, choose permissions, and approve binding."
-        );
-        if !browser_opened {
-            system::open_browser(&request.verification_url);
-            browser_opened = true;
+        let announce = |opened: &mut bool| -> Result<()> {
+            running.status(json!({"state":"waiting_for_binding","version":env!("CARGO_PKG_VERSION"),"verification_url":request.verification_url,"user_code":request.user_code}))?;
+            show(&request);
+            if !*opened {
+                drop(system::open_browser(&request.verification_url));
+                *opened = true;
+            }
+            Ok(())
+        };
+        // A saved code may have expired or been approved while we were
+        // stopped. Check it once before showing or opening its link.
+        if !confirm_saved {
+            announce(&mut browser_opened)?;
         }
         let deadline = Instant::now() + request.expires;
         let mut warnings = PollWarnings::default();
@@ -311,7 +349,7 @@ pub(crate) async fn pair(
         // Register as soon as the code is shown. An older Hub ignores the
         // header and returns 202, preserving its ordinary polling interval.
         let mut next_poll = Instant::now();
-        let mut wait_for_decision = true;
+        let mut wait_for_decision = !confirm_saved;
         let warmup = network.maintain_pairing_routes(server);
         tokio::pin!(warmup);
         while Instant::now() < deadline {
@@ -410,6 +448,10 @@ pub(crate) async fn pair(
                     return Ok(model);
                 }
                 202 => {
+                    if confirm_saved {
+                        announce(&mut browser_opened)?;
+                        confirm_saved = false;
+                    }
                     warnings.recovered();
                     let waited = wait_for_decision
                         && response
@@ -452,7 +494,8 @@ pub(crate) async fn pair(
         }
         crate::binding::remove_private(&crate::binding::sidecar(path, ".pairing.json"))?;
         println!(
-            "The binding request expired or was denied. Creating a new code; the browser will not be opened again automatically."
+            "The pairing request expired or was declined. Use the new link below, or run {} again to reopen it.",
+            crate::COMMAND
         );
     }
 }

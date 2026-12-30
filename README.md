@@ -52,7 +52,7 @@ The script selects the latest published release, including prereleases. It verif
 
 ### 2. Pair your device
 
-If the Agent is running, keep that terminal open. If the Agent did not start, open a new terminal and run `rdh-agent`. You can also use the full path printed by the installer.
+If you closed the pairing page, run `rdh-agent` again to reopen the current request. Running the install command again starts an existing copy only if its checksum matches the selected release. Keep the original terminal open. If the Agent did not start, open a new terminal and run `rdh-agent`. You can also use the full path printed by the installer.
 
 1. New pairings use your home directory by default. Check `File roots` in the terminal. File tools exclude top-level dot entries, `Library`, `AppData` and private Agent directories. Only the owner can access personal files. Existing bindings keep their original directories.
 2. Open the printed link if the browser does not open. Sign in and check the device, directory and permissions. **Shared directories limit file tools. If you allow shell access, commands can reach other files with your OS account’s permissions.**

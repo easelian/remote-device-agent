@@ -25,7 +25,7 @@ RDH_NO_MODIFY_PATH=1 leaves PATH unchanged. Existing rdh-agent.exe files are pre
 unless -Update (alias -Force) or RDH_UPDATE=1 is specified. Stop the Agent first.
 Updates replace rdh-agent.exe and retain the previous executable
 under a unique .rdh-previous-*.exe name. Binding and configuration are preserved.
-The update option also supports reinstalling the same version.
+Rerunning without options starts the same verified release without replacing it.
 '@
     exit 0
 }
@@ -47,8 +47,9 @@ $rdhInstallPrefix = [IO.Path]::GetFullPath($rdhInstallPrefix).TrimEnd('\', '/')
 if (!$NoModifyPath -and $rdhInstallPrefix.Contains(';')) { throw 'The installation path cannot contain a semicolon when updating PATH.' }
 $rdhTarget = [IO.Path]::Combine($rdhInstallPrefix, 'rdh-agent.exe')
 $rdhUpdating = Test-Path -LiteralPath $rdhTarget
-if ($rdhUpdating -and !$Update) { throw 'Command path already exists; use rdh-agent update or rerun this installer with -Update (-Force).' }
-function Assert-UpdateTarget {
+$rdhResume = $rdhUpdating -and !$Update -and !$NoStart -and !$Offline
+if ($rdhUpdating -and !$Update -and !$rdhResume) { throw 'Command path already exists; use rdh-agent update or rerun this installer with -Update (-Force).' }
+function Assert-InstallPath {
     # Reject redirected paths before opening or replacing the installed image.
     $rdhPath = [IO.DirectoryInfo]::new($rdhInstallPrefix)
     while ($null -ne $rdhPath) {
@@ -61,6 +62,9 @@ function Assert-UpdateTarget {
     if (($rdhAttributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) -ne 0) {
         throw 'Update requires a regular executable, not a directory or reparse point.'
     }
+}
+function Assert-UpdateTarget {
+    Assert-InstallPath
     if (!('RdhInstaller.UpdateFile' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
@@ -96,7 +100,7 @@ namespace RdhInstaller {
         throw "Cannot safely update $rdhTarget. Stop the Agent and close programs using this file. $($_.Exception.Message)"
     }
 }
-if ($rdhUpdating) { Assert-UpdateTarget }
+if ($rdhResume) { Assert-InstallPath } elseif ($rdhUpdating) { Assert-UpdateTarget }
 if (!$Base) { $Base = $env:RDH_BASE }
 if (!$Version) { $Version = $env:RDH_VERSION }
 $rdhCpu = $env:PROCESSOR_ARCHITEW6432
@@ -315,6 +319,7 @@ function Fetch-Release([string]$Source, [bool]$Primary, [string]$Checksum, [stri
     if ($rdhGitHubHash -and ($rdhGitHubHash.Raw -cne $hashes.Raw -or $rdhGitHubHash.Packed -cne $hashes.Packed)) {
         throw 'Mirror checksum differs from GitHub.'
     }
+    if ($rdhResume) { return }
     if ($hashes.Packed) {
         Fetch-Native $Source $Primary $rdhPackageName $rdhPackage
     } else {
@@ -374,60 +379,68 @@ try {
         Fetch-Release $Base $false $rdhChecksum $rdhBinary
     }
     $rdhExpected = Get-ExpectedHash $rdhChecksum
-    if ([IO.File]::Exists($rdhPackage)) {
-        if ((Get-Item -LiteralPath $rdhPackage).Length -gt 5000000) { throw 'Agent package exceeds 5 MB.' }
-        if ((Get-FileHash -LiteralPath $rdhPackage -Algorithm SHA256).Hash.ToLowerInvariant() -cne $rdhExpected.Packed) {
-            throw 'Agent package checksum mismatch.'
+    if ($rdhResume) {
+        Assert-InstallPath
+        if ((Get-FileHash -LiteralPath $rdhTarget -Algorithm SHA256).Hash.ToLowerInvariant() -cne $rdhExpected.Raw) {
+            throw 'Existing file differs from this release. No files changed. For an older Agent use rdh-agent update.'
         }
-        $rdhStream = [IO.File]::Open($rdhBinary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
-        try {
-            Invoke-AgentCheck $rdhPackage '--extract' $rdhStream
-        } finally {
-            $rdhStream.Dispose()
-        }
-    }
-    if ((Get-Item -LiteralPath $rdhBinary).Length -gt 134217728) { throw 'Native executable is too large.' }
-    if ((Get-FileHash -LiteralPath $rdhBinary -Algorithm SHA256).Hash.ToLowerInvariant() -cne $rdhExpected.Raw) {
-        throw 'Native executable checksum mismatch.'
-    }
-    $rdhOutput = [IO.MemoryStream]::new([byte[]]::new(1024))
-    try {
-        Invoke-AgentCheck $rdhBinary '--version' $rdhOutput
-        $rdhReported = [Text.Encoding]::UTF8.GetString($rdhOutput.ToArray(), 0, $rdhOutput.Position).TrimEnd([char[]]"`r`n")
-        if ($rdhReported -cne $Version) { throw 'Native executable version mismatch or self-check failed.' }
-    } finally {
-        $rdhOutput.Dispose()
-    }
-    # A new installation must allow the updater to create private lock files.
-    # Preserve the ACL on an existing user-selected directory.
-    if (![IO.Directory]::Exists($rdhInstallPrefix)) { New-PrivateDirectory $rdhInstallPrefix }
-    $rdhStage = [IO.Path]::Combine($rdhInstallPrefix, ('.rdh-install-' + [Guid]::NewGuid().ToString('N') + '.exe'))
-    try {
-        [IO.File]::Copy($rdhBinary, $rdhStage, $false)
-        if ($rdhUpdating) {
-            # Recheck after downloading. Keep a same-volume backup, including on failure.
-            Assert-UpdateTarget
-            $rdhBackup = [IO.Path]::Combine($rdhInstallPrefix, ('.rdh-previous-' + [Guid]::NewGuid().ToString('N') + '.exe'))
-            try {
-                [IO.File]::Replace($rdhStage, $rdhTarget, $rdhBackup)
-            } catch {
-                $rdhReplaceError = $_.Exception.Message
-                if (![IO.File]::Exists($rdhTarget) -and [IO.File]::Exists($rdhBackup)) {
-                    try { [IO.File]::Move($rdhBackup, $rdhTarget) } catch {
-                        throw "Replacement and restoration failed. Original executable retained at $rdhBackup. $rdhReplaceError"
-                    }
-                }
-                throw "Executable replacement failed. Check $rdhTarget and retained backup $rdhBackup. $rdhReplaceError"
+        Write-Output "Verified existing Agent $Version. Reusing your settings."
+    } else {
+        if ([IO.File]::Exists($rdhPackage)) {
+            if ((Get-Item -LiteralPath $rdhPackage).Length -gt 5000000) { throw 'Agent package exceeds 5 MB.' }
+            if ((Get-FileHash -LiteralPath $rdhPackage -Algorithm SHA256).Hash.ToLowerInvariant() -cne $rdhExpected.Packed) {
+                throw 'Agent package checksum mismatch.'
             }
-            Write-Output "Updated $rdhTarget"
-            Write-Output "Previous executable retained at $rdhBackup"
-        } else {
-            # Same-directory move is atomic and refuses to replace existing files.
-            [IO.File]::Move($rdhStage, $rdhTarget)
-            Write-Output "Installed $rdhTarget"
+            $rdhStream = [IO.File]::Open($rdhBinary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+            try {
+                Invoke-AgentCheck $rdhPackage '--extract' $rdhStream
+            } finally {
+                $rdhStream.Dispose()
+            }
         }
-    } finally {
-        if ([IO.File]::Exists($rdhStage)) { [IO.File]::Delete($rdhStage) }
+        if ((Get-Item -LiteralPath $rdhBinary).Length -gt 134217728) { throw 'Native executable is too large.' }
+        if ((Get-FileHash -LiteralPath $rdhBinary -Algorithm SHA256).Hash.ToLowerInvariant() -cne $rdhExpected.Raw) {
+            throw 'Native executable checksum mismatch.'
+        }
+        $rdhOutput = [IO.MemoryStream]::new([byte[]]::new(1024))
+        try {
+            Invoke-AgentCheck $rdhBinary '--version' $rdhOutput
+            $rdhReported = [Text.Encoding]::UTF8.GetString($rdhOutput.ToArray(), 0, $rdhOutput.Position).TrimEnd([char[]]"`r`n")
+            if ($rdhReported -cne $Version) { throw 'Native executable version mismatch or self-check failed.' }
+        } finally {
+            $rdhOutput.Dispose()
+        }
+        # A new installation must allow the updater to create private lock files.
+        # Preserve the ACL on an existing user-selected directory.
+        if (![IO.Directory]::Exists($rdhInstallPrefix)) { New-PrivateDirectory $rdhInstallPrefix }
+        $rdhStage = [IO.Path]::Combine($rdhInstallPrefix, ('.rdh-install-' + [Guid]::NewGuid().ToString('N') + '.exe'))
+        try {
+            [IO.File]::Copy($rdhBinary, $rdhStage, $false)
+            if ($rdhUpdating) {
+                # Recheck after downloading. Keep a same-volume backup, including on failure.
+                Assert-UpdateTarget
+                $rdhBackup = [IO.Path]::Combine($rdhInstallPrefix, ('.rdh-previous-' + [Guid]::NewGuid().ToString('N') + '.exe'))
+                try {
+                    [IO.File]::Replace($rdhStage, $rdhTarget, $rdhBackup)
+                } catch {
+                    $rdhReplaceError = $_.Exception.Message
+                    if (![IO.File]::Exists($rdhTarget) -and [IO.File]::Exists($rdhBackup)) {
+                        try { [IO.File]::Move($rdhBackup, $rdhTarget) } catch {
+                            throw "Replacement and restoration failed. Original executable retained at $rdhBackup. $rdhReplaceError"
+                        }
+                    }
+                    throw "Executable replacement failed. Check $rdhTarget and retained backup $rdhBackup. $rdhReplaceError"
+                }
+                Write-Output "Updated $rdhTarget"
+                Write-Output "Previous executable retained at $rdhBackup"
+            } else {
+                # Same-directory move is atomic and refuses to replace existing files.
+                [IO.File]::Move($rdhStage, $rdhTarget)
+                Write-Output "Installed $rdhTarget"
+            }
+        } finally {
+            if ([IO.File]::Exists($rdhStage)) { [IO.File]::Delete($rdhStage) }
+        }
     }
 
 } finally {
@@ -435,7 +448,7 @@ try {
 }
 if ($rdhInstallPrefix) {
     $rdhInstallPrefix = [IO.Path]::GetFullPath($rdhInstallPrefix).TrimEnd('\', '/')
-    if (!$NoModifyPath) {
+    if (!$NoModifyPath -and !$rdhResume) {
         if ($rdhInstallPrefix.Contains(';')) { throw 'The installation path cannot contain a semicolon when updating PATH.' }
         $rdhEnvironment = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
         try {

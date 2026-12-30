@@ -67,10 +67,19 @@ async fn poll(
     }
     match state.polls.fetch_add(1, Ordering::SeqCst) {
         0 => {
+            assert!(!headers.contains_key("x-rdh-pair-wait"));
+            return (
+                StatusCode::ACCEPTED,
+                [("x-rdh-pair-wait", "supported")],
+                Json(json!({"error":"authorization_pending"})),
+            )
+                .into_response();
+        }
+        1 => {
             assert_eq!(headers["x-rdh-pair-wait"], "1");
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
-        1 => {
+        2 => {
             assert!(!headers.contains_key("x-rdh-pair-wait"));
             return (
                 StatusCode::ACCEPTED,
@@ -387,6 +396,35 @@ async fn native_binary_pairs_connects_reuses_identity_and_stops_cleanly_without_
         .kill_on_drop(true)
         .spawn()
         .unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while std::fs::read_to_string(&browser_log)
+                .unwrap_or_default()
+                .is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut again = tokio::process::Command::new(initial_binary::path());
+        again
+            .env_clear()
+            .env("PATH", &temp.0)
+            .env("DISPLAY", ":fixture")
+            .env("HOME", &temp.0)
+            .env("XDG_CONFIG_HOME", temp.0.join("xdg-config"))
+            .env("XDG_STATE_HOME", temp.0.join("agent-state"))
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(3), again.output())
+            .await
+            .unwrap()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && text.contains("Pairing code: TEST-CODE"));
+        assert!(!text.contains("fixture-code") && !text.contains(token));
+    }
     let messages = tokio::select! {
         result = tokio::time::timeout(Duration::from_secs(15), result_rx) => match result {
             Ok(Ok(messages)) => Ok(messages),
@@ -606,7 +644,10 @@ async fn native_binary_pairs_connects_reuses_identity_and_stops_cleanly_without_
             .unwrap()
             .lines()
             .collect::<Vec<_>>(),
-        [format!("{origin}/auth/pair?code=TEST-CODE")]
+        [
+            format!("{origin}/auth/pair?code=TEST-CODE"),
+            format!("{origin}/auth/pair?code=TEST-CODE")
+        ]
     );
     server.abort();
 }

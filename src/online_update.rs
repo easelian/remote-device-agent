@@ -1045,7 +1045,7 @@ pub async fn launch_with_trace(
     let _lock = match binding::acquire(std::slice::from_ref(&supervisor)) {
         Ok(lock) => lock,
         Err(e) => {
-            if binding::report_existing(&config)? {
+            if binding::report_existing(&config).await? {
                 return Ok(());
             }
             return Err(e);
