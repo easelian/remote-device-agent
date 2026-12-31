@@ -651,3 +651,114 @@ async fn native_binary_pairs_connects_reuses_identity_and_stops_cleanly_without_
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn uncertain_expiry_keeps_the_request_and_recovers_a_late_approval() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = Temporary(std::env::temp_dir().canonicalize().unwrap().join(format!(
+        "rdh-pair-recovery-{}",
+        rdh_agent::random::hex_token::<8>().unwrap()
+    )));
+    std::fs::create_dir(&temp.0).unwrap();
+    std::fs::set_permissions(&temp.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let root = temp.0.join("work");
+    std::fs::create_dir(&root).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let token = "fixture-device-token-01234567890123456789";
+    let config = binding::seed(
+        &temp.0.join("config"),
+        &origin,
+        json!({"work":root}),
+        token,
+        json!({"verification_uri_complete":format!("{origin}/auth/pair?code=OLD"),
+               "device_id":"reserved","device_code":"original","user_code":"OLD",
+               "expires_in":1,"interval":3}),
+    );
+    let saved = PathBuf::from(format!("{}.pairing.json", config.display()));
+    let original = std::fs::read(&saved).unwrap();
+    let approval = json!({"status":"approved","config":{
+        "gateway_url":origin,"device_id":"reserved","roots":{"work":root},
+        "allow_write":false,"allow_shell":false
+    }});
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let router = Router::new().route(
+        "/api/{*path}",
+        post(
+            move |Path(path): Path<String>, headers: HeaderMap, Json(body): Json<Value>| {
+                let tx = tx.clone();
+                async move {
+                    let (send, recv) = oneshot::channel::<Response>();
+                    tx.send((path, headers, body, send)).unwrap();
+                    recv.await.unwrap()
+                }
+            },
+        ),
+    );
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let mut child = tokio::process::Command::new(initial_binary::path())
+        .env_clear()
+        .env("PATH", &temp.0)
+        .env("HOME", &temp.0)
+        .env("XDG_CONFIG_HOME", temp.0.join("config"))
+        .env("XDG_STATE_HOME", temp.0.join("state"))
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    // A second ordinary poll must follow an inconclusive read-only check,
+    // even after the local countdown has ended.
+    for (check, reply) in [
+        (false, StatusCode::GONE.into_response()),
+        (true, StatusCode::SERVICE_UNAVAILABLE.into_response()),
+        (false, StatusCode::GONE.into_response()),
+        (
+            true,
+            Json(json!({"state":"expired_unused","device_id":"other"})).into_response(),
+        ),
+        (false, Json(approval).into_response()),
+    ] {
+        let (path, headers, body, send) = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(path, "pair/poll");
+        assert_eq!(body, json!({"device_code":"original"}));
+        assert_eq!(
+            headers
+                .get("x-rdh-pair-resume")
+                .map(|v| v.to_str().unwrap()),
+            check.then_some("reserved")
+        );
+        if check {
+            assert_eq!(headers["authorization"], format!("Bearer {token}"));
+        }
+        assert_eq!(std::fs::read(&saved).unwrap(), original);
+        assert!(!config.exists());
+        send.send(reply).unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while saved.exists() {
+            assert!(child.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let bound: Value = serde_json::from_slice(&std::fs::read(config).unwrap()).unwrap();
+    assert_eq!(bound["device_id"], "reserved");
+    assert_eq!(bound["token"], token);
+    assert_eq!(
+        unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) },
+        0
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(6), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    server.abort();
+}

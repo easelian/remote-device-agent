@@ -18,10 +18,27 @@ fn next_pending_poll(sent: Instant, received: Instant, interval: Duration) -> In
     (sent + interval).max(received + interval.saturating_sub(Duration::from_millis(500)))
 }
 
+#[derive(Default)]
+struct Backoff {
+    seconds: u64,
+}
+
+impl Backoff {
+    fn next_delay(&mut self) -> Duration {
+        self.seconds = (self.seconds * 2).clamp(1, 30);
+        Duration::from_secs(self.seconds)
+    }
+}
+
+fn transient(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500..=599)
+}
+
 // Report a failed poll immediately, then at most once per 30 seconds during an outage.
 #[derive(Default)]
 struct PollWarnings {
     last: Option<Instant>,
+    backoff: Backoff,
 }
 
 impl PollWarnings {
@@ -42,7 +59,12 @@ impl PollWarnings {
         }
     }
 
+    fn retry_at(&mut self, interval: Duration) -> Instant {
+        Instant::now() + self.backoff.next_delay().max(interval)
+    }
+
     fn recovered(&mut self) {
+        self.backoff = Backoff::default();
         if self.last.take().is_some() {
             eprintln!("Pairing status checks resumed.");
         }
@@ -169,12 +191,20 @@ pub(crate) fn pending_options(path: &Path) -> Result<Option<(String, BTreeMap<St
     Ok(read_saved(path)?.map(|saved| (saved.server, saved.roots)))
 }
 
+enum PairingStep {
+    Create,
+    // Explicit unbind must return control to the caller if the Hub stays offline.
+    Cleanup,
+}
+
 // Retry the same buffered request without changing the proposal identity.
-async fn pairing_step(
-    request: reqwest::RequestBuilder,
-    expected: reqwest::StatusCode,
-) -> Result<Value> {
-    for delay in [1, 2, 4, 8, 0] {
+async fn pairing_step(request: reqwest::RequestBuilder, step: PairingStep) -> Result<Value> {
+    let expected = match step {
+        PairingStep::Create => reqwest::StatusCode::CREATED,
+        PairingStep::Cleanup => reqwest::StatusCode::OK,
+    };
+    let mut backoff = Backoff::default();
+    loop {
         let attempt = request
             .try_clone()
             .ok_or_else(|| Error::message("Invalid pairing request"))?;
@@ -186,7 +216,7 @@ async fn pairing_step(
             Ok(reply) => {
                 let status = reply.status().as_u16();
                 let error = Error::message(format!("Pairing request failed (HTTP {status})"));
-                if !matches!(status, 408 | 429 | 500 | 502..=504) {
+                if !transient(status) {
                     return Err(error);
                 }
                 error
@@ -196,13 +226,16 @@ async fn pairing_step(
             }
             Err(error) => Error::message(format!("Hub request failed: {}", error.without_url())),
         };
-        if delay == 0 {
+        let delay = backoff.next_delay();
+        if matches!(step, PairingStep::Cleanup) && delay.as_secs() > 8 {
             return Err(failure);
         }
-        eprintln!("Pairing interrupted ({failure}). Retrying in {delay}s.");
-        tokio::time::sleep(Duration::from_secs(delay)).await;
+        eprintln!(
+            "Pairing interrupted ({failure}). Retrying in {}s.",
+            delay.as_secs()
+        );
+        tokio::time::sleep(delay).await;
     }
-    unreachable!()
 }
 
 pub(crate) async fn cancel_saved(network: &Network, path: &Path) -> Result<()> {
@@ -222,7 +255,7 @@ pub(crate) async fn cancel_saved(network: &Network, path: &Path) -> Result<()> {
                 &json!({"device_code":request.device_code}),
             )?
             .bearer_auth(&saved.token),
-        reqwest::StatusCode::OK,
+        PairingStep::Cleanup,
     )
     .await?;
     if cancelled["state"] != "cancelled" {
@@ -245,7 +278,7 @@ pub(crate) async fn cancel_saved(network: &Network, path: &Path) -> Result<()> {
                 &json!({"device_id":device_id}),
             )?
             .bearer_auth(&saved.token),
-        reqwest::StatusCode::OK,
+        PairingStep::Cleanup,
     )
     .await?;
     if result["state"] != "unbound" || result["device_id"] != device_id {
@@ -262,28 +295,39 @@ fn confirms_unused(reply: &Value, device_id: &str) -> bool {
 
 // A poll may expire after an approval. Recovery must never unbind that
 // device, even if an older Hub ignores the additional request header.
-async fn confirm_unused(network: &Network, saved: &Saved, code: &str) -> Result<()> {
+async fn confirm_unused(network: &Network, saved: &Saved, code: &str) -> Result<bool> {
     let device = saved.response["device_id"]
         .as_str()
-        .ok_or_else(|| Error::message("Pending pairing has no device identity"))?;
-    let reply = pairing_step(
-        network
-            .json_post(
-                &saved.server,
-                "/api/pair/poll",
-                &json!({"device_code":code}),
-            )?
-            .header("x-rdh-pair-resume", device)
-            .bearer_auth(&saved.token),
-        reqwest::StatusCode::OK,
-    )
-    .await?;
-    if confirms_unused(&reply, device) {
-        return Ok(());
+        .filter(|id| valid_device_id(id))
+        .ok_or_else(|| Error::message("Pending pairing has no valid device identity"))?;
+    let attempt = network
+        .json_post(
+            &saved.server,
+            "/api/pair/poll",
+            &json!({"device_code":code}),
+        )?
+        .header("x-rdh-pair-resume", device)
+        .bearer_auth(&saved.token)
+        .timeout(Duration::from_secs(5));
+    // Resume ordinary polling on *any* uncertain outcome. An approval
+    // committed during the outage can only be retrieved by a normal poll.
+    let Ok(reply) = attempt.send().await else {
+        return Ok(false);
+    };
+    if reply.status() != reqwest::StatusCode::OK {
+        return Ok(false);
     }
-    Err(Error::message(
-        "The Hub could not confirm that this pairing is unused. The saved pairing has been kept.",
-    ))
+    Ok(Network::response_json(reply)
+        .await
+        .is_ok_and(|value| confirms_unused(&value, device)))
+}
+
+fn valid_device_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 pub(crate) async fn pair(
@@ -327,17 +371,11 @@ pub(crate) async fn pair(
                 creation = creation.header("x-rdh-pair-rtt", samples);
             }
             let response = tokio::select! {
-                result = pairing_step(creation,reqwest::StatusCode::CREATED) => result?,
+                result = pairing_step(creation,PairingStep::Create) => result?,
                 _ = interrupted(&mut shutdown) => return Err(Error::message("Operation canceled")),
             };
             pending(&response, server)?;
-            if !response["device_id"].as_str().is_some_and(|id| {
-                !id.is_empty()
-                    && id.len() <= 64
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            }) {
+            if !response["device_id"].as_str().is_some_and(valid_device_id) {
                 return Err(Error::message(
                     "The Hub did not reserve a valid device identity",
                 ));
@@ -372,7 +410,15 @@ pub(crate) async fn pair(
         if !confirm_saved {
             announce(&mut browser_opened)?;
         }
-        let deadline = Instant::now() + request.expires;
+        // Local time controls the displayed link only. The Hub decides whether
+        // a proposal expired or was approved while this process was offline.
+        let display_until = Instant::now() + request.expires;
+        let mut visible = !confirm_saved;
+        let hide_code = || {
+            running.status(json!({
+                "state":"checking_pairing", "version":env!("CARGO_PKG_VERSION")
+            }))
+        };
         let mut warnings = PollWarnings::default();
         let poll_body = json!({"device_code":request.device_code});
         // Register as soon as the code is shown. An older Hub ignores the
@@ -381,9 +427,14 @@ pub(crate) async fn pair(
         let mut wait_for_decision = !confirm_saved;
         let warmup = network.maintain_pairing_routes(server);
         tokio::pin!(warmup);
-        while Instant::now() < deadline {
+        loop {
             tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => break,
+                biased;
+                _ = tokio::time::sleep_until(display_until), if visible => {
+                    hide_code()?;
+                    visible = false;
+                    continue;
+                }
                 _ = tokio::time::sleep_until(next_poll) => {},
                 _ = interrupted(&mut shutdown) => return Err(Error::message("Operation canceled")),
             }
@@ -407,25 +458,17 @@ pub(crate) async fn pair(
                 }
             };
             let response = tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => break,
                 result = send => match result {
                     Ok(value) => value,
                     Err(error) => {
                         warnings.failed(error.without_url());
-                        next_poll = if wait_for_decision {
-                            // The Router may have restarted while the decision
-                            // was pending. Use ordinary polls for this code.
-                            wait_for_decision = false;
-                            (sent_at + request.interval).max(Instant::now()+Duration::from_millis(250))
-                        } else {
-                            (sent_at + request.interval).max(Instant::now()+Duration::from_millis(500))
-                        };
+                        wait_for_decision = false;
+                        next_poll = warnings.retry_at(request.interval);
                         continue;
                     }
                 },
                 _ = interrupted(&mut shutdown) => return Err(Error::message("Operation canceled")),
             };
-            next_poll = Instant::now() + request.interval;
             if crate::cli::verbose() {
                 eprintln!(
                     "Pairing timing: poll_headers_ms={} status={}",
@@ -437,11 +480,12 @@ pub(crate) async fn pair(
                 200 => {
                     let body = tokio::select! {
                         _ = interrupted(&mut shutdown) => return Err(Error::message("Operation canceled")),
-                        _ = tokio::time::sleep_until(deadline) => break,
                         result = Network::response_json(response) => match result {
                             Ok(value) => value,
                             Err(Error::Io(error)) => {
                                 warnings.failed(error);
+                                next_poll = warnings.retry_at(request.interval);
+                                wait_for_decision = false;
                                 continue;
                             }
                             Err(error) => return Err(error),
@@ -477,8 +521,9 @@ pub(crate) async fn pair(
                     return Ok(model);
                 }
                 202 => {
-                    if confirm_saved {
+                    if confirm_saved && Instant::now() < display_until {
                         announce(&mut browser_opened)?;
+                        visible = true;
                         confirm_saved = false;
                     }
                     warnings.recovered();
@@ -501,15 +546,33 @@ pub(crate) async fn pair(
                     }
                     let drain_until = next_poll.max(Instant::now() + Duration::from_millis(250));
                     tokio::select! {
-                        _ = tokio::time::timeout_at(drain_until.min(deadline),Network::response_json(response)) => {},
+                        _ = tokio::time::timeout_at(drain_until,Network::response_json(response)) => {},
                         _ = interrupted(&mut shutdown) => return Err(Error::message("Operation canceled")),
                     }
                 }
-                status @ (408 | 429 | 500 | 502..=504) => {
+                status if transient(status) => {
                     wait_for_decision = false;
                     warnings.failed(format_args!("HTTP {status}"));
+                    next_poll = warnings.retry_at(request.interval);
                 }
-                403 | 410 => break,
+                403 | 410 => {
+                    drop(response);
+                    if visible {
+                        hide_code()?;
+                        visible = false;
+                        confirm_saved = true;
+                    }
+                    let unused = tokio::select! {
+                        result = confirm_unused(network, &saved, &request.device_code) => result?,
+                        _ = interrupted(&mut shutdown) => return Err(Error::message("Operation canceled")),
+                    };
+                    if unused {
+                        break;
+                    }
+                    wait_for_decision = false;
+                    warnings.failed("waiting for the Hub to confirm the saved pairing");
+                    next_poll = warnings.retry_at(request.interval);
+                }
                 status => {
                     return Err(Error::message(format!(
                         "Pairing request failed (HTTP {status})"
@@ -517,11 +580,8 @@ pub(crate) async fn pair(
                 }
             }
         }
-        tokio::select! {
-            // A local timeout may race a successful approval. Only explicit
-            // unbind may send /cancel or /unbind for a saved pairing.
-            result = confirm_unused(network, &saved, &request.device_code) => result?,
-            _ = interrupted(&mut shutdown) => return Err(Error::message("Operation canceled")),
+        if *shutdown.borrow() || crate::binding::pending_unbind(path)? {
+            return Err(Error::message("Operation canceled"));
         }
         crate::binding::remove_private(&crate::binding::sidecar(path, ".pairing.json"))?;
         println!(
@@ -534,6 +594,19 @@ pub(crate) async fn pair(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_delays_saturate_and_reset_after_recovery() {
+        let mut warnings = PollWarnings::default();
+        for seconds in [1, 2, 4, 8, 16, 30, 30, 30] {
+            assert_eq!(warnings.backoff.next_delay(), Duration::from_secs(seconds));
+        }
+        warnings.recovered();
+        assert_eq!(warnings.backoff.next_delay(), Duration::from_secs(1));
+        assert!(transient(524));
+        assert!(!transient(410));
+        assert!(!transient(400));
+    }
 
     #[test]
     fn pending_poll_respects_interval_and_does_not_catch_up_in_a_burst() {
@@ -580,9 +653,7 @@ mod tests {
             .unwrap()
             .header("Idempotency-Key", "same-key");
         assert_eq!(
-            pairing_step(request, reqwest::StatusCode::CREATED)
-                .await
-                .unwrap(),
+            pairing_step(request, PairingStep::Create).await.unwrap(),
             json!({})
         );
         server.await.unwrap();
