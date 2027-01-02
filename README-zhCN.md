@@ -155,7 +155,7 @@ npm install -g @easelian/remote-device-agent@next
 
 主包包含 Node 启动器，npm 按系统和 CPU 安装可选的平台包。Linux 分 glibc 和 musl 两种构建，x64 和 ARM64 的 GNU 构建要求 glibc 2.35 或更高版本。
 
-独立程序和引导安装脚本不依赖 Node 或 npm。安装后在交互式终端运行 `rdh-agent` 完成配对。
+独立程序和引导安装脚本不依赖 Node 或 npm。通过 npm 安装后，请运行 `rdh-agent`。独立版安装脚本会自动在前台启动 Agent，即使没有交互式终端也可通过输出的链接配对。配对后请保持进程运行。仅安装时设置 `RDH_NO_START=1`。
 
 </details>
 

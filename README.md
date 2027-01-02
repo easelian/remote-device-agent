@@ -158,8 +158,7 @@ The main package contains a Node launcher. npm installs the optional native buil
 the current operating system and CPU, with separate glibc and musl builds on
 Linux. The Linux GNU builds for x64 and ARM64 target glibc 2.35 or later.
 
-The native binaries and bootstrap installers run independently of Node and npm. Run `rdh-agent` in an
-interactive terminal to pair the device after installation.
+The native binaries and bootstrap installers run independently of Node and npm. After npm installation, run `rdh-agent` to pair. The standalone install script starts the Agent in the foreground even without a terminal. Approve pairing in your browser and keep the process running. For install-only jobs, set `RDH_NO_START=1`.
 
 </details>
 

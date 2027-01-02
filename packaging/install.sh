@@ -49,15 +49,19 @@ if [ "$rdh_no_modify_path" = 0 ]; then
 '*) die 'the command directory cannot contain a colon or newline when updating PATH' ;; esac
 fi
 launch_agent() {
+    if [ "$rdh_resume" = 1 ]; then
+        printf 'If the Agent is already running, it will stay in its original window and this command will exit.\n'
+    fi
+    printf 'Starting Remote Device Hub. Keep this window open. Press Ctrl+C to stop.\n'
     if [ -t 0 ]; then
-        printf 'Starting Remote Device Hub. Press Ctrl+C to stop.\n'
         exec "$rdh_bin_dir/rdh-agent"
     elif ( : < /dev/tty ) >/dev/null 2>&1; then
-        # Keep the terminal available for local approval prompts after installation.
-        printf 'Starting Remote Device Hub. Press Ctrl+C to stop.\n'
+        # curl | sh owns stdin. Restore the terminal for local approval prompts.
         exec "$rdh_bin_dir/rdh-agent" < /dev/tty
     else
-        printf 'Installation complete. Run rdh-agent in a terminal to pair this device.\n'
+        # A non-PTY launch can still pair through the printed URL. Never read
+        # local approvals from the installer stream or silently detach.
+        exec "$rdh_bin_dir/rdh-agent" < /dev/null
     fi
 }
 rdh_resume=0

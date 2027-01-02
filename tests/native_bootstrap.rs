@@ -713,36 +713,36 @@ fn bootstrap_verifies_native_artifact_and_preserves_existing_installation() {
 
 #[cfg(unix)]
 #[test]
-fn bootstrap_without_a_terminal_installs_and_defers_pairing() {
+fn bootstrap_without_a_terminal_starts_and_resumes_in_foreground() {
     use std::os::unix::process::CommandExt;
     let fixture = Fixture::new();
     let version = env!("CARGO_PKG_VERSION");
     let script = format!(
-        "#!/bin/sh\nif [ \"${{1-}}\" = --version ]; then printf '%s\\n' '{version}'; exit 0; fi\npwd > launched-from\nexit 42\n"
+        "#!/bin/sh\nif [ \"${{1-}}\" = --version ]; then printf '%s\\n' '{version}'; exit 0; fi\nif read -r reply; then exit 43; fi\npwd >> launched-from\nexit 42\n"
     );
     artifact(&fixture.0, version, script.as_bytes());
     let prefix = fixture.0.join("launch");
-    let mut command = bootstrap_defaults_command(&fixture.0, &prefix, version);
-    command.env("RDH_NO_START", "0");
-    // SAFETY: setsid is async-signal-safe; the child detaches solely so the
-    // installer cannot obtain the test runner's controlling terminal.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        });
+    // Installation and verified reuse must both propagate the Agent's exit code.
+    for launches in 1..=2 {
+        let mut command = bootstrap_defaults_command(&fixture.0, &prefix, version);
+        command.env("RDH_NO_START", "0");
+        // SAFETY: setsid is async-signal-safe; the child detaches solely so the
+        // installer cannot obtain the test runner's controlling terminal.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(42), "{output:?}");
+        assert!(selected_binary(&prefix, version).is_file());
+        let calls = fs::read_to_string(fixture.0.join("launched-from")).unwrap();
+        assert_eq!(calls.lines().count(), launches);
     }
-    let output = command.output().unwrap();
-    assert!(
-        String::from_utf8_lossy(&output.stdout)
-            .contains("Run rdh-agent in a terminal to pair this device")
-    );
-    success(output);
-    assert!(selected_binary(&prefix, version).is_file());
-    assert!(!fixture.0.join("launched-from").exists());
 }
 
 #[cfg(windows)]
